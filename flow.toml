@@ -1,0 +1,33 @@
+[package]
+name = "flow-game-engine"
+version = "0.1.0"
+description = "Roadframe: procedural world, renderer, sky, weather and effects in Flow"
+license = "MIT"
+
+[paths]
+world = "src/world"
+render = "src/render"
+nature = "src/nature"
+sky = "src/sky"
+fx = "src/fx"
+skid = "src/skid"
+# import roots of the dependencies
+physics = "flow_packages/flow-physics/src/physics"
+softbody = "flow_packages/flow-physics/src/softbody"
+structure = "flow_packages/flow-physics/src/structure"
+deform = "flow_packages/flow-physics/src/deform"
+vehicle = "flow_packages/flow-vehicle-sim/src/vehicle"
+engine = "flow_packages/flow-vehicle-sim/src/engine"
+aero = "flow_packages/flow-vehicle-sim/src/aero"
+electric = "flow_packages/flow-vehicle-sim/src/electric"
+thermal = "flow_packages/flow-vehicle-sim/src/thermal"
+friction = "flow_packages/flow-vehicle-sim/src/friction"
+audio = "flow_packages/flow-vehicle-sim/src/audio"
+herbie = "flow_packages/flow-vehicle-sim/third_party/herbie/src"
+
+[dependencies]
+herbie = { git = "https://github.com/flooooooooooow/herbie", rev = "318a75c8bf43ef5b1ddb6f8830faab3439990ebd" }
+flow-physics = { git = "https://github.com/flooooooooooow/flow-physics", tag = "v0.1.0" }
+flow-vehicle-sim = { git = "https://github.com/flooooooooooow/flow-vehicle-sim", tag = "v0.1.0" }
+
+[dev-dependencies]

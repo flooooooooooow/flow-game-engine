@@ -1,0 +1,115 @@
+# @module world.atmosphere
+# The International Standard Atmosphere up to 20 km, with weather offsets, and a wind model.
+# Altitude is geopotential metres above sea level. All functions are pure.
+#
+#   0 to 11 km    T = T0 + L h, p = p0 (T / T0)^(g0 / (R L))
+#   11 to 20 km   T = 216.65 K, p = p11 exp(-g0 (h - 11000) / (R T))
+#
+# Weather adds a temperature offset in kelvin to the whole column and an offset in pascals to the
+# sea-level pressure.
+
+import world.weather { wwTempOffset, wwPressureOffset, wwWindSpeed, wwWindDir, wwGustAmount }
+
+export const WA_T0: f64 = 288.15
+export const WA_P0: f64 = 101325.0
+export const WA_LAPSE: f64 = 0.0065
+export const WA_R: f64 = 287.05287
+export const WA_G0: f64 = 9.80665
+export const WA_TROPO: f64 = 11000.0
+export const WA_RE: f64 = 6356766.0
+
+function waClampAlt(h: f64) -> f64 {
+    if h < -500.0 {
+        return -500.0
+    }
+    if h > 20000.0 {
+        return 20000.0
+    }
+    return h
+}
+
+# Temperature in kelvin with a given offset.
+export function waTemperatureOff(h: f64, dT: f64) -> f64 {
+    let a: f64 = waClampAlt(h)
+    if a <= WA_TROPO {
+        return WA_T0 + dT - WA_LAPSE * a
+    }
+    return WA_T0 + dT - WA_LAPSE * WA_TROPO
+}
+
+# Pressure in pascals for a temperature offset and a sea-level pressure offset.
+export function waPressureOff(h: f64, dT: f64, dP: f64) -> f64 {
+    let a: f64 = waClampAlt(h)
+    let t0: f64 = WA_T0 + dT
+    let p0: f64 = WA_P0 + dP
+    let expo: f64 = WA_G0 / (WA_R * WA_LAPSE)
+    if a <= WA_TROPO {
+        return p0 * pow((t0 - WA_LAPSE * a) / t0, expo)
+    }
+    let p11: f64 = p0 * pow((t0 - WA_LAPSE * WA_TROPO) / t0, expo)
+    let t11: f64 = t0 - WA_LAPSE * WA_TROPO
+    return p11 * exp(-WA_G0 * (a - WA_TROPO) / (WA_R * t11))
+}
+
+export function waDensityOff(h: f64, dT: f64, dP: f64) -> f64 {
+    return waPressureOff(h, dT, dP) / (WA_R * waTemperatureOff(h, dT))
+}
+
+export function waTemperature(h: f64) -> f64 {
+    return waTemperatureOff(h, wwTempOffset())
+}
+
+export function waPressure(h: f64) -> f64 {
+    return waPressureOff(h, wwTempOffset(), wwPressureOffset())
+}
+
+export function waDensity(h: f64) -> f64 {
+    return waDensityOff(h, wwTempOffset(), wwPressureOffset())
+}
+
+export function waSpeedOfSound(h: f64) -> f64 {
+    return sqrt(1.4 * WA_R * waTemperature(h))
+}
+
+# Gravity magnitude at altitude h.
+export function waGravity(h: f64) -> f64 {
+    let k: f64 = WA_RE / (WA_RE + h)
+    return WA_G0 * k * k
+}
+
+# Mean wind speed at height z above ground for a 10 m reference speed (log law, z0 = 0.03 m).
+export function waWindProfile(speed10: f64, z: f64) -> f64 {
+    let z0: f64 = 0.03
+    let mut zz: f64 = z
+    if zz < 0.5 {
+        zz = 0.5
+    }
+    return speed10 * log(zz / z0) / log(10.0 / z0)
+}
+
+# Gust factor, a deterministic sum of three sinusoids of time. Result in [-1, 1].
+export function waGustShape(t: f64) -> f64 {
+    return 0.5 * sin(6.283185307179586 * t / 7.0 + 0.4) + 0.3 * sin(6.283185307179586 * t / 3.1 + 1.7) + 0.2 * sin(6.283185307179586 * t / 1.3 + 4.1)
+}
+
+# Wind speed along the mean direction at height z above ground and time t, for explicit values.
+export function waWindSpeedAt(speed10: f64, gust: f64, z: f64, t: f64) -> f64 {
+    return waWindProfile(speed10, z) * (1.0 + gust * waGustShape(t))
+}
+
+export function waWindX(speed10: f64, gust: f64, dir: f64, z: f64, t: f64) -> f64 {
+    return cos(dir) * waWindSpeedAt(speed10, gust, z, t)
+}
+
+export function waWindZ(speed10: f64, gust: f64, dir: f64, z: f64, t: f64) -> f64 {
+    return sin(dir) * waWindSpeedAt(speed10, gust, z, t)
+}
+
+# Wind from the current weather. zAbove is the height above the ground in metres.
+export function waWindXNow(zAbove: f64, t: f64) -> f64 {
+    return waWindX(wwWindSpeed(), wwGustAmount(), wwWindDir(), zAbove, t)
+}
+
+export function waWindZNow(zAbove: f64, t: f64) -> f64 {
+    return waWindZ(wwWindSpeed(), wwGustAmount(), wwWindDir(), zAbove, t)
+}

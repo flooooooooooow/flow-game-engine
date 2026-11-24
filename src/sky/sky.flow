@@ -1,0 +1,822 @@
+# @module sky.sky
+# The sky: the sun and moon from latitude, day of the year and time, a physically based clear sky,
+# clouds, stars, and the light that the sky gives the ground. Everything the renderer needs is
+# pushed to it as parameters and tables. Everything a caller outside the renderer needs (the car
+# shader, the water, a reflection) is a pure function of a direction, see skyColor.
+#
+# Clear sky. Single scattering by air (Rayleigh) and aerosol (Mie) integrated numerically along
+# the view ray, with the optical depth toward the sun integrated at every sample and the shadow of
+# the planet taken into account, after Nishita, Sirai, Tadamura and Nakamae, "Display of the
+# Earth taking into account atmospheric scattering", SIGGRAPH 1993, in the form given in
+# Scratchapixel, "Simulating the Colors of the Sky". The coefficients are those of Bruneton and
+# Neyret (2008): Rayleigh 5.8e-6, 13.5e-6, 33.1e-6 per metre at sea level, scale height 8 km,
+# Mie 4e-6 per metre (extinction 4.4e-6), scale height 1.2 km, asymmetry 0.76. The integral is evaluated into a
+# table of 40 x 40 display colours indexed by the view elevation and the angle to the light, and
+# rebuilt in slices while the sun moves, so a frame pays for about a hundred entries. The table is
+# one for the sun and one for the moon (the same integral with the moon's direction and a far
+# smaller irradiance). Single scattering is dim on the horizon, so a small isotropic term stands
+# in for the multiple scattering that is left out.
+#
+# Sun and moon. The sun from the declination and hour angle of the standard formulas. The moon from
+# its synodic age and an ecliptic longitude and latitude that follow the sun's longitude plus the
+# phase angle, converted to the equatorial frame. This gives phases that match the geometry and a
+# moon that rises and sets about 50 minutes later every day. It is not an ephemeris: the error is
+# a few degrees.
+#
+# Clouds. A plane at 2400 m over a tileable noise table drifted by the wind, evaluated per pixel in
+# the renderer. The light on a cloud comes from a second sample toward the sun. Cover follows the
+# weather. The same layer shades the ground (cloud shadows).
+
+import world.noise { wnRand, wnSmooth, wnClamp }
+import render.raster { rr_set_param, rr_set_table, rr_set_light, rr_set_sky, rr_set_fog, RP_TIME, RP_WINDX, RP_WINDZ, RP_NIGHT, RP_CAMX, RP_CAMZ, RP_MOONX, RP_MOONY, RP_MOONZ, RP_ROT, RP_STARS, RP_MILKY, RP_CLOUD_COVER, RP_CLOUD_H, RP_CLOUD_OX, RP_CLOUD_OZ, RP_CLOUD_LIT, RP_CLOUD_SHADE, RP_SUNDISC, RP_MOONK, RP_CLOUD_SHADOW, RT_SUNLUT, RT_MOONLUT, RT_CLOUD }
+
+extern {
+    function calloc(n: i64, size: i64) -> ptr<void>
+}
+
+export const SKY_LUT_U: i32 = 40
+export const SKY_LUT_V: i32 = 40
+const SKY_ENTRIES: i32 = 1600
+const PI: f64 = 3.141592653589793
+const DEG: f64 = 0.017453292519943295
+const R_EARTH: f64 = 6360000.0
+const R_ATMO: f64 = 6420000.0
+const H_RAY: f64 = 8000.0
+const H_MIE: f64 = 1200.0
+
+let mut sk_ready: bool = false
+let mut sk_hours: f64 = 10.5
+let mut sk_day: f64 = 172.0
+let mut sk_lat: f64 = 52.0
+let mut sk_speed: f64 = 0.0
+let mut sk_paused: bool = false
+let mut sk_sun: array<f64, 3> = [0.0, 1.0, 0.0]
+let mut sk_moon: array<f64, 3> = [0.0, -1.0, 0.0]
+let mut sk_moonFrac: f64 = 0.0
+let mut sk_sunEl: f64 = 0.8
+let mut sk_moonEl: f64 = -0.5
+# tables: front buffers are read by the renderer, back buffers are written by the slices
+let mut sk_sunA: ptr<f32> = null
+let mut sk_sunB: ptr<f32> = null
+let mut sk_moonA: ptr<f32> = null
+let mut sk_moonB: ptr<f32> = null
+let mut sk_cloud: ptr<f32> = null
+let mut sk_cursor: i32 = 0
+let mut sk_buildSunEl: f64 = -9.0
+let mut sk_buildMoonEl: f64 = -9.0
+let mut sk_dirty: bool = true
+let mut sk_cloudOx: f64 = 0.0
+let mut sk_cloudOz: f64 = 0.0
+let mut sk_time: f64 = 0.0
+# outputs
+let mut sk_sunLight: array<f64, 3> = [1.0, 1.0, 1.0]
+let mut sk_ambient: array<f64, 3> = [0.3, 0.3, 0.3]
+let mut sk_fogCol: array<f64, 3> = [0.7, 0.8, 0.9]
+let mut sk_lamp: f64 = 0.0
+let mut sk_night: f64 = 0.0
+let mut sk_cover: f64 = 0.1
+let mut sk_exposure: f64 = 2.6
+let mut sk_lightDir: array<f64, 3> = [0.0, 1.0, 0.0]
+let mut sk_fullBuilds: i32 = 0
+let mut sk_force: bool = false
+let mut sk_lightCacheValid: bool = false
+let mut sk_lightingDirty: bool = true
+let mut sk_lightSun: array<f64, 3> = [0.0, 0.0, 0.0]
+let mut sk_lightMoon: array<f64, 3> = [0.0, 0.0, 0.0]
+let mut sk_sunTrans: array<f64, 3> = [0.0, 0.0, 0.0]
+let mut sk_lightCover: f64 = -1.0
+let mut sk_lightStorm: f64 = -1.0
+
+# ---- tileable noise table for the clouds ----------------------------------------------------
+
+function skPeriodic(u: f64, v: f64, p: i32, seed: i32) -> f64 {
+    let fu: f64 = floor(u)
+    let fv: f64 = floor(v)
+    let iu: i32 = (fu as i32) % p
+    let iv: i32 = (fv as i32) % p
+    let i1: i32 = (iu + 1) % p
+    let j1: i32 = (iv + 1) % p
+    let tu: f64 = u - fu
+    let tv: f64 = v - fv
+    let su: f64 = tu * tu * (3.0 - 2.0 * tu)
+    let sv: f64 = tv * tv * (3.0 - 2.0 * tv)
+    let a: f64 = wnRand(iu, iv, seed)
+    let b: f64 = wnRand(i1, iv, seed)
+    let c: f64 = wnRand(iu, j1, seed)
+    let d: f64 = wnRand(i1, j1, seed)
+    return a + (b - a) * su + (c - a) * sv + (a - b - c + d) * su * sv
+}
+
+function skBuildCloudTable() -> void {
+    sk_cloud = calloc(65536, 4) as ptr<f32>
+    for j in 0 to 256 {
+        for i in 0 to 256 {
+            let x: f64 = (i as f64) / 256.0
+            let z: f64 = (j as f64) / 256.0
+            let mut sum: f64 = 0.0
+            let mut amp: f64 = 0.5
+            let mut norm: f64 = 0.0
+            let mut p: i32 = 4
+            for o in 0 to 5 {
+                sum = sum + amp * skPeriodic(x * (p as f64), z * (p as f64), p, 4000 + o * 7)
+                norm = norm + amp
+                amp = amp * 0.52
+                p = p * 2
+            }
+            let v: f64 = sum / norm
+            # stretch the contrast so the layer has clear and dense areas
+            sk_cloud[j * 256 + i] = wnClamp(0.5 + (v - 0.5) * 1.9, 0.0, 1.0) as f32
+        }
+    }
+}
+
+# ---- the single scattering integral -----------------------------------------------------------
+
+# Distance from a point at radius r (metres from the centre) with direction cosine mu to the
+# sphere of radius rs, the far hit, or -1 when the ray misses.
+function skSphere(r: f64, mu: f64, rs: f64) -> f64 {
+    let b: f64 = r * mu
+    let c: f64 = r * r - rs * rs
+    let disc: f64 = b * b - c
+    if disc < 0.0 {
+        return -1.0
+    }
+    return -b + sqrt(disc)
+}
+
+# True when a ray from radius r with direction cosine mu hits the planet ahead of it.
+function skHitsPlanet(r: f64, mu: f64) -> bool {
+    let b: f64 = r * mu
+    let c: f64 = r * r - R_EARTH * R_EARTH
+    let disc: f64 = b * b - c
+    if disc < 0.0 {
+        return false
+    }
+    let t: f64 = -b - sqrt(disc)
+    return t > 0.0
+}
+
+# Radiance of the single scattered light of a source of irradiance 1 whose direction has elevation
+# sine ls and lies in the plane at azimuth 0, seen along the direction with elevation sine e and
+# azimuth az. out receives red, green, blue before the exposure.
+function skScatter(e: f64, az: f64, ls: f64, out: ptr<f64>) -> void {
+    let ce: f64 = sqrt(1.0 - e * e)
+    let dx: f64 = ce * cos(az)
+    let dy: f64 = e
+    let dz: f64 = ce * sin(az)
+    let lc: f64 = sqrt(1.0 - ls * ls)
+    let mu: f64 = dx * lc + dy * ls
+    let r0: f64 = R_EARTH + 200.0
+    let tmax: f64 = skSphere(r0, e, R_ATMO)
+    out[0] = 0.0
+    out[1] = 0.0
+    out[2] = 0.0
+    if tmax <= 0.0 {
+        return
+    }
+    let steps: i32 = 12
+    let mut odR: f64 = 0.0
+    let mut odM: f64 = 0.0
+    let mut sr: f64 = 0.0
+    let mut sg: f64 = 0.0
+    let mut sb: f64 = 0.0
+    let mut mr: f64 = 0.0
+    let mut mg: f64 = 0.0
+    let mut mb: f64 = 0.0
+    for i in 0 to steps {
+        # samples crowd toward the observer, where the air is dense
+        let sq: f64 = (i as f64 + 0.5) / (steps as f64)
+        let t: f64 = tmax * sq * sq
+        let ds: f64 = tmax * 2.0 * sq / (steps as f64)
+        # the point is at (dx t, r0 + dy t, dz t) from the centre of the planet, which sits below
+        let px: f64 = dx * t
+        let py: f64 = r0 + dy * t
+        let pz: f64 = dz * t
+        let rr: f64 = sqrt(px * px + py * py + pz * pz)
+        let h: f64 = rr - R_EARTH
+        let hr: f64 = exp(-h / H_RAY) * ds
+        let hm: f64 = exp(-h / H_MIE) * ds
+        odR = odR + hr
+        odM = odM + hm
+        # toward the light
+        let lmu: f64 = (px * lc + py * ls) / rr
+        if skHitsPlanet(rr, lmu) {
+            continue
+        }
+        let tl: f64 = skSphere(rr, lmu, R_ATMO)
+        if tl <= 0.0 {
+            continue
+        }
+        let dl: f64 = tl / 5.0
+        let mut lR: f64 = 0.0
+        let mut lM: f64 = 0.0
+        for j in 0 to 5 {
+            let q: f64 = (j as f64 + 0.5) * dl
+            let qx: f64 = px + lc * q
+            let qy: f64 = py + ls * q
+            let qz: f64 = pz
+            let qh: f64 = sqrt(qx * qx + qy * qy + qz * qz) - R_EARTH
+            lR = lR + exp(-qh / H_RAY) * dl
+            lM = lM + exp(-qh / H_MIE) * dl
+        }
+        let tau0: f64 = 5.8e-6 * (odR + lR) + 4.4e-6 * (odM + lM)
+        let tau1: f64 = 13.5e-6 * (odR + lR) + 4.4e-6 * (odM + lM)
+        let tau2: f64 = 33.1e-6 * (odR + lR) + 4.4e-6 * (odM + lM)
+        let a0: f64 = exp(-tau0)
+        let a1: f64 = exp(-tau1)
+        let a2: f64 = exp(-tau2)
+        sr = sr + a0 * hr
+        sg = sg + a1 * hr
+        sb = sb + a2 * hr
+        mr = mr + a0 * hm
+        mg = mg + a1 * hm
+        mb = mb + a2 * hm
+    }
+    let g: f64 = 0.76
+    let pr: f64 = 3.0 / (16.0 * PI) * (1.0 + mu * mu)
+    let pm: f64 = 3.0 / (8.0 * PI) * (1.0 - g * g) * (1.0 + mu * mu) / ((2.0 + g * g) * pow(1.0 + g * g - 2.0 * g * mu, 1.5))
+    let sun: f64 = 20.0
+    out[0] = sun * (pr * sr * 5.8e-6 + pm * mr * 4.0e-6)
+    out[1] = sun * (pr * sg * 13.5e-6 + pm * mg * 4.0e-6)
+    out[2] = sun * (pr * sb * 33.1e-6 + pm * mb * 4.0e-6)
+}
+
+# Transmittance of the atmosphere along the ray from the ground toward the light with elevation
+# sine ls: 0 when the planet is in the way.
+function skTransmit(ls: f64, out: ptr<f64>) -> void {
+    let r0: f64 = R_EARTH + 5.0
+    if skHitsPlanet(r0, ls) {
+        out[0] = 0.0
+        out[1] = 0.0
+        out[2] = 0.0
+        return
+    }
+    let tmax: f64 = skSphere(r0, ls, R_ATMO)
+    let steps: i32 = 16
+    let ds: f64 = tmax / (steps as f64)
+    let mut odR: f64 = 0.0
+    let mut odM: f64 = 0.0
+    let lc: f64 = sqrt(1.0 - ls * ls)
+    for i in 0 to steps {
+        let t: f64 = (i as f64 + 0.5) * ds
+        let qx: f64 = lc * t
+        let qy: f64 = r0 + ls * t
+        let h: f64 = sqrt(qx * qx + qy * qy) - R_EARTH
+        odR = odR + exp(-h / H_RAY) * ds
+        odM = odM + exp(-h / H_MIE) * ds
+    }
+    out[0] = pow(exp(-(5.8e-6 * odR + 4.4e-6 * odM)), 0.75)
+    out[1] = pow(exp(-(13.5e-6 * odR + 4.4e-6 * odM)), 0.75)
+    out[2] = pow(exp(-(33.1e-6 * odR + 4.4e-6 * odM)), 0.75)
+}
+
+# Fills entries from to to-1 of a table for a light of elevation sine ls and irradiance scale k.
+function skFill(tb: ptr<f32>, from: i32, to: i32, ls: f64, k: f64, floorR: f64, floorG: f64, floorB: f64) -> void {
+    let mut o: array<f64, 3> = []
+    let op: ptr<f64> = o
+    let sunUp: f64 = wnSmooth(ls, -0.12, 0.08)
+    for q in from to to {
+        let iu: i32 = q / SKY_LUT_V
+        let iv: i32 = q % SKY_LUT_V
+        let fu: f64 = (iu as f64) / ((SKY_LUT_U - 1) as f64)
+        let fv: f64 = (iv as f64) / ((SKY_LUT_V - 1) as f64)
+        let e: f64 = fu * fu
+        let az: f64 = PI * fv * fv
+        # a sliver above the horizon keeps the ray out of the planet
+        skScatter(wnClamp(e + 0.0008, 0.0, 0.9999), az, ls, op)
+        # multiple scattering stand-in: a faint isotropic blue skylight that follows the light
+        let ms: f64 = 0.22 * sunUp * (1.0 - 0.55 * e)
+        let r: f64 = op[0] + ms * 0.012
+        let g: f64 = op[1] + ms * 0.022
+        let b: f64 = op[2] + ms * 0.05
+        tb[q * 3] = (1.0 - exp(-(r * k * sk_exposure) )) as f32 + floorR as f32
+        tb[q * 3 + 1] = (1.0 - exp(-(g * k * sk_exposure) )) as f32 + floorG as f32
+        tb[q * 3 + 2] = (1.0 - exp(-(b * k * sk_exposure) )) as f32 + floorB as f32
+    }
+}
+
+# ---- sun and moon -------------------------------------------------------------------------------
+
+function skAstronomy() -> void {
+    let lat: f64 = sk_lat * DEG
+    let eps: f64 = 23.44 * DEG
+    let lam: f64 = (280.0 + 0.9856 * (sk_day - 1.0)) * DEG
+    let ra: f64 = atan2(cos(eps) * sin(lam), cos(lam))
+    let dec: f64 = asin(sin(eps) * sin(lam))
+    let hs: f64 = (sk_hours - 12.0) * 15.0 * DEG
+    # sun: x toward the west, y up, z toward the north
+    let sinEl: f64 = sin(lat) * sin(dec) + cos(lat) * cos(dec) * cos(hs)
+    sk_sun[0] = cos(dec) * sin(hs)
+    sk_sun[1] = sinEl
+    sk_sun[2] = cos(lat) * sin(dec) - sin(lat) * cos(dec) * cos(hs)
+    let sl: f64 = sqrt(sk_sun[0] * sk_sun[0] + sk_sun[1] * sk_sun[1] + sk_sun[2] * sk_sun[2])
+    sk_sun[0] = sk_sun[0] / sl
+    sk_sun[1] = sk_sun[1] / sl
+    sk_sun[2] = sk_sun[2] / sl
+    sk_sunEl = sk_sun[1]
+    # moon: age in days from an arbitrary new moon, longitude = sun + phase angle
+    let mut age: f64 = 3.0 + (sk_day - 1.0) + sk_hours / 24.0
+    age = age - floor(age / 29.530588) * 29.530588
+    let phase: f64 = 2.0 * PI * age / 29.530588
+    let lm: f64 = lam + phase
+    let beta: f64 = 5.14 * DEG * sin(2.0 * PI * (sk_day + sk_hours / 24.0) / 27.2122)
+    let decM: f64 = asin(sin(beta) * cos(eps) + cos(beta) * sin(eps) * sin(lm))
+    let raM: f64 = atan2(sin(lm) * cos(eps) - tan(beta) * sin(eps), cos(lm))
+    let hm: f64 = hs + ra - raM
+    let sinM: f64 = sin(lat) * sin(decM) + cos(lat) * cos(decM) * cos(hm)
+    sk_moon[0] = cos(decM) * sin(hm)
+    sk_moon[1] = sinM
+    sk_moon[2] = cos(lat) * sin(decM) - sin(lat) * cos(decM) * cos(hm)
+    let ml: f64 = sqrt(sk_moon[0] * sk_moon[0] + sk_moon[1] * sk_moon[1] + sk_moon[2] * sk_moon[2])
+    sk_moon[0] = sk_moon[0] / ml
+    sk_moon[1] = sk_moon[1] / ml
+    sk_moon[2] = sk_moon[2] / ml
+    sk_moonEl = sk_moon[1]
+    let cosE: f64 = sk_sun[0] * sk_moon[0] + sk_sun[1] * sk_moon[1] + sk_sun[2] * sk_moon[2]
+    sk_moonFrac = (1.0 - cosE) * 0.5
+}
+
+# ---- public API: clock ------------------------------------------------------------------------------
+
+# Allocates the tables and builds them once. Call once before anything else.
+export function skyInit() -> void {
+    if sk_ready {
+        return
+    }
+    sk_sunA = calloc((SKY_ENTRIES * 3) as i64, 4) as ptr<f32>
+    sk_sunB = calloc((SKY_ENTRIES * 3) as i64, 4) as ptr<f32>
+    sk_moonA = calloc((SKY_ENTRIES * 3) as i64, 4) as ptr<f32>
+    sk_moonB = calloc((SKY_ENTRIES * 3) as i64, 4) as ptr<f32>
+    skBuildCloudTable()
+    skAstronomy()
+    skFill(sk_sunA, 0, SKY_ENTRIES, sk_sun[1], 1.0, 0.0, 0.0, 0.0)
+    skFill(sk_moonA, 0, SKY_ENTRIES, sk_moon[1], 0.0, 0.0, 0.0, 0.0)
+    sk_buildSunEl = sk_sun[1]
+    sk_buildMoonEl = sk_moon[1]
+    rr_set_table(RT_SUNLUT, sk_sunA)
+    rr_set_table(RT_MOONLUT, sk_moonA)
+    rr_set_table(RT_CLOUD, sk_cloud)
+    sk_ready = true
+}
+
+export function skySetClock(hours: f64) -> void {
+    if hours != sk_hours {
+        sk_force = true
+        sk_lightingDirty = true
+    }
+    sk_hours = hours
+    while sk_hours < 0.0 {
+        sk_hours = sk_hours + 24.0
+    }
+    while sk_hours >= 24.0 {
+        sk_hours = sk_hours - 24.0
+    }
+}
+
+export function skyHours() -> f64 {
+    return sk_hours
+}
+
+export function skySetDay(day: f64) -> void {
+    sk_day = day
+    sk_lightingDirty = true
+}
+
+export function skyDay() -> f64 {
+    return sk_day
+}
+
+export function skySetLatitude(deg: f64) -> void {
+    sk_lat = deg
+    sk_lightingDirty = true
+}
+
+# Moves the clock by dh hours. The tables follow in slices, so a held key does not stall a frame.
+export function skyScrub(dh: f64) -> void {
+    sk_hours = sk_hours + dh
+    while sk_hours < 0.0 {
+        sk_hours = sk_hours + 24.0
+    }
+    while sk_hours >= 24.0 {
+        sk_hours = sk_hours - 24.0
+    }
+}
+
+# Game hours that pass per real second of the frame loop. 0 stops the clock as a speed, which the
+# pause switch does as well.
+export function skySetSpeed(hoursPerSecond: f64) -> void {
+    sk_speed = hoursPerSecond
+}
+
+export function skySpeed() -> f64 {
+    return sk_speed
+}
+
+export function skySetPaused(p: bool) -> void {
+    sk_paused = p
+}
+
+export function skyPaused() -> bool {
+    return sk_paused
+}
+
+export function skySunElevation() -> f64 {
+    return sk_sunEl
+}
+
+export function skyMoonElevation() -> f64 {
+    return sk_moonEl
+}
+
+# Fraction of the moon's disc that is lit, 0 at new moon and 1 at full moon.
+export function skyMoonPhase() -> f64 {
+    return sk_moonFrac
+}
+
+# Unit vector toward the sun (x west, y up, z north) in out[0..2].
+export function skySunDir(out: ptr<f64>) -> void {
+    out[0] = sk_sun[0]
+    out[1] = sk_sun[1]
+    out[2] = sk_sun[2]
+}
+
+export function skyMoonDir(out: ptr<f64>) -> void {
+    out[0] = sk_moon[0]
+    out[1] = sk_moon[1]
+    out[2] = sk_moon[2]
+}
+
+# 0 in daylight and 1 at night. Lamps, windows and headlights follow it, see skyLampLevel.
+export function skyNight() -> f64 {
+    return sk_night
+}
+
+# Lamp and window level, 0 to 1. The lamps switch on as the sun reaches 3 degrees above the
+# horizon and are fully lit at 3 degrees below it.
+export function skyLampLevel() -> f64 {
+    return sk_lamp
+}
+
+export function skySunLight(out: ptr<f64>) -> void {
+    out[0] = sk_sunLight[0]
+    out[1] = sk_sunLight[1]
+    out[2] = sk_sunLight[2]
+}
+
+export function skyAmbient(out: ptr<f64>) -> void {
+    out[0] = sk_ambient[0]
+    out[1] = sk_ambient[1]
+    out[2] = sk_ambient[2]
+}
+
+export function skyFogColor(out: ptr<f64>) -> void {
+    out[0] = sk_fogCol[0]
+    out[1] = sk_fogCol[1]
+    out[2] = sk_fogCol[2]
+}
+
+# ---- public API: the sky as a function of a direction ------------------------------------------------
+
+function skLut(tb: ptr<f32>, e: f64, c: f64, out: ptr<f64>) -> void {
+    let mut ee: f64 = e
+    if ee < 0.0 {
+        ee = 0.0
+    }
+    if ee > 1.0 {
+        ee = 1.0
+    }
+    let mut cc: f64 = c
+    if cc > 1.0 {
+        cc = 1.0
+    }
+    if cc < -1.0 {
+        cc = -1.0
+    }
+    let u: f64 = sqrt(ee) * ((SKY_LUT_U - 1) as f64) * 0.99999
+    let v: f64 = sqrt(acos(cc) / PI) * ((SKY_LUT_V - 1) as f64) * 0.99999
+    let iu: i32 = u as i32
+    let iv: i32 = v as i32
+    let tu: f64 = u - (iu as f64)
+    let tv: f64 = v - (iv as f64)
+    let o00: i32 = (iu * SKY_LUT_V + iv) * 3
+    let o10: i32 = o00 + SKY_LUT_V * 3
+    for k in 0 to 3 {
+        let a: f64 = tb[o00 + k] as f64
+        let b: f64 = tb[o00 + 3 + k] as f64
+        let c2: f64 = tb[o10 + k] as f64
+        let d: f64 = tb[o10 + 3 + k] as f64
+        out[k] = a + (b - a) * tv + (c2 - a) * tu + (a - b - c2 + d) * tu * tv
+    }
+}
+
+# Colour of the sky in the direction (dx, dy, dz), a unit vector with y up and x west, as red,
+# green and blue in 0 to 1 display units. It is the clear sky plus the moon's sky glow, looked up
+# from the same tables as the renderer's sky, plus the bloom around the sun. Below the horizon it
+# returns the horizon colour. It has no clouds, no sun disc and no stars. A caller that wants a
+# reflection of the whole sky can add skyCloudCover to dim it. The cost is two table lookups, an
+# acos and two square roots, about 60 ns.
+export function skyColor(dx: f64, dy: f64, dz: f64, out: ptr<f64>) -> void {
+    let mut t: array<f64, 3> = []
+    let tp: ptr<f64> = t
+    let dh: f64 = sqrt(dx * dx + dz * dz) + 1.0e-9
+    let sh: f64 = sqrt(sk_sun[0] * sk_sun[0] + sk_sun[2] * sk_sun[2]) + 1.0e-9
+    let cs: f64 = (dx * sk_sun[0] + dz * sk_sun[2]) / (dh * sh)
+    skLut(sk_sunA, dy, cs, tp)
+    out[0] = tp[0]
+    out[1] = tp[1]
+    out[2] = tp[2]
+    let mh: f64 = sqrt(sk_moon[0] * sk_moon[0] + sk_moon[2] * sk_moon[2]) + 1.0e-9
+    let cm: f64 = (dx * sk_moon[0] + dz * sk_moon[2]) / (dh * mh)
+    skLut(sk_moonA, dy, cm, tp)
+    out[0] = out[0] + tp[0]
+    out[1] = out[1] + tp[1]
+    out[2] = out[2] + tp[2]
+    let sd: f64 = dx * sk_sun[0] + dy * sk_sun[1] + dz * sk_sun[2]
+    if sd > 0.0 {
+        let g: f64 = 0.55 / (1.0 + (1.0 - sd) * 2600.0) * (1.0 - 0.9 * sk_cover)
+        out[0] = out[0] + g * 3.0
+        out[1] = out[1] + g * 2.8
+        out[2] = out[2] + g * 2.4
+    }
+}
+
+export function skyCloudCover() -> f64 {
+    return sk_cover
+}
+
+# ---- per frame update ---------------------------------------------------------------------------------
+
+function skRebuildSlice(budget: i32) -> void {
+    if sk_dirty {
+        sk_cursor = 0
+        sk_dirty = false
+    }
+    if sk_cursor >= SKY_ENTRIES {
+        return
+    }
+    let sunUp: bool = true
+    let from: i32 = sk_cursor
+    let mut to: i32 = from + budget
+    if to > SKY_ENTRIES {
+        to = SKY_ENTRIES
+    }
+    if sk_cursor == 0 {
+        sk_buildSunEl = sk_sun[1]
+        sk_buildMoonEl = sk_moon[1]
+    }
+    let nk: f64 = 1.0 - wnSmooth(sk_buildSunEl, -0.14, -0.02)
+    skFill(sk_sunB, from, to, sk_buildSunEl, 1.0, 0.016 * nk, 0.024 * nk, 0.055 * nk)
+    # the moon: irradiance 0.012 of the sun's before the exposure, scaled by the lit fraction and
+    # an exposure for the dark that makes a full moon bright enough to see by
+    let mk: f64 = 0.9 * sk_moonFrac * wnSmooth(sk_buildMoonEl, -0.05, 0.12)
+    skFill(sk_moonB, from, to, sk_buildMoonEl, mk * 5.0e-4 * 9000.0 / 9000.0 * 160.0, 0.0, 0.0, 0.0)
+    sk_cursor = to
+    if sk_cursor >= SKY_ENTRIES {
+        let ts: ptr<f32> = sk_sunA
+        sk_sunA = sk_sunB
+        sk_sunB = ts
+        let tm: ptr<f32> = sk_moonA
+        sk_moonA = sk_moonB
+        sk_moonB = tm
+        rr_set_table(RT_SUNLUT, sk_sunA)
+        rr_set_table(RT_MOONLUT, sk_moonA)
+        sk_fullBuilds = sk_fullBuilds + 1
+    }
+}
+
+# Recomputes the sun and moon for the current clock, day and latitude, and nothing else: no tables, no
+# light. For programs that only ask where the sun and moon are.
+export function skyAstro() -> void {
+    skAstronomy()
+}
+
+# Resets the drift of the clouds and the animation time, so two runs of the same frames agree.
+export function skyResetDrift() -> void {
+    sk_cloudOx = 0.0
+    sk_cloudOz = 0.0
+    sk_time = 0.0
+}
+
+# Number of complete table rebuilds so far.
+export function skyBuilds() -> i32 {
+    return sk_fullBuilds
+}
+
+function skMix(a: f64, b: f64, t: f64) -> f64 {
+    return a + (b - a) * t
+}
+
+# Advances the clock and the clouds by dt seconds and pushes the sky, the light and the fog to the
+# renderer. cover is the cloud cover from the weather (0 to 1), storm the darkness of the weather
+# (0 to 1), fogK the fog density per metre, wind the speed in m/s and windDir its direction in
+# radians. (camx, camz) is the camera's world position, camY its height. fwdX and fwdZ give the
+# camera's horizontal heading for the fog colour. quality is 0 for the cheapest clouds (a coarse
+# grid) and 1 for the finer grid.
+export function skyUpdate(dt: f64, cover: f64, storm: f64, fogK: f64, wind: f64, windDir: f64, camx: f64, camy: f64, camz: f64, fwdX: f64, fwdZ: f64) -> void {
+    if !sk_ready {
+        skyInit()
+    }
+    sk_time = sk_time + dt
+    sk_cover = cover
+    if !sk_paused and sk_speed != 0.0 {
+        sk_hours = sk_hours + dt * sk_speed
+        while sk_hours < 0.0 {
+            sk_hours = sk_hours + 24.0
+        }
+        while sk_hours >= 24.0 {
+            sk_hours = sk_hours - 24.0
+        }
+    }
+    let sunBefore: f64 = sk_sun[1]
+    skAstronomy()
+    # rebuild the tables when the lights have moved enough, in slices
+    if sk_cursor >= SKY_ENTRIES {
+        let dS: f64 = sk_sun[1] - sk_buildSunEl
+        let dM: f64 = sk_moon[1] - sk_buildMoonEl
+        if dS * dS > 2.5e-7 or dM * dM > 1.0e-6 {
+            sk_dirty = true
+        }
+    }
+    let jump: f64 = sk_sun[1] - sunBefore
+    let mut budget: i32 = 110
+    if jump * jump > 0.0025 or sk_force {
+        sk_force = false
+        # the clock was set, not advanced: rebuild everything now
+        sk_dirty = true
+        budget = SKY_ENTRIES
+    }
+    if sk_dirty or sk_cursor < SKY_ENTRIES {
+        skRebuildSlice(budget)
+    }
+    # drift of the clouds with the wind
+    sk_cloudOx = sk_cloudOx + cos(windDir) * wind * dt * 4.0
+    sk_cloudOz = sk_cloudOz + sin(windDir) * wind * dt * 4.0
+    let el: f64 = sk_sun[1]
+    let mel: f64 = sk_moon[1]
+    # the day and the night
+    sk_night = 1.0 - wnSmooth(el, -0.10, 0.04)
+    sk_lamp = 1.0 - wnSmooth(el, -0.05, 0.05)
+    # the moon as a directional light
+    let mk: f64 = 0.11 * sk_moonFrac * wnSmooth(mel, -0.04, 0.10) * (1.0 - 0.8 * cover)
+    let ml: f64 = mk * (1.0 - wnSmooth(el, -0.15, 0.05))
+    let mut c3: array<f64, 3> = []
+    let cp: ptr<f64> = c3
+    let dsx: f64 = sk_sun[0] - sk_lightSun[0]
+    let dsy: f64 = sk_sun[1] - sk_lightSun[1]
+    let dsz: f64 = sk_sun[2] - sk_lightSun[2]
+    let dmx: f64 = sk_moon[0] - sk_lightMoon[0]
+    let dmy: f64 = sk_moon[1] - sk_lightMoon[1]
+    let dmz: f64 = sk_moon[2] - sk_lightMoon[2]
+    let mut refreshLighting: bool = !sk_lightCacheValid or sk_lightingDirty
+    if (dsx * dsx + dsy * dsy + dsz * dsz) > 1.0e-7 or (dmx * dmx + dmy * dmy + dmz * dmz) > 1.0e-6 {
+        refreshLighting = true
+    }
+    let dcov: f64 = cover - sk_lightCover
+    let dstorm: f64 = storm - sk_lightStorm
+    if dcov * dcov > 4.0e-6 or dstorm * dstorm > 1.0e-4 {
+        refreshLighting = true
+    }
+    let edge: f64 = wnSmooth(el, -0.03, 0.05)
+    if refreshLighting {
+        # Direct sunlight and ambient sky change slowly. Recompute their atmosphere samples only
+        # when the sun, moon or weather has moved far enough to affect visible lighting.
+        let mut tr: array<f64, 3> = []
+        let tp: ptr<f64> = tr
+        skTransmit(el, tp)
+        sk_sunTrans[0] = tp[0]
+        sk_sunTrans[1] = tp[1]
+        sk_sunTrans[2] = tp[2]
+        let cloudDim: f64 = 1.0 - 0.80 * cover * (1.0 - 0.25 * storm)
+        let e0: f64 = 1.25 * edge * cloudDim
+        sk_sunLight[0] = tp[0] * e0
+        sk_sunLight[1] = tp[1] * e0
+        sk_sunLight[2] = tp[2] * e0
+        let mut amb: array<f64, 3> = [0.0, 0.0, 0.0]
+        let mut wsum: f64 = 0.0
+        for a in 0 to 4 {
+            for b in 0 to 3 {
+                let eel: f64 = 0.15 + 0.4 * (b as f64)
+                let az: f64 = (a as f64) * 1.5708
+                let ce: f64 = cos(asin(eel))
+                let dx: f64 = ce * cos(az)
+                let dz: f64 = ce * sin(az)
+                skyColor(dx, eel, dz, cp)
+                let wgt: f64 = eel * ce
+                amb[0] = amb[0] + cp[0] * wgt
+                amb[1] = amb[1] + cp[1] * wgt
+                amb[2] = amb[2] + cp[2] * wgt
+                wsum = wsum + wgt
+            }
+        }
+        let grey: f64 = 0.50 * wnSmooth(el, -0.10, 0.25)
+        let tw: f64 = wnSmooth(el, -0.16, 0.0) * (1.0 - wnSmooth(el, 0.04, 0.30))
+        let ao: f64 = 0.95 * (1.0 - 0.15 * cover)
+        sk_ambient[0] = skMix(amb[0] / wsum * ao * 0.72, grey * 0.9, 0.55 * cover) + 0.006 + 0.100 * sk_night + 0.045 * tw
+        sk_ambient[1] = skMix(amb[1] / wsum * ao * 0.72, grey * 0.95, 0.55 * cover) + 0.008 + 0.125 * sk_night + 0.055 * tw
+        sk_ambient[2] = skMix(amb[2] / wsum * ao * 0.72, grey * 1.05, 0.55 * cover) + 0.016 + 0.210 * sk_night + 0.080 * tw
+        sk_lightSun[0] = sk_sun[0]
+        sk_lightSun[1] = sk_sun[1]
+        sk_lightSun[2] = sk_sun[2]
+        sk_lightMoon[0] = sk_moon[0]
+        sk_lightMoon[1] = sk_moon[1]
+        sk_lightMoon[2] = sk_moon[2]
+        sk_lightCover = cover
+        sk_lightStorm = storm
+        sk_lightingDirty = false
+        sk_lightCacheValid = true
+    }
+    # fog: the sky color at the horizon in the camera's heading, greyer under cloud
+    let fl: f64 = sqrt(fwdX * fwdX + fwdZ * fwdZ) + 1.0e-9
+    skyColor(fwdX / fl, 0.035, fwdZ / fl, cp)
+    let fg: f64 = (cp[0] + cp[1] + cp[2]) * 0.3333
+    sk_fogCol[0] = skMix(cp[0], fg * 0.95 + 0.02, 0.55 * cover)
+    sk_fogCol[1] = skMix(cp[1], fg * 1.0 + 0.02, 0.55 * cover)
+    sk_fogCol[2] = skMix(cp[2], fg * 1.04 + 0.02, 0.55 * cover)
+    # the directional light is the sun while it is up and the moon after it
+    let ws: f64 = sk_sunLight[0] + sk_sunLight[1] + sk_sunLight[2]
+    let wm: f64 = ml * 3.0
+    let mut lx: f64 = sk_sun[0] * ws + sk_moon[0] * wm
+    let mut ly: f64 = sk_sun[1] * ws + sk_moon[1] * wm
+    let mut lz: f64 = sk_sun[2] * ws + sk_moon[2] * wm
+    let ll: f64 = sqrt(lx * lx + ly * ly + lz * lz)
+    if ll < 1.0e-6 {
+        lx = sk_sun[0]
+        ly = sk_sun[1]
+        lz = sk_sun[2]
+    } else {
+        lx = lx / ll
+        ly = ly / ll
+        lz = lz / ll
+    }
+    if ly < 0.04 {
+        ly = 0.04
+    }
+    sk_lightDir[0] = lx
+    sk_lightDir[1] = ly
+    sk_lightDir[2] = lz
+    let lr: f64 = sk_sunLight[0] + ml * 0.80
+    let lg: f64 = sk_sunLight[1] + ml * 0.88
+    let lb: f64 = sk_sunLight[2] + ml * 1.00
+    rr_set_light(lx, ly, lz, lr, lg, lb, sk_ambient[0], sk_ambient[1], sk_ambient[2])
+    rr_set_sky(0.15, 0.33, 0.74, sk_fogCol[0], sk_fogCol[1], sk_fogCol[2], 1.0 - 0.9 * cover)
+    rr_set_fog(fogK, 40000.0)
+    # parameters for the sky pass
+    rr_set_param(RP_TIME, sk_time)
+    rr_set_param(RP_CAMX, camx)
+    rr_set_param(RP_CAMZ, camz)
+    rr_set_param(RP_WINDX, cos(windDir))
+    rr_set_param(RP_WINDZ, sin(windDir))
+    rr_set_param(RP_NIGHT, sk_lamp)
+    rr_set_param(RP_MOONX, sk_moon[0])
+    rr_set_param(RP_MOONY, sk_moon[1])
+    rr_set_param(RP_MOONZ, sk_moon[2])
+    rr_set_param(RP_MOONK, wnSmooth(mel, -0.06, 0.02))
+    let starK: f64 = (1.0 - wnSmooth(el, -0.30, -0.08)) * (1.0 - cover * 0.95) * (1.0 - 0.6 * sk_moonFrac * wnSmooth(mel, 0.0, 0.3))
+    rr_set_param(RP_STARS, starK * 0.95)
+    rr_set_param(RP_MILKY, starK * (1.0 - 0.8 * sk_moonFrac * wnSmooth(mel, 0.0, 0.3)))
+    # the rotation of the star field: about the celestial pole by the sidereal angle
+    let lat: f64 = sk_lat * DEG
+    let ax: f64 = 0.0
+    let ay: f64 = sin(lat)
+    let az2: f64 = cos(lat)
+    let th: f64 = -((sk_hours - 12.0) * 15.0 + (sk_day - 1.0) * 0.9856 + 120.0) * DEG
+    let c: f64 = cos(th)
+    let s: f64 = sin(th)
+    let t1: f64 = 1.0 - c
+    rr_set_param(RP_ROT, c + ax * ax * t1)
+    rr_set_param(RP_ROT + 1, ax * ay * t1 - az2 * s)
+    rr_set_param(RP_ROT + 2, ax * az2 * t1 + ay * s)
+    rr_set_param(RP_ROT + 3, ay * ax * t1 + az2 * s)
+    rr_set_param(RP_ROT + 4, c + ay * ay * t1)
+    rr_set_param(RP_ROT + 5, ay * az2 * t1 - ax * s)
+    rr_set_param(RP_ROT + 6, az2 * ax * t1 - ay * s)
+    rr_set_param(RP_ROT + 7, az2 * ay * t1 + ax * s)
+    rr_set_param(RP_ROT + 8, c + az2 * az2 * t1)
+    rr_set_param(RP_CLOUD_COVER, cover)
+    rr_set_param(RP_CLOUD_H, 2400.0)
+    rr_set_param(RP_CLOUD_OX, sk_cloudOx)
+    rr_set_param(RP_CLOUD_OZ, sk_cloudOz)
+    rr_set_param(RP_CLOUD_SHADOW, 0.55 * cover * (1.0 - 0.4 * storm))
+    # the colour of a lit cloud and of its shaded base: the sun and the sky ambient. A storm is darker.
+    let dk: f64 = 1.0 - 0.55 * storm
+    let sl0: f64 = sk_sunLight[0] * 0.80 + sk_ambient[0] * 1.1
+    let sl1: f64 = sk_sunLight[1] * 0.80 + sk_ambient[1] * 1.1
+    let sl2: f64 = sk_sunLight[2] * 0.80 + sk_ambient[2] * 1.1
+    rr_set_param(RP_CLOUD_LIT, sl0 * dk)
+    rr_set_param(RP_CLOUD_LIT + 1, sl1 * dk)
+    rr_set_param(RP_CLOUD_LIT + 2, sl2 * dk)
+    rr_set_param(RP_CLOUD_SHADE, (sk_ambient[0] * 1.15 + ml * 0.4) * dk * 0.85)
+    rr_set_param(RP_CLOUD_SHADE + 1, (sk_ambient[1] * 1.15 + ml * 0.4) * dk * 0.85)
+    rr_set_param(RP_CLOUD_SHADE + 2, (sk_ambient[2] * 1.25 + ml * 0.45) * dk * 0.85)
+    # the sun disc in display units, redder low in the sky
+    rr_set_param(RP_SUNDISC, sk_sunTrans[0] * 3.2 * edge)
+    rr_set_param(RP_SUNDISC + 1, sk_sunTrans[1] * 3.2 * edge)
+    rr_set_param(RP_SUNDISC + 2, sk_sunTrans[2] * 3.2 * edge)
+}
+
+# The light direction used for the ground: the sun in daylight, the moon at night.
+export function skyLightDir(out: ptr<f64>) -> void {
+    out[0] = sk_lightDir[0]
+    out[1] = sk_lightDir[1]
+    out[2] = sk_lightDir[2]
+}

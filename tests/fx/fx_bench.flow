@@ -1,0 +1,188 @@
+# Frame cost of every effect. A fixed scene (the start of the long straight, a parked car with slip on every wheel) is
+# drawn with the whole frame sequence of libraries/game-engine/src/fx at 1440 x 900 and 2880 x 1800. Each row switches on one effect alone on
+# top of the bare world frame, then everything. Times are the mean of the final 16 of 24 frames after 8 warm-up frames, in ms, wall clock
+# of the machine as it is: run it when the machine is quiet for numbers that mean something.
+#   flow run tests/fx/fx_bench.flow
+import world.terrain { wtHeight }
+import world.scene { wscInit, wscSetDetail, wscBegin }
+import world.weather { wwSet, wwUpdate }
+import render.raster { rr_set_size, rr_set_post, rr_now_ms, rr_threads_used, rr_set_threads, rr_stage_ms, rr_gpu_ms }
+import fx.fxcore { FxConfig, FxIn, fx_config_new, fx_in_new, fx_config_default, fx_terrain_warm, fx_scene_prepare_ms, fx_scene_run_ms, fx_wet_tiles_ms, fx_haze_ms }
+import fx.fxframe { fx_open, fx_frame_begin, fx_frame_end, fx_draw_car, fx_draw_world, fx_set_chase, fx_cam, fx_fov, fx_mirror_count, fx_mirror_id, fx_mirror_begin, fx_mirror_cam, fx_mirror_fov, fx_mirror_end, fx_ms }
+
+extern {
+    function printf(fmt: string, ...) -> i32
+}
+
+function place(fi: ptr<FxIn>, x: f64) -> void {
+    let y: f64 = wtHeight(x, 0.0) + 0.55
+    fi.px = x
+    fi.py = y
+    fi.pz = 0.0
+    fi.speed = 24.0
+    fi.vx = 24.0
+    fi.rpm = 3800.0
+    fi.throttle = 0.6
+    fi.brake = 0.0
+    fi.surface = 1
+    fi.hub0x = x + 1.3
+    fi.hub0z = -0.78
+    fi.hub1x = x + 1.3
+    fi.hub1z = 0.78
+    fi.hub2x = x - 1.3
+    fi.hub2z = -0.78
+    fi.hub3x = x - 1.3
+    fi.hub3z = 0.78
+    fi.hub0y = y - 0.2
+    fi.hub1y = y - 0.2
+    fi.hub2y = y - 0.2
+    fi.hub3y = y - 0.2
+    fi.slip0 = 40000.0
+    fi.slip1 = 40000.0
+    fi.slip2 = 40000.0
+    fi.slip3 = 40000.0
+    fi.slipv0 = 6.0
+    fi.slipv1 = 6.0
+    fi.slipv2 = 6.0
+    fi.slipv3 = 6.0
+    fi.load0 = 4500.0
+    fi.load1 = 4500.0
+    fi.load2 = 4200.0
+    fi.load3 = 4200.0
+    fi.disc0 = 520.0
+    fi.disc1 = 520.0
+}
+
+function setup(c: ptr<FxConfig>, cam: i32, shadows: i32, particles: i32, wet: i32, lights: i32, post: i32, mirrors: i32, details: i32, master: i32) -> void {
+    fx_config_default(c)
+    c.cam = cam
+    c.shadows = shadows
+    c.particles = particles
+    c.precip = wet
+    c.wet = wet
+    c.lights = lights
+    c.post = post
+    c.mirrors = mirrors
+    c.car_details = details
+    c.master = master
+    c.auto_lights = 1
+    c.headlights = 1
+}
+
+function run(c: ptr<FxConfig>, fi: ptr<FxIn>, w: i32, h: i32, hours: f64, frames: i32) -> f64 {
+    let mut stages: array<f64, 12> = []
+    let mut shadows: array<f64, 4> = []
+    let mut sum: f64 = 0.0
+    let mut n: i32 = 0
+    for f in 0 to frames + 8 {
+        let t0: f64 = rr_now_ms()
+        fi.time = (f as f64) / 30.0
+        fi.dt = 1.0 / 30.0
+        fi.hours = hours
+        fi.wheel_angle = 0.4 * sin(fi.time)
+        place(fi, 40.0 + 0.8 * (f as f64))
+        fx_set_chase(fi.px - 7.0, wtHeight(fi.px - 7.0, 0.0) + 2.6, 0.0, 7.0, -2.0, 0.0)
+        fx_frame_begin(c, fi)
+        let nm: i32 = fx_mirror_count(c)
+        for k in 0 to nm {
+            let id: i32 = fx_mirror_id(k)
+            fx_mirror_begin(id, fi, w)
+            wscSetDetail(0.7, 3000.0, 60.0, 600.0)
+            wscBegin(fx_mirror_cam(id, 0), fx_mirror_cam(id, 1), fx_mirror_cam(id, 2), fx_mirror_cam(id, 3), fx_mirror_cam(id, 4), fx_mirror_cam(id, 5), fx_mirror_fov(id), hours, 6, 2)
+            fx_mirror_end(id)
+        }
+        rr_set_size(w, h)
+        rr_set_post(1, 0.12)
+        wscSetDetail(3.0 * (w as f64) / 1440.0, 6000.0, 130.0, 1100.0)
+        wscBegin(fx_cam(0), fx_cam(1), fx_cam(2), fx_cam(3), fx_cam(4), fx_cam(5), fx_fov(), hours, 24, 10)
+        fx_draw_car(c, fi)
+        fx_draw_world(c, fi)
+        fx_frame_end(c, fi, w, h)
+        wwUpdate(1.0 / 30.0)
+        if f >= 8 {
+            sum = sum + (rr_now_ms() - t0)
+            n = n + 1
+            for j in 0 to 3 { stages[j] = stages[j] + rr_stage_ms(j) }
+            for j in 0 to 4 { stages[j + 3] = stages[j + 3] + fx_ms(j) }
+            for j in 0 to 5 { stages[j + 7] = stages[j + 7] + rr_gpu_ms(j) }
+            for j in 0 to 4 { shadows[j] = shadows[j] + fx_ms(j + 6) }
+        }
+    }
+    for j in 0 to 12 { stages[j] = stages[j] / (n as f64) }
+    for j in 0 to 4 { shadows[j] = shadows[j] / (n as f64) }
+    printf("STAGES transform=%.3f raster_effects=%.3f resolve=%.3f fx_begin=%.3f fx_end=%.3f interior=%.3f fx_post=%.3f upload=%.3f encode=%.3f gpu=%.3f wait=%.3f readback=%.3f\n", stages[0], stages[1], stages[2], stages[3], stages[4], stages[5], stages[6], stages[7], stages[8], stages[9], stages[10], stages[11])
+    printf("FX_BEGIN camera_lights=%.3f shadow_clear=%.3f terrain_shadow=%.3f shadow_casters=%.3f\n", shadows[0], shadows[1], shadows[2], shadows[3])
+    printf("SCENE prepare=%.3f run=%.3f wet=%.3f haze=%.3f\n", fx_scene_prepare_ms(), fx_scene_run_ms(), fx_wet_tiles_ms(), fx_haze_ms())
+    return sum / (n as f64)
+}
+
+function table(w: i32, h: i32) -> void {
+    let c: ptr<FxConfig> = fx_config_new()
+    let fi: ptr<FxIn> = fx_in_new()
+    fi.fx = 1.0
+    fi.uy = 1.0
+    fi.rz = 1.0
+    printf("\n%d x %d, %d render threads\n", w, h, rr_threads_used())
+    printf("%-34s %9s %9s\n", "configuration (ms per frame)", "day", "night rain")
+    for pass in 0 to 2 {
+    }
+    let names: array<string, 11> = ["world only (effects off)", "shadows (maps, ring, scene pass)", "particles (2600) and precipitation", "lights, wet roads, haze (night rain)", "post: exposure bloom glare blur grade", "cockpit interior", "cockpit interior and 3 mirrors", "car details (lamps, plates, discs)", "all but the cockpit", "all, cockpit view", "all, hood view with wipers"]
+    for k in 0 to 11 {
+        let mut dayMs: f64 = 0.0
+        let mut nightMs: f64 = 0.0
+        for tod in 0 to 2 {
+            if tod == 0 {
+                wwSet(0, true)
+            } else {
+                wwSet(2, true)
+            }
+            let hours: f64 = if tod == 0 { 11.0 } else { 23.0 }
+            if k == 0 {
+                setup(c, 0, 0, 0, 0, 0, 0, 0, 0, 1)
+                c.particles = 0
+                c.precip = 0
+                c.wet = 0
+            } elif k == 1 {
+                setup(c, 0, 1, 0, 0, 0, 0, 0, 0, 1)
+            } elif k == 2 {
+                setup(c, 0, 0, 1, 0, 0, 0, 0, 0, 1)
+                c.precip = 1
+            } elif k == 3 {
+                setup(c, 0, 0, 0, 1, 1, 0, 0, 0, 1)
+            } elif k == 4 {
+                setup(c, 0, 0, 0, 0, 0, 1, 0, 0, 1)
+            } elif k == 5 {
+                setup(c, 3, 0, 0, 0, 0, 0, 0, 0, 1)
+            } elif k == 6 {
+                setup(c, 3, 0, 0, 0, 0, 0, 1, 0, 1)
+            } elif k == 7 {
+                setup(c, 0, 0, 0, 0, 0, 0, 0, 61, 1)
+            } elif k == 8 {
+                setup(c, 0, 1, 1, 1, 1, 1, 0, 61, 1)
+            } elif k == 9 {
+                setup(c, 3, 1, 1, 1, 1, 1, 1, 61, 1)
+            } else {
+                setup(c, 1, 1, 1, 1, 1, 1, 0, 61, 1)
+            }
+            let ms: f64 = run(c, fi, w, h, hours, 24)
+            if tod == 0 {
+                dayMs = ms
+            } else {
+                nightMs = ms
+            }
+        }
+        printf("%-34s %9.2f %9.2f\n", names[k], dayMs, nightMs)
+    }
+}
+
+function main() -> i32 {
+    if !wscInit() or !fx_open(5120, 2880) {
+        println("init failed")
+        return 1
+    }
+    if rr_threads_used() > 12 { rr_set_threads(12) }
+    fx_terrain_warm(16000)
+    table(1440, 900)
+    table(2880, 1800)
+    return 0
+}

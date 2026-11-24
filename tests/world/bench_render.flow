@@ -1,0 +1,139 @@
+# Frame-time benchmark of the real world at several internal resolutions and thread counts. It
+# prints one line per case: output size, threads, the viewpoint, the mean and the median frame
+# time in ms and the stage split (scene selection, transform, raster, resolve). Not a pass or
+# fail test. test_frame_guard.flow turns a slice of it into a bound.
+#
+#   flow run tests/world/bench_render.flow
+
+import world.terrain { wtInit, wtHeight }
+import world.scene { wscInit, wscSetDetail, wscBegin, wscFinish }
+import world.weather { wwSet }
+import world.stream { wmDrawn }
+import world.objects { woInstances }
+import render.raster { rr_now_ms, rr_set_size, rr_set_post, rr_set_threads, rr_stage_ms, rr_threads_used }
+
+extern {
+    function calloc(n: i64, size: i64) -> ptr<void>
+    function proc_pidinfo(pid: i32, flavor: i32, arg: u64, buf: ptr<void>, size: i32) -> i32
+    function getpid() -> i32
+}
+
+function rss() -> i64 {
+    let buf: ptr<i64> = calloc(32, 8) as ptr<i64>
+    let r: i32 = proc_pidinfo(getpid(), 4, 0, buf as ptr<void>, 232)
+    return buf[1]
+}
+
+function sortSmall(a: ptr<f64>, n: i32) -> void {
+    for i in 1 to n {
+        let v: f64 = a[i]
+        let mut j: i32 = i - 1
+        while j >= 0 and a[j] > v {
+            a[j + 1] = a[j]
+            j = j - 1
+        }
+        a[j + 1] = v
+    }
+}
+
+function runCase(ow: i32, oh: i32, threads: i32, view: i32, frames: i32) -> void {
+    rr_set_threads(threads)
+    rr_set_size(ow, oh)
+    rr_set_post(1, 0.12)
+    let mut cx: f64 = 0.0
+    let mut cz: f64 = 0.0
+    let mut dx: f64 = 1.0
+    let mut dy: f64 = -0.03
+    let mut dz: f64 = 0.0
+    let mut far: f64 = 10000.0
+    let mut qk: f64 = 3.0 * (ow as f64) / 1440.0
+    if qk < 2.2 {
+        qk = 2.2
+    }
+    if qk > 4.2 {
+        qk = 4.2
+    }
+    let mut camAdd: f64 = 2.4
+    if view == 1 {
+        cx = 5200.0
+        cz = 2600.0
+        dx = 0.4
+        dz = -0.9
+    }
+    if view == 2 {
+        cx = -1500.0
+        cz = -13500.0
+        dx = 1500.0
+        dy = -9800.0
+        dz = 13500.0
+        far = 60000.0
+        qk = qk * 2.6
+        camAdd = 9800.0
+    }
+    wscSetDetail(qk, far, 130.0, 1000.0)
+    let mut cy: f64 = wtHeight(cx, cz) + camAdd
+    if view == 2 {
+        cy = 9800.0
+    }
+    let times: ptr<f64> = calloc(frames as i64, 8) as ptr<f64>
+    let mut sScene: f64 = 0.0
+    let mut sA: f64 = 0.0
+    let mut sB: f64 = 0.0
+    let mut sC: f64 = 0.0
+    let mut tris: i32 = 0
+    for f in 0 to frames + 12 {
+        let t0: f64 = rr_now_ms()
+        let n: i32 = wscBegin(cx, cy, cz, dx, dy, dz, 62.0, 11.0, 200, 40)
+        let t1: f64 = rr_now_ms()
+        tris = wscFinish(ow, oh)
+        let t2: f64 = rr_now_ms()
+        if f >= 12 {
+            times[f - 12] = t2 - t0
+            sScene = sScene + (t1 - t0)
+            sA = sA + rr_stage_ms(0)
+            sB = sB + rr_stage_ms(1)
+            sC = sC + rr_stage_ms(2)
+        }
+    }
+    sortSmall(times, frames)
+    let mut mean: f64 = 0.0
+    for i in 0 to frames {
+        mean = mean + times[i]
+    }
+    mean = mean / (frames as f64)
+    let fd: f64 = frames as f64
+    println(ow)
+    println(oh)
+    println(threads)
+    println(view)
+    println(mean)
+    println(times[frames / 2])
+    println(sScene / fd)
+    println(sA / fd)
+    println(sB / fd)
+    println(sC / fd)
+    println(tris)
+    println(wmDrawn())
+    println(woInstances())
+}
+
+function main() -> i32 {
+    if !wscInit() {
+        return 1
+    }
+    wwSet(0, true)
+    println("columns: width, height, threads, view, mean ms, median ms, scene ms, transform ms, raster ms, resolve ms, triangles, chunks, objects")
+    let ws: array<i32, 5> = [480, 960, 1440, 1920, 2880]
+    let hs: array<i32, 5> = [300, 600, 900, 1200, 1800]
+    for v in 0 to 3 {
+        for r in 0 to 5 {
+            runCase(ws[r], hs[r], 14, v, 40)
+        }
+    }
+    for r in 0 to 5 {
+        runCase(ws[r], hs[r], 1, 0, 10)
+    }
+    println("resident memory after all cases, MB:")
+    println((rss() as f64) / 1048576.0)
+    return 0
+}

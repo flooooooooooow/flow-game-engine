@@ -1,0 +1,154 @@
+# Terrain level of detail and streaming under the two conditions that make chunks pop.
+#
+# A. Level-of-detail flicker. The camera sits at a split distance with a 50 cm shake. A node
+#    that sits at its split distance flips between its coarse and fine form from frame to frame.
+#    A flip is a frame whose set of drawn chunks equals the set two frames ago and differs from
+#    the frame between. Without hysteresis there are flips, with it there are none.
+#
+# B. Stand-in chunks. The camera flies at 200 m/s at the largest quality factor of the live view
+#    (4.2) with the 24 chunk generations a frame of the live loop. Frames 90 to 259 are counted, after the
+#    pool has filled. Chunks that are selected but not yet generated are drawn as their
+#    coarser ancestor and then replaced, which shows as terrain popping into place. The prefetch
+#    generates the chunks around a point ahead of the camera before they are selected.
+#
+# POLISH_HYST=0 and POLISH_PREFETCH=0 switch the two fixes off, which is the old behaviour.
+
+import std.process { proc_getenv }
+import world.terrain { wtInit, wtHeight }
+import world.scene { wscInit, wscSetDetail, wscBegin, wscFinish }
+import world.weather { wwSet }
+import world.stream { wmMissing, wmDrawn, wmDrawnInfo, wmSetHysteresis, wmSetPrefetch }
+import world.chunk { wcSize, wcOriginX, wcOriginZ }
+import render.raster { rr_set_size, rr_set_post }
+
+extern {
+    function calloc(n: i64, size: i64) -> ptr<void>
+    function atoi(s: string) -> i32
+}
+
+function envInt(name: string, def: i32) -> i32 {
+    let v: string = proc_getenv(name)
+    if strlen(v) == 0 {
+        return def
+    }
+    return atoi(v)
+}
+
+# A checksum of the set of drawn chunks, independent of their order. Only chunks well inside the
+# view count: one at the edge of the frustum changes with the camera's side step without showing.
+function signature(cx: f64, cz: f64, dump: i32) -> i64 {
+    let mut sum: i64 = 0
+    let n: i32 = wmDrawn()
+    let out: ptr<i32> = calloc(8, 4) as ptr<i32>
+    for i in 0 to n {
+        wmDrawnInfo(i, out)
+        let cs: f64 = wcSize(out[0])
+        let ox: f64 = wcOriginX(out[0], out[1]) + cs * 0.5 - cx
+        let oz: f64 = wcOriginZ(out[0], out[2]) + cs * 0.5 - cz
+        if ox < cs or oz > 0.3 * ox or oz < -0.3 * ox {
+            continue
+        }
+        let k: i64 = ((out[0] as i64) * 1000003 + (out[1] as i64)) * 998244353 + (out[2] as i64) * 7919 + 17
+        sum = sum + k * k
+        if dump > 0 {
+            println(out[0])
+            println(ox)
+            println(oz)
+        }
+    }
+    return sum
+}
+
+function main() -> i32 {
+    if !wscInit() {
+        return 1
+    }
+    wwSet(0, true)
+    rr_set_size(640, 360)
+    rr_set_post(1, 0.0)
+    wscSetDetail(3.0, 10000.0, 130.0, 1600.0)
+    wmSetHysteresis(envInt("POLISH_HYST", 1) == 1)
+    let prefetch: bool = envInt("POLISH_PREFETCH", 1) == 1
+    let mut fails: i32 = 0
+
+    # A. flicker. A level-1 node 192 m ahead sits at its split distance (64 m x quality 3) at
+    # x = -640, and the shake moves the camera 50 cm either side of it.
+    let mut flips: i32 = 0
+    let mut changes: i32 = 0
+    let mut s1: i64 = 0
+    let mut s2: i64 = 0
+    for f in 0 to 160 {
+        let shake: f64 = 0.5 * (1.0 - 2.0 * ((f % 2) as f64))
+        let x: f64 = -640.0 + shake
+        let z: f64 = 0.0
+        let mut gc: i32 = 24
+        if f < 3 {
+            gc = 400
+        }
+        wscBegin(x, wtHeight(x, z) + 2.4, z, 1.0, -0.03, 0.0, 62.0, 11.0, gc, 10)
+        wscFinish(640, 360)
+        let sg: i64 = signature(-640.0, 0.0, 0)
+        if f >= 10 {
+            if sg != s1 {
+                changes = changes + 1
+            }
+            if sg == s2 and sg != s1 {
+                flips = flips + 1
+            }
+        }
+        s2 = s1
+        s1 = sg
+    }
+    println("A. frames whose chunk set changed, flips back to the set of two frames ago (150 frames):")
+    println(changes)
+    println(flips)
+    if flips > 2 {
+        println("FAIL the level of detail flickers")
+        fails = fails + 1
+    }
+
+    # B. stand-ins, at the largest quality factor of the live view (4.2 at native Retina size), where
+    # the selection is largest and the chunk pool is under the most pressure
+    wscSetDetail(4.2, 10000.0, 130.0, 1600.0)
+    let mut standIn: i32 = 0
+    let mut standFrames: i32 = 0
+    let mut pre: i32 = 0
+    for f in 0 to 260 {
+        let x: f64 = -2000.0 + 3.33 * (f as f64)
+        let mut gc: i32 = envInt("POLISH_GEN", 24)
+        if f < 3 {
+            gc = 400
+        }
+        if prefetch {
+            wmSetPrefetch(300.0, 0.0, 1500.0)
+        } else {
+            wmSetPrefetch(0.0, 0.0, 0.0)
+        }
+        wscBegin(x, wtHeight(x, 0.0) + 2.4, 0.0, 1.0, -0.03, 0.0, 62.0, 11.0, gc, 10)
+        wscFinish(640, 360)
+        if f >= 90 {
+            let m: i32 = wmMissing()
+            standIn = standIn + m
+            if m > 0 {
+                standFrames = standFrames + 1
+                if envInt("POLISH_DEBUG", 0) > 0 {
+                    println("stand-in frame, count:")
+                    println(f)
+                    println(m)
+                }
+            }
+        }
+    }
+    println("B. stand-in chunks summed, frames with any (170 frames at 24 generations a frame):")
+    println(standIn)
+    println(standFrames)
+    if standFrames > 8 {
+        println("FAIL terrain is drawn as a coarse stand-in before it is generated")
+        fails = fails + 1
+    }
+    if fails == 0 {
+        println("PASS test_polish_stream")
+        return 0
+    }
+    return 1
+}

@@ -1,0 +1,700 @@
+# @module world.scene
+# Builds and draws one frame of the world: time of day and weather become sky, light and fog
+# settings, the terrain and objects are submitted, then the soups for the sea, the road markings
+# and whatever the caller adds. The caller draws the car and the HUD around `wscBegin` and
+# `wscFinish`.
+
+import world.noise { wnSmooth, wnClamp }
+import sky.sky { skyInit, skySetClock, skyUpdate, skyLightDir, skySunLight, skyAmbient, skySunElevation, skyLampLevel }
+import world.base { WORLD_HALF, WATER_LEVEL, wbAbs }
+import world.terrain { wtInit, wtHeight, wtTownAt }
+import world.road { wrNodeCount, wrNodeX, wrNodeZ, wrNodeHeading, wrNodeKind, wrNodeRoad, wrHalfWidth, wrNodeNear2, wrRoadCount, wrRoadStart, wrRoadEnd, wrCellRange, wrCellNode }
+import world.weather { wwCloud, wwFogDensity, wwWetness, wwRain, wwPreset, wwSnowLine, wwWindSpeed, wwWindDir }
+import world.stream { wmInit, wmFrame }
+import world.objects { woInit, woFrame, woNear }
+import nature.assets { NK_LAMP }
+import world.soup { wuInit, wuSetCamera, wuSetLight, wuReset, wuLit, wuVert, wuTri, wuQuad, wuTri3, wuSubmit, wuSubmitClass, wuTriCount, WU_MARK, WU_SHADE, WU_ROAD2, WU_FAR, WU_GLOW }
+import nature.assets { naDetailTable }
+import render.raster { RP_SEAS_R, RP_TREESNOW, RP_GRASS_R, rr_pack_rgb, rr_add_soup_class, RT_DETAIL, rr_set_table, RP_DETAIL, RP_SKYGRID, RP_WINDK, rr_set_param, rr_add_soup, rr_init, rr_set_size, rr_set_camera, rr_set_light, rr_set_sky, rr_set_fog, rr_set_haze, rr_set_wet, rr_set_snow, rr_set_post, rr_begin, rr_render, rr_resolve, rr_draw_rain, rr_threads_used, rr_now_ms }
+
+let mut wsc_sunx: f64 = 0.0
+let mut wsc_suny: f64 = 1.0
+let mut wsc_sunz: f64 = 0.0
+let mut wsc_sunElev: f64 = 0.8
+let mut wsc_camx: f64 = 0.0
+let mut wsc_camy: f64 = 0.0
+let mut wsc_camz: f64 = 0.0
+let mut wsc_frame: i32 = 0
+let mut wsc_quality: f64 = 3.0
+let mut wsc_far: f64 = 10000.0
+let mut wsc_fullR: f64 = 130.0
+let mut wsc_billR: f64 = 1000.0
+let mut wsc_markTris: i32 = 0
+
+# Longitudinal centre-mark dimensions derive from the world road station spacing.
+export const WSC_MARK_EVERY_NODES: i32 = 2
+export const WSC_MARK_DASH_FRACTION: f64 = 0.6
+let mut wsc_season: i32 = 1
+let mut wsc_detail: f64 = 1.0
+let mut wsc_skyGrid: f64 = 3.0
+let mut wsc_streamMs: f64 = 0.0
+let mut wsc_objectsMs: f64 = 0.0
+let mut wsc_atmosMs: f64 = 0.0
+let mut wsc_seaMs: f64 = 0.0
+let mut wsc_roadRestMs: f64 = 0.0
+
+export function wscStreamMs() -> f64 {
+    return wsc_streamMs
+}
+
+export function wscObjectsMs() -> f64 {
+    return wsc_objectsMs
+}
+
+export function wscAtmosMs() -> f64 {
+    return wsc_atmosMs
+}
+
+export function wscSeaMs() -> f64 {
+    return wsc_seaMs
+}
+
+export function wscRoadRestMs() -> f64 {
+    return wsc_roadRestMs
+}
+
+# Quality of the ground detail (0 off, 1 reduced, 2 full) and of the clouds (2 fine grid, 3 default, 4 coarse, 8 very coarse).
+export function wscSetQuality(detail: f64, skyGrid: f64) -> void {
+    wsc_detail = detail
+    wsc_skyGrid = skyGrid
+}
+
+export function wscInit() -> bool {
+    if !rr_init(5120, 2880, 0) {
+        return false
+    }
+    wtInit()
+    skyInit()
+    wuInit()
+    wmInit(900)
+    woInit(1000)
+    rr_set_table(RT_DETAIL, naDetailTable())
+    return true
+}
+
+export function wscSetDetail(quality: f64, far: f64, fullR: f64, billR: f64) -> void {
+    wsc_quality = quality
+    wsc_far = far
+    wsc_fullR = fullR
+    wsc_billR = billR
+}
+
+export function wscSunElevation() -> f64 {
+    return wsc_sunElev
+}
+
+let mut wsc_dt: f64 = 0.016666667
+let mut wsc_fwdx: f64 = 1.0
+let mut wsc_fwdz: f64 = 0.0
+
+# The season: 0 spring, 1 summer, 2 autumn, 3 winter. It tints the leaves and the grass, puts snow on the
+# trees in winter and moves the snow line of the ground.
+export function wscSetSeason(i: i32) -> void {
+    wsc_season = i
+}
+
+export function wscSeason() -> i32 {
+    return wsc_season
+}
+
+export function wscSeasonName(i: i32) -> string {
+    if i == 0 {
+        return "SPRING"
+    }
+    if i == 2 {
+        return "AUTUMN"
+    }
+    if i == 3 {
+        return "WINTER"
+    }
+    return "SUMMER"
+}
+
+# Frame time in seconds for the clock and the clouds. Call before wscBegin each frame.
+export function wscSetFrameDt(dt: f64) -> void {
+    wsc_dt = dt
+}
+
+# Pushes the sky, the light and the fog for the current clock and weather to the renderer and to the
+# soups. The sky module owns the clock: wscBegin sets it only when its hours argument is not
+# negative.
+function wscAtmosphere(camAlt: f64) -> void {
+    let alt: f64 = wnClamp(camAlt, 0.0, 30000.0)
+    let k: f64 = wwFogDensity() * exp(-alt / 2600.0)
+    let ws: f64 = wwWindSpeed()
+    skyUpdate(wsc_dt, wwCloud(), wwRain(), k, ws, wwWindDir(), wsc_camx, wsc_camy, wsc_camz, wsc_fwdx, wsc_fwdz)
+    let mut l: array<f64, 3> = []
+    let lp: ptr<f64> = l
+    let mut sl: array<f64, 3> = []
+    let sp: ptr<f64> = sl
+    let mut am: array<f64, 3> = []
+    let ap: ptr<f64> = am
+    skyLightDir(lp)
+    skySunLight(sp)
+    skyAmbient(ap)
+    wsc_sunx = lp[0]
+    wsc_suny = lp[1]
+    wsc_sunz = lp[2]
+    wsc_sunElev = skySunElevation()
+    wuSetLight(lp[0], lp[1], lp[2], sp[0], sp[1], sp[2], ap[0], ap[1], ap[2])
+    rr_set_fog(k, wsc_far * 1.3 + 4000.0)
+    # the ramp reaches full haze at the far distance, so the end of the drawn terrain is the horizon
+    rr_set_haze(wsc_far * 0.62, wsc_far)
+    rr_set_wet(wwWetness())
+    let mut snowOff: f64 = 0.0
+    let mut lr: f64 = 1.0
+    let mut lg: f64 = 1.0
+    let mut lb: f64 = 1.0
+    let mut gr: f64 = 1.0
+    let mut gg: f64 = 1.0
+    let mut gb: f64 = 1.0
+    let mut ts: f64 = 0.0
+    if wsc_season == 0 {
+        lr = 1.05
+        lg = 1.14
+        lb = 0.78
+        gr = 0.95
+        gg = 1.08
+        gb = 0.86
+        snowOff = 80.0
+    } elif wsc_season == 2 {
+        lr = 1.75
+        lg = 0.92
+        lb = 0.38
+        gr = 1.35
+        gg = 0.95
+        gb = 0.55
+        snowOff = -120.0
+    } elif wsc_season == 3 {
+        lr = 0.62
+        lg = 0.60
+        lb = 0.58
+        gr = 0.9
+        gg = 0.93
+        gb = 0.97
+        ts = 0.85
+        snowOff = -750.0
+    }
+    rr_set_param(RP_SEAS_R, lr)
+    rr_set_param(RP_SEAS_R + 1, lg)
+    rr_set_param(RP_SEAS_R + 2, lb)
+    rr_set_param(RP_GRASS_R, gr)
+    rr_set_param(RP_GRASS_R + 1, gg)
+    rr_set_param(RP_GRASS_R + 2, gb)
+    rr_set_param(RP_TREESNOW, ts)
+    let mut snowAt: f64 = wwSnowLine() + snowOff
+    if wsc_season == 3 and wwSnowLine() > 0.0 and snowAt < 60.0 {
+        snowAt = 60.0
+    }
+    if wwSnowLine() <= 0.0 {
+        snowAt = wwSnowLine()
+    }
+    rr_set_snow(snowAt)
+    rr_set_param(RP_DETAIL, wsc_detail)
+    rr_set_param(RP_SKYGRID, wsc_skyGrid)
+    rr_set_param(RP_WINDK, 0.9 + 0.35 * ws)
+}
+
+# ---- the roads --------------------------------------------------------------------------------------
+# The road is drawn as a ribbon over the terrain, in three soups: the paved roads near the camera, the
+# unpaved ones near the camera, and every road out to 3.5 km. The terrain carries the road's colour as
+# well, but its vertices are 1 m apart at best, so the ribbon gives the edge lines, the wheel paths and
+# the wear, and keeps the road its true width at a distance, where the terrain is coarse.
+#
+# A paved road is cut into 15 bands across its 8.4 m: shoulder, edge line, lane, wheel path, the strip
+# between the wheel paths, wheel path, lane, the centre line, and the same again on the other side. Each
+# band of each segment has its own tone from a hash of the segment, with patches that are lighter or
+# darker, hairline cracks, tar snakes, edge lines and centre dashes that have worn thin or gone, and wheel
+# paths that are polished darker. Near a junction the lines are left off. In a town the road has a kerb
+# and a pavement. At night, pools of warm light lie under the lamps.
+
+let mut wsc_jx: array<f64, 8> = []
+let mut wsc_jz: array<f64, 8> = []
+let mut wsc_nj: i32 = 0
+let mut wsc_lampBuf: ptr<f32> = null
+let mut wsc_wetK: f64 = 0.0
+let mut wsc_roadH: ptr<f64> = null
+let mut wsc_roadHReady: ptr<i32> = null
+let mut wsc_roadHCount: i32 = 0
+let mut wsc_roadNearMs: f64 = 0.0
+let mut wsc_roadFarMs: f64 = 0.0
+
+export function wscRoadNearMs() -> f64 {
+    return wsc_roadNearMs
+}
+
+export function wscRoadFarMs() -> f64 {
+    return wsc_roadFarMs
+}
+
+function wscHash(a: i32, b: i32, c: i32) -> f64 {
+    return wnRand(a, b, c + 7100)
+}
+
+# Heights of a station row at A and B are five samples at lateral -hw, -hw / 2, 0, hw / 2, hw. This
+# interpolates one at lateral s.
+function wscH(h: ptr<f64>, hw: f64, s: f64) -> f64 {
+    let u: f64 = (s / hw + 1.0) * 2.0
+    let mut i: i32 = u as i32
+    if i < 0 {
+        i = 0
+    }
+    if i > 3 {
+        i = 3
+    }
+    let t: f64 = u - (i as f64)
+    return h[i] + (h[i + 1] - h[i]) * t
+}
+
+function wscJunctions() -> void {
+    if wsc_nj > 0 {
+        return
+    }
+    for r in 1 to wrRoadCount() {
+        wsc_jx[wsc_nj] = wrNodeX(wrRoadStart(r))
+        wsc_jz[wsc_nj] = wrNodeZ(wrRoadStart(r))
+        wsc_nj = wsc_nj + 1
+    }
+}
+
+function wscNearJunction(x: f64, z: f64) -> bool {
+    for k in 0 to wsc_nj {
+        let dx: f64 = x - wsc_jx[k]
+        let dz: f64 = z - wsc_jz[k]
+        if dx * dx + dz * dz < 18.0 * 18.0 {
+            return true
+        }
+    }
+    return false
+}
+
+# One band of a segment between the lateral offsets s0 and s1, with a colour, lifted above the ground.
+function wscBand(id: i32, ax: f64, az: f64, bx: f64, bz: f64, nx: f64, nz: f64, ha: ptr<f64>, hb: ptr<f64>, hw: f64, s0: f64, s1: f64, f0: f64, f1: f64, lift: f64, col: u32) -> void {
+    let x0: f64 = ax + nx * s0
+    let z0: f64 = az + nz * s0
+    let x1: f64 = ax + nx * s1
+    let z1: f64 = az + nz * s1
+    let x2: f64 = ax + (bx - ax) * f1 + nx * s1
+    let z2: f64 = az + (bz - az) * f1 + nz * s1
+    let x3: f64 = ax + (bx - ax) * f1 + nx * s0
+    let z3: f64 = az + (bz - az) * f1 + nz * s0
+    let xa: f64 = ax + (bx - ax) * f0 + nx * s0
+    let za: f64 = az + (bz - az) * f0 + nz * s0
+    let xb: f64 = ax + (bx - ax) * f0 + nx * s1
+    let zb: f64 = az + (bz - az) * f0 + nz * s1
+    let ya0: f64 = wscH(ha, hw, s0) + (wscH(hb, hw, s0) - wscH(ha, hw, s0)) * f0
+    let yb0: f64 = wscH(ha, hw, s1) + (wscH(hb, hw, s1) - wscH(ha, hw, s1)) * f0
+    let yc0: f64 = wscH(ha, hw, s1) + (wscH(hb, hw, s1) - wscH(ha, hw, s1)) * f1
+    let yd0: f64 = wscH(ha, hw, s0) + (wscH(hb, hw, s0) - wscH(ha, hw, s0)) * f1
+    wuQuad(id, xa, ya0 + lift, za, xb, yb0 + lift, zb, x2, yc0 + lift, z2, x3, yd0 + lift, z3, col)
+}
+
+function wscGrey(g: f64, k: f64) -> u32 {
+    return wuLit(g * k, g * k * 0.99, g * k * 1.03, 0.0, 1.0, 0.0)
+}
+
+# Draws the road segment from node i to node i + 1 in the near soups.
+function wscSegment(i: i32, camx: f64, camz: f64, town: bool) -> void {
+    let ax: f64 = wrNodeX(i)
+    let az: f64 = wrNodeZ(i)
+    let bx: f64 = wrNodeX(i + 1)
+    let bz: f64 = wrNodeZ(i + 1)
+    let ex: f64 = bx - ax
+    let ez: f64 = bz - az
+    let el: f64 = sqrt(ex * ex + ez * ez)
+    if el < 1.0 or el > 9.0 {
+        return
+    }
+    let nx: f64 = -ez / el
+    let nz: f64 = ex / el
+    let kind: i32 = wrNodeKind(i)
+    let hw: f64 = wrHalfWidth(kind)
+    let mut ha: array<f64, 5> = []
+    let mut hb: array<f64, 5> = []
+    let pa: ptr<f64> = ha
+    let pb: ptr<f64> = hb
+    let roadCount: i32 = wrNodeCount()
+    if wsc_roadH == null or wsc_roadHCount != roadCount {
+        wsc_roadH = calloc((roadCount * 10) as i64, 8) as ptr<f64>
+        wsc_roadHReady = calloc(roadCount as i64, 4) as ptr<i32>
+        wsc_roadHCount = roadCount
+    }
+    let hb0: i32 = i * 10
+    if wsc_roadHReady[i] == 0 {
+        for k in 0 to 5 {
+            let s: f64 = hw * (((k as f64) - 2.0) * 0.5)
+            wsc_roadH[hb0 + k] = wtHeight(ax + nx * s, az + nz * s)
+            wsc_roadH[hb0 + 5 + k] = wtHeight(bx + nx * s, bz + nz * s)
+        }
+        wsc_roadHReady[i] = 1
+    }
+    for k in 0 to 5 {
+        pa[k] = wsc_roadH[hb0 + k]
+        pb[k] = wsc_roadH[hb0 + 5 + k]
+    }
+    let wet: f64 = 1.0 - 0.38 * wsc_wetK
+    let near: bool = wscNearJunction(ax, az)
+    let h1: f64 = wscHash(i, 1, 1)
+    let h2: f64 = wscHash(i, 2, 2)
+    let h3: f64 = wscHash(i, 3, 3)
+    if kind != 0 {
+        # an unpaved road: two ruts and a worn crown
+        let id: i32 = WU_ROAD2
+        let base: f64 = 0.40
+        if kind == 3 {
+            base = 0.26
+        }
+        let tone: f64 = (0.9 + 0.2 * h1) * wet
+        let rut: f64 = hw * 0.36
+        wscBand(id, ax, az, bx, bz, nx, nz, pa, pb, hw, -hw, -rut - 0.35, 0.0, 1.0, 0.03, wuLit(base * 0.78 * tone, base * 0.72 * tone, base * 0.62 * tone, 0.0, 1.0, 0.0))
+        wscBand(id, ax, az, bx, bz, nx, nz, pa, pb, hw, -rut - 0.35, -rut + 0.35, 0.0, 1.0, 0.03, wuLit(base * 0.60 * tone, base * 0.55 * tone, base * 0.47 * tone, 0.0, 1.0, 0.0))
+        wscBand(id, ax, az, bx, bz, nx, nz, pa, pb, hw, -rut + 0.35, rut - 0.35, 0.0, 1.0, 0.03, wuLit(base * 0.86 * tone * (0.95 + 0.1 * h2), base * 0.80 * tone, base * 0.68 * tone, 0.0, 1.0, 0.0))
+        wscBand(id, ax, az, bx, bz, nx, nz, pa, pb, hw, rut - 0.35, rut + 0.35, 0.0, 1.0, 0.03, wuLit(base * 0.60 * tone, base * 0.55 * tone, base * 0.47 * tone, 0.0, 1.0, 0.0))
+        wscBand(id, ax, az, bx, bz, nx, nz, pa, pb, hw, rut + 0.35, hw, 0.0, 1.0, 0.03, wuLit(base * 0.78 * tone, base * 0.72 * tone, base * 0.62 * tone, 0.0, 1.0, 0.0))
+        return
+    }
+    let id: i32 = WU_MARK
+    let lift: f64 = 0.03
+    let mut g: f64 = 0.135 + 0.020 * h1
+    # patches of newer or older surface
+    let mut patch: f64 = 1.0
+    if h2 < 0.05 {
+        patch = 1.22
+    } elif h2 < 0.09 {
+        patch = 0.84
+    }
+    g = g * patch * wet
+    if wsc_far <= 800.0 {
+        # The lowest adaptive tier keeps the road shape and painted lines, while dropping the
+        # repeated wheel-polish and surface-variation bands.
+        wscBand(id, ax, az, bx, bz, nx, nz, pa, pb, hw, -hw, hw, 0.0, 1.0, lift, wscGrey(g, 1.0))
+        for side in 0 to 2 {
+            let sg: f64 = (side as f64) * 2.0 - 1.0
+            if wscHash(i, 6 + side, 6) > 0.07 {
+                wscBand(id, ax, az, bx, bz, nx, nz, pa, pb, hw, sg * 3.55, sg * 3.75, 0.0, 1.0, lift + 0.012, wuLit(0.55, 0.55, 0.52, 0.0, 1.0, 0.0))
+            }
+        }
+        if i % WSC_MARK_EVERY_NODES == 0 and wscHash(i, 14, 14) > 0.05 {
+            wscBand(id, ax, az, bx, bz, nx, nz, pa, pb, hw, -0.12, 0.12, 0.0, WSC_MARK_DASH_FRACTION, lift + 0.012, wuLit(0.54, 0.54, 0.50, 0.0, 1.0, 0.0))
+        }
+    } else {
+    let k0: f64 = 1.0
+    let kShoulder: f64 = 1.32
+    let kWheel: f64 = 0.80
+    let kMid: f64 = 1.02
+    # lane colour with a variation per band, so the long road is not one flat grey
+    let t1: f64 = 0.96 + 0.08 * wscHash(i, 4, 4)
+    let t2: f64 = 0.96 + 0.08 * wscHash(i, 5, 5)
+    for side in 0 to 2 {
+        let sg: f64 = (side as f64) * 2.0 - 1.0
+        wscBand(id, ax, az, bx, bz, nx, nz, pa, pb, hw, sg * 3.95, sg * 4.2, 0.0, 1.0, lift, wscGrey(g, kShoulder * t1))
+        wscBand(id, ax, az, bx, bz, nx, nz, pa, pb, hw, sg * 2.85, sg * 3.75, 0.0, 1.0, lift, wscGrey(g, k0 * t2))
+        if !near {
+            # a wheel path is darkest in the middle, so it has no hard edge
+            wscBand(id, ax, az, bx, bz, nx, nz, pa, pb, hw, sg * 2.85, sg * 2.65, 0.0, 1.0, lift, wscGrey(g, 0.94 * t1))
+            wscBand(id, ax, az, bx, bz, nx, nz, pa, pb, hw, sg * 2.65, sg * 2.45, 0.0, 1.0, lift, wscGrey(g, kWheel * t1))
+            wscBand(id, ax, az, bx, bz, nx, nz, pa, pb, hw, sg * 2.45, sg * 2.25, 0.0, 1.0, lift, wscGrey(g, 0.94 * t1))
+            wscBand(id, ax, az, bx, bz, nx, nz, pa, pb, hw, sg * 1.85, sg * 2.25, 0.0, 1.0, lift, wscGrey(g, kMid * t2))
+            wscBand(id, ax, az, bx, bz, nx, nz, pa, pb, hw, sg * 1.85, sg * 1.65, 0.0, 1.0, lift, wscGrey(g, 0.94 * t2))
+            wscBand(id, ax, az, bx, bz, nx, nz, pa, pb, hw, sg * 1.65, sg * 1.45, 0.0, 1.0, lift, wscGrey(g, kWheel * t2))
+            wscBand(id, ax, az, bx, bz, nx, nz, pa, pb, hw, sg * 1.45, sg * 1.25, 0.0, 1.0, lift, wscGrey(g, 0.94 * t2))
+            wscBand(id, ax, az, bx, bz, nx, nz, pa, pb, hw, sg * 0.12, sg * 1.25, 0.0, 1.0, lift, wscGrey(g, k0 * t1))
+        } else {
+            wscBand(id, ax, az, bx, bz, nx, nz, pa, pb, hw, sg * 0.12, sg * 2.85, 0.0, 1.0, lift, wscGrey(g, k0 * t1))
+        }
+        if !near {
+            # the edge line, worn thin or gone in places
+            let wear: f64 = wscHash(i, 6 + side, 6)
+            if wear > 0.07 {
+                let paint: f64 = (0.55 + 0.45 * wscHash(i, 8 + side, 8)) * (0.86 + 0.0)
+                wscBand(id, ax, az, bx, bz, nx, nz, pa, pb, hw, sg * 3.55, sg * 3.75, 0.0, 1.0, lift + 0.012, wuLit(paint * 0.9, paint * 0.9, paint * 0.86, 0.0, 1.0, 0.0))
+            }
+        }
+        # hairline cracks and tar snakes
+        if h3 < 0.05 and side == 0 {
+            let cs: f64 = -3.0 + 5.0 * wscHash(i, 12, 12)
+            wscBand(id, ax, az, bx, bz, nx, nz, pa, pb, hw, cs, cs + 0.045, 0.1, 0.9, lift + 0.008, wscGrey(0.06, 1.0))
+        }
+        if h3 > 0.97 and side == 1 {
+            wscBand(id, ax, az, bx, bz, nx, nz, pa, pb, hw, 3.1, 3.16, 0.0, 1.0, lift + 0.008, wscGrey(0.07, 1.0))
+        }
+    }
+    # the centre line: 3.6 m of every 12 m
+    if !near and i % WSC_MARK_EVERY_NODES == 0 {
+        let wear: f64 = wscHash(i, 14, 14)
+        if wear > 0.05 {
+            let paint: f64 = 0.6 + 0.4 * wscHash(i, 15, 15)
+            wscBand(id, ax, az, bx, bz, nx, nz, pa, pb, hw, -0.12, 0.12, 0.0, WSC_MARK_DASH_FRACTION, lift + 0.012, wuLit(paint * 0.9, paint * 0.9, paint * 0.86, 0.0, 1.0, 0.0))
+        }
+    }
+    }
+    # in a town: kerbs and pavements
+    if town {
+        for side in 0 to 2 {
+            let sg: f64 = (side as f64) * 2.0 - 1.0
+            let kerbTop: f64 = lift + 0.14
+            let c0: f64 = hw + 0.05
+            wscBand(id, ax, az, bx, bz, nx, nz, pa, pb, hw, sg * c0, sg * (c0 + 1.7), 0.0, 1.0, kerbTop, wscGrey(0.34, 1.0 + 0.1 * h1))
+            # the kerb face
+            let xa: f64 = ax + nx * sg * c0
+            let za: f64 = az + nz * sg * c0
+            let xb: f64 = bx + nx * sg * c0
+            let zb: f64 = bz + nz * sg * c0
+            let ya: f64 = wscH(pa, hw, sg * hw)
+            let yb: f64 = wscH(pb, hw, sg * hw)
+            wuQuad(id, xa, ya + lift, za, xb, yb + lift, zb, xb, yb + kerbTop, zb, xa, ya + kerbTop, za, wscGrey(0.42, 1.0))
+        }
+    }
+}
+
+# The roads: the ribbon near the camera in detail, and the far ribbon out to 3.5 km.
+function wscRoads(camx: f64, camz: f64) -> void {
+    wscJunctions()
+    wuReset(WU_MARK)
+    wuReset(WU_ROAD2)
+    wuReset(WU_FAR)
+    wuReset(WU_GLOW)
+    wsc_wetK = wwWetness()
+    let n: i32 = wrNodeCount()
+    let mut near: f64 = 300.0
+    if wsc_far < 800.0 {
+        near = 140.0
+    } elif wsc_far < 1200.0 {
+        near = 210.0
+    }
+    let near2: f64 = near * near
+    let farRoad: f64 = if wsc_far < 3500.0 { wsc_far } else { 3500.0 }
+    let farRoad2: f64 = farRoad * farRoad
+    let mut rng: array<i32, 2> = []
+    let pr: ptr<i32> = rng
+    let ccx: i32 = ((camx + WORLD_HALF) / 128.0) as i32
+    let ccz: i32 = ((camz + WORLD_HALF) / 128.0) as i32
+    let cellR: i32 = ((near / 128.0) as i32) + 1
+    let tNear: f64 = rr_now_ms()
+    for cz in ccz - cellR to ccz + cellR + 1 {
+        for cx in ccx - cellR to ccx + cellR + 1 {
+            wrCellRange(cx, cz, pr)
+            for q in pr[0] to pr[1] {
+                let i: i32 = wrCellNode(q)
+                if i + 1 >= n {
+                    continue
+                }
+                let dx: f64 = wrNodeX(i) - camx
+                let dz: f64 = wrNodeZ(i) - camz
+                if dx * dx + dz * dz > near2 {
+                    continue
+                }
+                let town: bool = wtTownAt(wrNodeX(i), wrNodeZ(i), 30.0) >= 0 and wrNodeKind(i) == 0
+                wscSegment(i, camx, camz, town)
+            }
+        }
+    }
+    wsc_roadNearMs = rr_now_ms() - tNear
+    # the far ribbon: every fourth node to 1.4 km, every sixteenth to 3.5 km
+    let mut i: i32 = 0
+    let mut strideAt: f64 = 1400.0
+    if farRoad < 1400.0 {
+        strideAt = farRoad * 0.45
+    }
+    let strideAt2: f64 = strideAt * strideAt
+    let tFar: f64 = rr_now_ms()
+    while i + 16 < n {
+        let dx: f64 = wrNodeX(i) - camx
+        let dz: f64 = wrNodeZ(i) - camz
+        let d2: f64 = dx * dx + dz * dz
+        let mut stride: i32 = 4
+        if d2 > strideAt2 {
+            stride = 16
+        }
+        if d2 > near2 * 0.8 and d2 < farRoad2 and (i % stride) == 0 and wrNodeRoad(i) == wrNodeRoad(i + stride) {
+            let d: f64 = sqrt(d2)
+            let ax: f64 = wrNodeX(i)
+            let az: f64 = wrNodeZ(i)
+            let bx: f64 = wrNodeX(i + stride)
+            let bz: f64 = wrNodeZ(i + stride)
+            let ex: f64 = bx - ax
+            let ez: f64 = bz - az
+            let el: f64 = sqrt(ex * ex + ez * ez)
+            if el > 1.0 {
+                let nx: f64 = -ez / el
+                let nz: f64 = ex / el
+                let hw: f64 = wrHalfWidth(wrNodeKind(i))
+                let lift: f64 = 0.05 + 0.0025 * d
+                let mut g: f64 = 0.15
+                if wrNodeKind(i) != 0 {
+                    g = 0.36
+                }
+                let col: u32 = wuLit(g, g, g * 1.03, 0.0, 1.0, 0.0)
+                let la: f64 = wtHeight(ax, az)
+                let lb: f64 = wtHeight(bx, bz)
+                let x0: f64 = ax - nx * hw
+                let z0: f64 = az - nz * hw
+                let x1: f64 = ax + nx * hw
+                let z1: f64 = az + nz * hw
+                let x2: f64 = bx + nx * hw
+                let z2: f64 = bz + nz * hw
+                let x3: f64 = bx - nx * hw
+                let z3: f64 = bz - nz * hw
+                wuQuad(WU_FAR, x0, la + lift, z0, x1, la + lift, z1, x2, lb + lift, z2, x3, lb + lift, z3, col)
+            }
+        }
+        i = i + 1
+    }
+    wsc_roadFarMs = rr_now_ms() - tFar
+    # pools of light under the lamps
+    let lamp: f64 = skyLampLevel()
+    if lamp > 0.05 {
+        if wsc_lampBuf == null {
+            wsc_lampBuf = calloc(3 * 96, 4) as ptr<f32>
+        }
+        let m: i32 = woNear(NK_LAMP, camx, camz, 230.0, wsc_lampBuf, 96)
+        for k in 0 to m {
+            let lx: f64 = wsc_lampBuf[k * 3] as f64
+            let lz: f64 = wsc_lampBuf[k * 3 + 1] as f64
+            let yaw: f64 = wsc_lampBuf[k * 3 + 2] as f64
+            # the head is 1.1 m out along the local +z, which is (sin yaw, cos yaw)
+            let cx: f64 = lx + sin(yaw) * 1.1
+            let cz: f64 = lz + cos(yaw) * 1.1
+            let cy: f64 = wtHeight(cx, cz) + 0.075
+            let rim: u32 = wuLit(0.0, 0.0, 0.0, 0.0, 1.0, 0.0)
+            let mid: f64 = 0.20 * lamp
+            for q in 0 to 10 {
+                let a0: f64 = 6.283185307179586 * (q as f64) / 10.0
+                let a1: f64 = 6.283185307179586 * ((q + 1) as f64) / 10.0
+                let r: f64 = 8.5
+                let x0: f64 = cx + cos(a0) * r
+                let z0: f64 = cz + sin(a0) * r
+                let x1: f64 = cx + cos(a1) * r
+                let z1: f64 = cz + sin(a1) * r
+                wuTri3(WU_GLOW, cx, cy, cz, wscGlowCol(0.50 * lamp), x0, wtHeight(x0, z0) + 0.075, z0, wscGlowCol(0.0), x1, wtHeight(x1, z1) + 0.075, z1, wscGlowCol(0.0))
+            }
+        }
+    }
+    wuSubmitClass(WU_MARK, true, 0, 7)
+    wuSubmitClass(WU_ROAD2, true, 0, 4)
+    wuSubmitClass(WU_FAR, true, 0, 7)
+    wuSubmit(WU_GLOW, true, 2)
+    wsc_markTris = wuTriCount(WU_MARK)
+}
+
+# A warm colour that adds light: the glow soup is submitted in mode 2, which adds its colour to the
+# surface (see rr_band_add).
+function wscGlowCol(k: f64) -> u32 {
+    return rr_pack_rgb((1.0 * k) as f32, (0.74 * k) as f32, (0.40 * k) as f32)
+}
+
+# Starts a frame: atmosphere, camera, terrain, objects and markings. dir is the viewing direction.
+# Returns after the items are queued, so the caller may add the car before wscFinish.
+export function wscBegin(camx: f64, camy: f64, camz: f64, dx: f64, dy: f64, dz: f64, fovDeg: f64, hours: f64, maxGenChunks: i32, maxGenTiles: i32) -> i32 {
+    wsc_frame = wsc_frame + 1
+    wsc_camx = camx
+    wsc_camy = camy
+    wsc_camz = camz
+    if hours >= 0.0 {
+        skySetClock(hours)
+    }
+    wsc_fwdx = dx
+    wsc_fwdz = dz
+    rr_set_camera(camy, dx, dy, dz, fovDeg * 0.017453292519943295, 0.25, wsc_far * 1.1)
+    let ta: f64 = rr_now_ms()
+    wscAtmosphere(camy)
+    wsc_atmosMs = rr_now_ms() - ta
+    rr_begin()
+    wuSetCamera(camx, camz)
+    let ts: f64 = rr_now_ms()
+    let drawn: i32 = wmFrame(camx, camy, camz, wsc_quality, wsc_far, maxGenChunks)
+    wsc_streamMs = rr_now_ms() - ts
+    let to: f64 = rr_now_ms()
+    woFrame(camx, camy, camz, wsc_fullR, wsc_billR, maxGenTiles)
+    wsc_objectsMs = rr_now_ms() - to
+    # the sea beyond the coast, a big flat quad at the water level
+    let tsea: f64 = rr_now_ms()
+    wscSea(camx, camz)
+    wsc_seaMs = rr_now_ms() - tsea
+    let tr: f64 = rr_now_ms()
+    wscRoads(camx, camz)
+    wsc_roadRestMs = rr_now_ms() - tr - wsc_roadNearMs - wsc_roadFarMs
+    return drawn
+}
+
+let mut wsc_seaPos: ptr<f32> = null
+let mut wsc_seaCol: ptr<u32> = null
+let mut wsc_seaIdx: ptr<i32> = null
+
+extern {
+    function calloc(n: i64, size: i64) -> ptr<void>
+}
+
+function wscSea(camx: f64, camz: f64) -> void {
+    # Two grids of quads centred on the camera: 2 km cells out to 6 km and 8 km cells out to 40 km.
+    # Small cells keep the screen coordinates of triangles that cross the near plane in range.
+    if wsc_seaPos == null {
+        wsc_seaPos = calloc(200 * 12, 4) as ptr<f32>
+        wsc_seaCol = calloc(200 * 4, 4) as ptr<u32>
+        wsc_seaIdx = calloc(200 * 6, 4) as ptr<i32>
+    }
+    let y: f32 = (WATER_LEVEL - 0.8) as f32
+    let c: u32 = wuLit(0.04, 0.16, 0.26, 0.0, 1.0, 0.0)
+    let mut nq: i32 = 0
+    for pass in 0 to 2 {
+        let mut cell: f64 = 2000.0
+        let mut n: i32 = 6
+        if pass == 1 {
+            cell = 8000.0
+            n = 10
+        }
+        let half: f64 = cell * (n as f64) * 0.5
+        for i in 0 to n {
+            for j in 0 to n {
+                let x0: f64 = -half + (i as f64) * cell
+                let z0: f64 = -half + (j as f64) * cell
+                let o: i32 = nq * 12
+                wsc_seaPos[o] = x0 as f32
+                wsc_seaPos[o + 1] = y
+                wsc_seaPos[o + 2] = z0 as f32
+                wsc_seaPos[o + 3] = x0 as f32
+                wsc_seaPos[o + 4] = y
+                wsc_seaPos[o + 5] = (z0 + cell) as f32
+                wsc_seaPos[o + 6] = (x0 + cell) as f32
+                wsc_seaPos[o + 7] = y
+                wsc_seaPos[o + 8] = (z0 + cell) as f32
+                wsc_seaPos[o + 9] = (x0 + cell) as f32
+                wsc_seaPos[o + 10] = y
+                wsc_seaPos[o + 11] = z0 as f32
+                for q in 0 to 4 {
+                    wsc_seaCol[nq * 4 + q] = c
+                }
+                let k: i32 = nq * 4
+                wsc_seaIdx[nq * 6] = k
+                wsc_seaIdx[nq * 6 + 1] = k + 1
+                wsc_seaIdx[nq * 6 + 2] = k + 2
+                wsc_seaIdx[nq * 6 + 3] = k
+                wsc_seaIdx[nq * 6 + 4] = k + 2
+                wsc_seaIdx[nq * 6 + 5] = k + 3
+                nq = nq + 1
+            }
+        }
+    }
+    rr_add_soup_class(wsc_seaPos, wsc_seaCol, wsc_seaIdx, nq * 4, nq * 2, true, 0, 8)
+}
+
+# Draws the queued items, adds rain if it is falling and resolves into the output buffer.
+export function wscFinish(ow: i32, oh: i32) -> i32 {
+    let tris: i32 = rr_render()
+    let rain: f64 = wwRain()
+    if rain > 0.05 {
+        rr_draw_rain((rain * 700.0) as i32, wsc_frame, 14, -0.18)
+    }
+    rr_resolve(ow, oh)
+    return tris
+}

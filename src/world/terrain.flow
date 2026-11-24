@@ -1,0 +1,138 @@
+# @module world.terrain
+# The terrain height function: the single source of truth for physics and rendering. It is the
+# base terrain, flattened under four towns, with the road network carved and raised into it.
+# Every function here is pure after wtInit and may be called from several threads.
+
+import world.noise { wnSmooth, wnClamp }
+import world.base { wbHeight, wbHeightEx, WORLD_HALF, WATER_LEVEL, wbAbs, wbMax, wbMin }
+import world.road { wrBuild, wrNearest, wrHalfWidth, wrCrown, wrNodeCount, wrNodeX, wrNodeZ, wrNodeElev, wrNodeHeading, wrNodeNear2 }
+
+extern {
+    function calloc(n: i64, size: i64) -> ptr<void>
+}
+
+export const WT_TOWNS: i32 = 4
+export const WT_TOWN_RADIUS: f64 = 140.0
+const WT_TOWN_FADE: f64 = 90.0
+
+let mut wt_ready: bool = false
+let mut wt_tx: ptr<f64> = null
+let mut wt_tz: ptr<f64> = null
+let mut wt_th: ptr<f64> = null
+
+# Builds the road network and the town sites. Call once before any query.
+export function wtInit() -> void {
+    if wt_ready {
+        return
+    }
+    wrBuild()
+    wt_tx = calloc(WT_TOWNS as i64, 8) as ptr<f64>
+    wt_tz = calloc(WT_TOWNS as i64, 8) as ptr<f64>
+    wt_th = calloc(WT_TOWNS as i64, 8) as ptr<f64>
+    # Four towns beside roads: node index picks, offset 85 m to the left of the road.
+    let picks: array<f64, 4> = [2000.0, -4300.0, 900.0, 2600.0]
+    let roads: array<i32, 4> = [0, 0, 1, 2]
+    for k in 0 to WT_TOWNS {
+        let i: i32 = wrNodeNear2(roads[k], picks[k])
+        let hd: f64 = wrNodeHeading(i)
+        wt_tx[k] = wrNodeX(i) - sin(hd) * 85.0
+        wt_tz[k] = wrNodeZ(i) + cos(hd) * 85.0
+        wt_th[k] = wrNodeElev(i)
+    }
+    wt_ready = true
+}
+
+export function wtTownX(k: i32) -> f64 {
+    return wt_tx[k]
+}
+
+export function wtTownZ(k: i32) -> f64 {
+    return wt_tz[k]
+}
+
+export function wtTownHeight(k: i32) -> f64 {
+    return wt_th[k]
+}
+
+# Index of the town whose flat disc contains (x, z), or -1.
+export function wtTownAt(x: f64, z: f64, pad: f64) -> i32 {
+    for k in 0 to WT_TOWNS {
+        let dx: f64 = x - wt_tx[k]
+        let dz: f64 = z - wt_tz[k]
+        if dx * dx + dz * dz < (WT_TOWN_RADIUS + pad) * (WT_TOWN_RADIUS + pad) {
+            return k
+        }
+    }
+    return -1
+}
+
+# The ground height at (x, z) in metres.
+export function wtHeight(x: f64, z: f64) -> f64 {
+    return wtHeightRiver(x, z, null)
+}
+
+# The same, and the surface height of a river at the point in out[0] (WB_NONE when there is none), which
+# the base terrain finds on the way. out may be null.
+export function wtHeightRiver(x: f64, z: f64, out: ptr<f64>) -> f64 {
+    let mut h: f64 = wbHeightEx(x, z, out, true)
+    for k in 0 to WT_TOWNS {
+        let dx: f64 = x - wt_tx[k]
+        let dz: f64 = z - wt_tz[k]
+        let d2: f64 = dx * dx + dz * dz
+        let reach: f64 = WT_TOWN_RADIUS + WT_TOWN_FADE
+        if d2 < reach * reach {
+            let w: f64 = 1.0 - wnSmooth(sqrt(d2), WT_TOWN_RADIUS, reach)
+            h = h + (wt_th[k] - h) * w
+        }
+    }
+    let mut buf: array<f64, 8> = []
+    let p: ptr<f64> = buf
+    if wrNearest(x, z, 64.0, p) {
+        let d: f64 = p[0]
+        let ad: f64 = wbAbs(d)
+        let kind: i32 = p[4] as i32
+        let hw: f64 = wrHalfWidth(kind)
+        let inner: f64 = wbMin(ad, hw) / hw
+        let crown: f64 = wrCrown(kind) * (1.0 - inner * inner)
+        let dd: f64 = wnClamp(d, -hw, hw)
+        let hr: f64 = p[2] + crown - p[3] * dd
+        let spread: f64 = 16.0 + wbMin(24.0, wbAbs(h - hr) * 0.7)
+        let w: f64 = 1.0 - wnSmooth(ad, hw + 1.2, hw + 1.2 + spread)
+        h = h + (hr - h) * w
+    }
+    return h
+}
+
+# Unit normal by central differences with a half-width of eps metres.
+export function wtNormalX(x: f64, z: f64, eps: f64) -> f64 {
+    let hx: f64 = wtHeight(x + eps, z) - wtHeight(x - eps, z)
+    let hz: f64 = wtHeight(x, z + eps) - wtHeight(x, z - eps)
+    let sx: f64 = -hx / (2.0 * eps)
+    let sz: f64 = -hz / (2.0 * eps)
+    return sx / sqrt(sx * sx + 1.0 + sz * sz)
+}
+
+export function wtNormalY(x: f64, z: f64, eps: f64) -> f64 {
+    let hx: f64 = wtHeight(x + eps, z) - wtHeight(x - eps, z)
+    let hz: f64 = wtHeight(x, z + eps) - wtHeight(x, z - eps)
+    let sx: f64 = -hx / (2.0 * eps)
+    let sz: f64 = -hz / (2.0 * eps)
+    return 1.0 / sqrt(sx * sx + 1.0 + sz * sz)
+}
+
+export function wtNormalZ(x: f64, z: f64, eps: f64) -> f64 {
+    let hx: f64 = wtHeight(x + eps, z) - wtHeight(x - eps, z)
+    let hz: f64 = wtHeight(x, z + eps) - wtHeight(x, z - eps)
+    let sx: f64 = -hx / (2.0 * eps)
+    let sz: f64 = -hz / (2.0 * eps)
+    return sz / sqrt(sx * sx + 1.0 + sz * sz)
+}
+
+# Terrain slope as dh/dx and dh/dz by central differences.
+export function wtSlopeX(x: f64, z: f64, eps: f64) -> f64 {
+    return (wtHeight(x + eps, z) - wtHeight(x - eps, z)) / (2.0 * eps)
+}
+
+export function wtSlopeZ(x: f64, z: f64, eps: f64) -> f64 {
+    return (wtHeight(x, z + eps) - wtHeight(x, z - eps)) / (2.0 * eps)
+}

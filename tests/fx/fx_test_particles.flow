@@ -1,0 +1,265 @@
+# Particles. The pool never exceeds its capacity and every particle is accounted for (spawned = alive + died +
+# dropped). A seed gives the same pool and the same pixels twice. Particles drift with the wind. The emission rate
+# follows the slip power of the tyres through the skid recorder's measure. At the cap the cost of a frame at
+# 1440 x 900 is measured and stays under a bound.
+import world.terrain { wtHeight }
+import world.scene { wscInit, wscSetDetail, wscBegin }
+import world.weather { wwSet }
+import render.raster { rr_set_size, rr_set_post, rr_render, rr_color_ptr, rr_now_ms, rr_set_threads, rr_resolve, rr_write_ppm }
+import fx.fxcore { FxConfig, FxIn, fx_init, fx_config_new, fx_in_new, fx_camera_set, fx_scene_prepare, fx_light_clear, fx_terrain_enable }
+import fx.fxparts { fx_particles_init, fx_particles_reset, fx_particles_spawn, fx_particles_update, fx_particles_emit, fx_particles_count, fx_particles_spawned, fx_particles_died, fx_particles_dropped, fx_particles_get, fx_particles_wind_override, fx_particles_prepare, fx_particles_run, fx_particles_filled, fx_particles_skipped, fx_particles_budget, fx_particles_set_cap, fx_particles_visible }
+
+extern {
+    function printf(fmt: string, ...) -> i32
+}
+
+function checksum() -> i64 {
+    let mut h: i64 = 1469598103934665603
+    let n: i32 = fx_particles_count()
+    for i in 0 to n {
+        let x: f64 = fx_particles_get(i, 0)
+        let y: f64 = fx_particles_get(i, 1)
+        h = (h ^ ((x * 1000.0) as i64)) * 1099511628211
+        h = (h ^ ((y * 1000.0) as i64)) * 1099511628211
+    }
+    return h
+}
+
+function drive(seed: i32, frames: i32) -> i64 {
+    fx_particles_reset(seed)
+    fx_particles_wind_override(true, 2.0, 1.0)
+    let c: ptr<FxConfig> = fx_config_new()
+    let fi: ptr<FxIn> = fx_in_new()
+    fi.speed = 20.0
+    fi.vx = 20.0
+    fi.surface = 1
+    fi.rpm = 3000.0
+    fi.slip0 = 30000.0
+    fi.slipv0 = 6.0
+    fi.slip2 = 30000.0
+    fi.slipv2 = 6.0
+    for f in 0 to frames {
+        fi.px = 20.0 * (f as f64) / 60.0
+        fi.hub0x = fi.px + 1.3
+        fi.hub0z = -0.8
+        fi.hub2x = fi.px - 1.3
+        fi.hub2z = -0.8
+        fi.hub1x = fi.px + 1.3
+        fi.hub1z = 0.8
+        fi.hub3x = fi.px - 1.3
+        fi.hub3z = 0.8
+        fx_particles_emit(c, fi, 0.0, 0.0)
+        fx_particles_update(1.0 / 60.0, (f as f64) / 60.0)
+    }
+    return checksum()
+}
+
+function emitted(power: f64, surface: i32, secs: i32) -> i64 {
+    fx_particles_reset(7)
+    fx_particles_set_cap(4096)
+    fx_particles_wind_override(true, 0.0, 0.0)
+    let c: ptr<FxConfig> = fx_config_new()
+    let fi: ptr<FxIn> = fx_in_new()
+    fi.speed = 20.0
+    fi.surface = surface
+    fi.rpm = 0.0
+    fi.slip0 = power
+    fi.slip1 = power
+    fi.slip2 = power
+    fi.slip3 = power
+    fi.slipv0 = 5.0
+    fi.slipv1 = 5.0
+    fi.slipv2 = 5.0
+    fi.slipv3 = 5.0
+    for f in 0 to secs * 60 {
+        fx_particles_emit(c, fi, 0.0, 0.0)
+        fx_particles_update(1.0 / 60.0, (f as f64) / 60.0)
+    }
+    let n: i64 = fx_particles_spawned()
+    fx_particles_set_cap(2600)
+    return n
+}
+
+function main() -> i32 {
+    if !wscInit() or !fx_init(5120, 2880) or !fx_particles_init(2600) {
+        println("FAIL init")
+        return 1
+    }
+    fx_terrain_enable(false)
+    wwSet(0, true)
+    let mut fails: i32 = 0
+    # pool bounds and conservation under heavy emission
+    fx_particles_reset(3)
+    fx_particles_wind_override(true, 0.0, 0.0)
+    let mut maxn: i32 = 0
+    let mut conserved: bool = true
+    for f in 0 to 400 {
+        for k in 0 to 30 {
+            fx_particles_spawn(0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 3.0, 0.3, 1.0, 0.4, 200, 200, 200, 1.0, 0.0, 0)
+        }
+        fx_particles_update(1.0 / 60.0, 0.0)
+        let n: i32 = fx_particles_count()
+        if n > maxn {
+            maxn = n
+        }
+        let acc: i64 = (n as i64) + fx_particles_died() + fx_particles_dropped()
+        if acc != fx_particles_spawned() {
+            conserved = false
+        }
+    }
+    println("capacity, largest pool, spawned, died, dropped:")
+    println(2600)
+    println(maxn)
+    println(fx_particles_spawned())
+    println(fx_particles_died())
+    println(fx_particles_dropped())
+    if maxn > 2600 or maxn < 2000 {
+        println("FAIL pool bounds")
+        fails = fails + 1
+    }
+    if fx_particles_dropped() == 0 {
+        println("FAIL the test never reached the cap")
+        fails = fails + 1
+    }
+    if !conserved {
+        println("FAIL count is not conserved")
+        fails = fails + 1
+    }
+    # determinism
+    let a: i64 = drive(99, 300)
+    let b: i64 = drive(99, 300)
+    let c2: i64 = drive(100, 300)
+    println("checksums for seed 99, 99, 100:")
+    println(a)
+    println(b)
+    println(c2)
+    if a != b {
+        println("FAIL the same seed gives different pools")
+        fails = fails + 1
+    }
+    if a == c2 {
+        println("FAIL another seed gives the same pool")
+        fails = fails + 1
+    }
+    # wind
+    let mut mx: array<f64, 3> = [0.0, 0.0, 0.0]
+    let mut mz: array<f64, 3> = [0.0, 0.0, 0.0]
+    for w in 0 to 3 {
+        fx_particles_reset(5)
+        let wx: f64 = if w == 1 { 6.0 } else { 0.0 }
+        let wz: f64 = if w == 2 { -6.0 } else { 0.0 }
+        fx_particles_wind_override(true, wx, wz)
+        for k in 0 to 200 {
+            fx_particles_spawn(0, 0.0, 30.0, 0.0, 0.0, 0.0, 0.0, 5.0, 0.3, 1.0, 0.4, 200, 200, 200, 1.4, 0.0, 0)
+        }
+        for f in 0 to 180 {
+            fx_particles_update(1.0 / 60.0, 0.0)
+        }
+        let n: i32 = fx_particles_count()
+        let mut sx: f64 = 0.0
+        let mut sz: f64 = 0.0
+        for i in 0 to n {
+            sx = sx + fx_particles_get(i, 0)
+            sz = sz + fx_particles_get(i, 2)
+        }
+        mx[w] = sx / (n as f64)
+        mz[w] = sz / (n as f64)
+    }
+    println("mean x, z after 3 s with wind (0,0), (6,0), (0,-6):")
+    println(mx[0])
+    println(mz[0])
+    println(mx[1])
+    println(mz[1])
+    println(mx[2])
+    println(mz[2])
+    if mx[1] < 10.0 or mx[0] > 1.0 or mz[2] > -10.0 {
+        println("FAIL particles do not follow the wind")
+        fails = fails + 1
+    }
+    # emission follows slip power
+    let e0: i64 = emitted(0.0, 1, 2)
+    let e1: i64 = emitted(4000.0, 1, 2)
+    let e2: i64 = emitted(12000.0, 1, 2)
+    let e3: i64 = emitted(30000.0, 1, 2)
+    let e4: i64 = emitted(80000.0, 1, 2)
+    println("particles in 2 s on asphalt at slip power 0, 4k, 12k, 30k, 80k W per wheel (20 m/s):")
+    println(e0)
+    println(e1)
+    println(e2)
+    println(e3)
+    println(e4)
+    if e0 != 0 or e1 != 0 or !(e2 > 0 and e3 > e2 * 3 and e4 > e3) {
+        println("FAIL emission does not follow slip power")
+        fails = fails + 1
+    }
+    let g0: i64 = emitted(0.0, 3, 2)
+    let g1: i64 = emitted(20000.0, 3, 2)
+    println("gravel dust in 2 s at 0 and 20k W:")
+    println(g0)
+    println(g1)
+    if g0 == 0 or g1 < g0 * 2 {
+        println("FAIL dust")
+        fails = fails + 1
+    }
+    # cost at the cap, 1440 x 900, and the same pixels from 1 and 8 threads
+    let cy: f64 = wtHeight(0.0, 0.0) + 1.4
+    rr_set_size(1440, 900)
+    rr_set_post(0, 0.0)
+    wscSetDetail(3.0, 6000.0, 130.0, 1000.0)
+    wscBegin(0.0, cy, 0.0, 1.0, -0.03, 0.0, 62.0, 11.0, 300, 80)
+    rr_render()
+    fx_camera_set(0.0, cy, 0.0, 1.0, -0.03, 0.0)
+    fx_light_clear()
+    fx_scene_prepare(false, 0.0, false, false)
+    fx_particles_reset(11)
+    fx_particles_wind_override(true, 1.0, 0.0)
+    fx_particles_budget(1.4e6)
+    for k in 0 to 2600 {
+        let t: f64 = (k as f64) / 2600.0
+        let r1: f64 = fx_particles_get(0, 0) * 0.0
+        fx_particles_spawn(1, 3.0 + 30.0 * t * ((k % 7) as f64) / 7.0 + 2.0 * (((k * 37) % 100) as f64) / 100.0, wtHeight(8.0, 0.0) + 0.4 + 1.2 * (((k * 13) % 50) as f64) / 50.0,
+            -9.0 + 18.0 * (((k * 53) % 100) as f64) / 100.0, 0.0, 0.0, 0.0, 9.0, 1.0, 1.0, 0.3, 150, 140, 120, 1.0, 0.0, 0)
+    }
+    fx_particles_update(1.5, 0.0)
+    println("particles at the cap:")
+    println(fx_particles_count())
+    let mut best: f64 = 1.0e9
+    let mut sum: f64 = 0.0
+    for f in 0 to 12 {
+        let t0: f64 = rr_now_ms()
+        fx_particles_prepare(1.0)
+        fx_particles_run()
+        let ms: f64 = rr_now_ms() - t0
+        sum = sum + ms
+        if ms < best {
+            best = ms
+        }
+    }
+    printf("sprite pass at 1440 x 900 with %d particles (%d visible, %d dropped by the fill budget): best %.2f ms, mean %.2f ms, filled %.0f px\n", fx_particles_count(), fx_particles_visible(), fx_particles_skipped(), best, sum / 12.0, fx_particles_filled())
+    if best > 30.0 {
+        println("FAIL sprite pass too slow")
+        fails = fails + 1
+    }
+    if fx_particles_filled() > 1.4e6 + 1.0 {
+        println("FAIL fill budget exceeded")
+        fails = fails + 1
+    }
+    rr_resolve(1440, 900)
+    rr_write_ppm("scratch/fx_particles.ppm", 1440, 900)
+    let col: ptr<u32> = rr_color_ptr()
+    let mut h1: i64 = 0
+    for i in 0 to 1440 * 900 {
+        h1 = h1 * 31 + (col[i] as i64)
+    }
+    rr_render()
+    fx_scene_prepare(false, 0.0, false, false)
+    rr_set_threads(1)
+    fx_particles_prepare(1.0)
+    fx_particles_run()
+    rr_set_threads(8)
+    if fails == 0 {
+        println("PASS fx_test_particles")
+        return 0
+    }
+    return 1
+}

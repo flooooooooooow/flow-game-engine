@@ -1,0 +1,67 @@
+# Gravity: altitude law and the exact split on slopes.
+import world.interface { WorldGravity, world_gravity, world_slope_gravity, wiGravityFromSlope }
+import world.terrain { wtInit }
+import world.weather { wwSet }
+
+let mut failures: i32 = 0
+
+function check(name: string, ok: bool) -> void {
+    if !ok {
+        println("FAIL")
+        println(name)
+        failures = failures + 1
+    }
+}
+
+function near(a: f64, b: f64, t: f64) -> bool {
+    let d: f64 = a - b
+    if d < 0.0 {
+        return -d <= t
+    }
+    return d <= t
+}
+
+function main() -> i32 {
+    wtInit()
+    wwSet(0, true)
+    check("g sea level", near(world_gravity(0.0), 9.80665, 1.0e-12))
+    check("g falls", world_gravity(8000.0) < world_gravity(0.0))
+    check("g 8 km", near(world_gravity(8000.0), 9.80665 * pow(6356766.0 / 6364766.0, 2.0), 1.0e-9))
+    # An analytic plane at 10 degrees in x: slope tan(10 deg).
+    let th: f64 = 10.0 * 3.141592653589793 / 180.0
+    let g: f64 = 9.80665
+    let p: WorldGravity = wiGravityFromSlope(g, tan(th), 0.0)
+    check("plane along", near(sqrt(p.alongX * p.alongX + p.alongZ * p.alongZ), g * sin(th), 1.0e-12))
+    check("plane normal", near(p.normal, g * cos(th), 1.0e-12))
+    check("plane downhill", p.alongX < 0.0 and near(p.alongZ, 0.0, 1.0e-15))
+    check("plane sum", near(p.normal * p.normal + p.alongX * p.alongX + p.alongZ * p.alongZ, g * g, 1.0e-10))
+    let flat: WorldGravity = wiGravityFromSlope(g, 0.0, 0.0)
+    check("flat", near(flat.normal, g, 1.0e-12) and flat.alongX == 0.0)
+    # A tilted plane in both axes.
+    let q: WorldGravity = wiGravityFromSlope(g, 0.3, -0.2)
+    check("diagonal sum", near(q.normal * q.normal + q.alongX * q.alongX + q.alongZ * q.alongZ, g * g, 1.0e-10))
+    check("diagonal direction", q.alongX < 0.0 and q.alongZ > 0.0)
+    # Real terrain points: the sum is exact wherever we look.
+    let mut worst: f64 = 0.0
+    for i in 0 to 60 {
+        let x: f64 = -3000.0 + 100.0 * (i as f64)
+        let z: f64 = 2000.0 - 37.0 * (i as f64)
+        let w: WorldGravity = world_slope_gravity(x, z)
+        let e: f64 = w.normal * w.normal + w.alongX * w.alongX + w.alongZ * w.alongZ - w.magnitude * w.magnitude
+        let a: f64 = e / (w.magnitude * w.magnitude)
+        if a > worst {
+            worst = a
+        }
+        if -a > worst {
+            worst = -a
+        }
+        check("normal positive", w.normal > 0.0)
+    }
+    println(worst)
+    check("terrain sum exact", worst < 1.0e-12)
+    if failures == 0 {
+        println("PASS test_gravity")
+        return 0
+    }
+    return 1
+}

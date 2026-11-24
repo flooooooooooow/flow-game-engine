@@ -1,0 +1,157 @@
+# Shadow maps: a pole of known height casts a shadow of the right length for several sun elevations,
+# the shadow starts at the foot of the pole (no peter-panning), the lit side has no acne.
+import fx.fxcore { fx_init, fx_light_override, fx_shadow_begin, fx_shadow_box, fx_shadow_query, fx_terrain_enable, fx_terrain_update, fx_light_dir, fx_set_shadows, fx_light_from_hours, fx_light_is_moon, fx_sun_dir }
+
+function absd(a: f64) -> f64 {
+    if a < 0.0 {
+        return 0.0 - a
+    }
+    return a
+}
+
+# The length of the shadow of a pole of height h standing at (px, 0, pz): the horizontal distance from the foot
+# to the last shadowed point on the run away from the light.
+function shadow_length(h: f64, elev: f64, az: f64, px: f64, pz: f64) -> f64 {
+    fx_light_override(true, elev, az)
+    fx_shadow_begin(0.0, 2.0, 0.0, 1.0, 0.0)
+    fx_shadow_box(px, h * 0.5, pz, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.05, h * 0.5, 0.05)
+    let lx: f64 = fx_light_dir(0)
+    let lz: f64 = fx_light_dir(2)
+    let hl: f64 = sqrt(lx * lx + lz * lz)
+    let ux: f64 = -lx / hl
+    let uz: f64 = -lz / hl
+    let mut last: f64 = 0.0
+    let mut t: f64 = 0.0
+    let mut gap: f64 = 0.0
+    while t < 60.0 {
+        let q: f64 = fx_shadow_query(px + ux * t, 0.0, pz + uz * t, 0.0, 1.0, 0.0)
+        if q < 0.5 {
+            last = t
+            gap = 0.0
+        } else {
+            gap = gap + 0.05
+            if gap > 1.5 {
+                break
+            }
+        }
+        t = t + 0.05
+    }
+    return last
+}
+
+function main() -> i32 {
+    if !fx_init(640, 400) {
+        println("FAIL init")
+        return 1
+    }
+    fx_terrain_enable(false)
+    if fx_terrain_update(400) != 0 {
+        println("FAIL disabled terrain shadows still refresh the shadow ring")
+        return 1
+    }
+    fx_set_shadows(true, 400.0)
+    let mut fails: i32 = 0
+    # control: with no caster the same points are lit, so a pass below needs the shadow map
+    fx_light_override(true, 0.5235987755982988, 0.7)
+    fx_shadow_begin(0.0, 2.0, 0.0, 1.0, 0.0)
+    let c0: f64 = fx_shadow_query(14.0 - 2.0, 0.0, 0.0 - 1.5, 0.0, 1.0, 0.0)
+    if c0 < 0.99 {
+        println("FAIL control point is shadowed without a caster")
+        fails = fails + 1
+    }
+    let h: f64 = 6.0
+    let degs: array<f64, 5> = [15.0, 25.0, 35.0, 50.0, 70.0]
+    for i in 0 to 5 {
+        let el: f64 = degs[i] * 0.017453292519943295
+        let want: f64 = h / tan(el)
+        let got: f64 = shadow_length(h, el, 0.7, 14.0, 0.0)
+        let err: f64 = absd(got - want)
+        let tol: f64 = 0.45 + 0.03 * want
+        println("elevation deg, expected length, measured length, error:")
+        println(degs[i])
+        println(want)
+        println(got)
+        println(err)
+        if err > tol {
+            println("FAIL shadow length")
+            fails = fails + 1
+        }
+    }
+    # A caster outside the near cascade still contributes through the wide far cascade.
+    let farGot: f64 = shadow_length(h, 0.5235987755982988, 0.7, 60.0, 0.0)
+    let farWant: f64 = h / tan(0.5235987755982988)
+    println("shadow length from a caster outside the near cascade:")
+    println(farGot)
+    if absd(farGot - farWant) > 0.45 + 0.03 * farWant {
+        println("FAIL far cascade shadow")
+        fails = fails + 1
+    }
+    # peter-panning: the first shadowed point lies within 0.35 m of the foot of a pole, at 30 degrees
+    fx_light_override(true, 0.5235987755982988, 0.7)
+    fx_shadow_begin(0.0, 2.0, 0.0, 1.0, 0.0)
+    fx_shadow_box(14.0, 3.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.05, 3.0, 0.05)
+    let lx: f64 = fx_light_dir(0)
+    let lz: f64 = fx_light_dir(2)
+    let hl: f64 = sqrt(lx * lx + lz * lz)
+    let mut first: f64 = -1.0
+    let mut t: f64 = 0.0
+    while t < 3.0 {
+        let q: f64 = fx_shadow_query(14.0 - lx / hl * t, 0.0, 0.0 - lz / hl * t, 0.0, 1.0, 0.0)
+        if q < 0.5 and first < 0.0 {
+            first = t
+        }
+        t = t + 0.02
+    }
+    println("first shadowed distance from the foot (m):")
+    println(first)
+    if first < 0.0 or first > 0.35 {
+        println("FAIL peter-panning")
+        fails = fails + 1
+    }
+    # acne: 2000 ground points on the lit side and far from the pole are all lit
+    let mut bad: i32 = 0
+    let mut n: i32 = 0
+    for k in 0 to 2000 {
+        let x: f64 = 14.0 + lx / hl * (2.0 + (k % 40) as f64 * 0.5) + ((k / 40) as f64 - 25.0) * 0.37
+        let z: f64 = 0.0 + lz / hl * (2.0 + (k % 40) as f64 * 0.5) - ((k / 40) as f64 - 25.0) * 0.21
+        let q: f64 = fx_shadow_query(x, 0.0, z, 0.0, 1.0, 0.0)
+        n = n + 1
+        if q < 0.99 {
+            bad = bad + 1
+        }
+    }
+    println("lit side points with any shadow, of:")
+    println(bad)
+    println(n)
+    if bad > n / 100 {
+        println("FAIL acne")
+        fails = fails + 1
+    }
+    # the light by the clock: the sun by day, a moon opposite the sun at night, never below 6 degrees
+    fx_light_override(false, 0.0, 0.0)
+    fx_light_from_hours(12.0)
+    let dayMoon: bool = fx_light_is_moon()
+    let dayY: f64 = fx_light_dir(1)
+    fx_light_from_hours(0.0)
+    let nightMoon: bool = fx_light_is_moon()
+    let nightY: f64 = fx_light_dir(1)
+    let dot: f64 = fx_light_dir(0) * fx_sun_dir(0) + fx_light_dir(2) * fx_sun_dir(2)
+    fx_light_from_hours(6.4)
+    let dawnY: f64 = fx_light_dir(1)
+    println("light at noon (moon?, y), at midnight (moon?, y, horizontal dot with the sun), at dawn y:")
+    println(dayMoon)
+    println(dayY)
+    println(nightMoon)
+    println(nightY)
+    println(dot)
+    println(dawnY)
+    if dayMoon or !nightMoon or dayY < 0.6 or nightY < 0.1 or dot > -0.5 or dawnY < 0.1 {
+        println("FAIL the light does not follow the clock")
+        fails = fails + 1
+    }
+    if fails == 0 {
+        println("PASS fx_test_shadow")
+        return 0
+    }
+    return 1
+}

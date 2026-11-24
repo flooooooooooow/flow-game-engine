@@ -1,0 +1,143 @@
+# Drawing cost with the ring full: 40000 stored segments, 1440 x 900, through render.raster.
+# Run: flow run tests/skid/skid_test_draw.flow
+import render.raster { rr_init, rr_set_size, rr_set_camera, rr_set_light, rr_set_sky, rr_set_fog, rr_begin, rr_render, rr_resolve, rr_now_ms, rr_add_soup, rr_threads_used, rr_dropped, rr_out_ptr, rr_write_ppm }
+import skid.skid_rec { SkidBuf, SkidSample, skid_new, skid_sample, skid_segments, skid_points }
+import skid.skid_draw { SkidDraw, SkidView, skid_draw_new, skid_view, skid_collect }
+import skid.skid_rr { skid_submit_rr }
+
+extern {
+    function calloc(n: i64, size: i64) -> ptr<void>
+}
+
+function ground(pos: ptr<f32>, col: ptr<u32>, idx: ptr<i32>) -> void {
+    # a 2 km square at y = 0 in 16 cells of one colour, so near-plane clipping stays in range
+    let n: i32 = 8
+    let cell: f64 = 600.0
+    let half: f64 = 0.5 * cell * (n as f64)
+    let mut q: i32 = 0
+    for i in 0 to n {
+        for j in 0 to n {
+            let x0: f64 = -half + (i as f64) * cell
+            let z0: f64 = -half + (j as f64) * cell
+            let o: i32 = q * 12
+            pos[o] = x0 as f32
+            pos[o + 1] = 0.0
+            pos[o + 2] = z0 as f32
+            pos[o + 3] = x0 as f32
+            pos[o + 4] = 0.0
+            pos[o + 5] = (z0 + cell) as f32
+            pos[o + 6] = (x0 + cell) as f32
+            pos[o + 7] = 0.0
+            pos[o + 8] = (z0 + cell) as f32
+            pos[o + 9] = (x0 + cell) as f32
+            pos[o + 10] = 0.0
+            pos[o + 11] = z0 as f32
+            for c in 0 to 4 {
+                col[q * 4 + c] = 4281084972
+            }
+            let k: i32 = q * 4
+            idx[q * 6] = k
+            idx[q * 6 + 1] = k + 1
+            idx[q * 6 + 2] = k + 2
+            idx[q * 6 + 3] = k
+            idx[q * 6 + 4] = k + 2
+            idx[q * 6 + 5] = k + 3
+            q = q + 1
+        }
+    }
+}
+
+function main() -> i32 {
+    let w: i32 = 1440
+    let h: i32 = 900
+    if !rr_init(w, h, 0) {
+        println("init failed")
+        return 1
+    }
+    rr_set_size(w, h)
+    let mut bad: i32 = 0
+    # 40 arcs of 1000 points, 0.15 m apart with a 1 cm zigzag so that no point is merged, in five passes of eight wheels
+    let b: ptr<SkidBuf> = skid_new(40000)
+    for pass in 0 to 5 {
+        for k in 0 to 1000 {
+            for a in 0 to 8 {
+                let r: f64 = 25.0 + ((pass * 8 + a) as f64) * 5.0
+                let th: f64 = -0.8 + (k as f64) * 0.15 / r
+                let jit: f64 = if k % 2 == 0 { 0.01 } else { -0.01 }
+                let x: f64 = (r + jit) * cos(th)
+                let z: f64 = (r + jit) * sin(th)
+                let sm: SkidSample = SkidSample { wheel: a, contact: 1, x: x, y: 0.0, z: z, slopeX: 0.0, slopeZ: 0.0, halfWidth: 0.09,
+                    slipPower: 40000.0, slipSpeed: 8.0, speed: 10.0, temperature: 80.0, markKind: 1, surface: 1, sinkage: 0.0, time: 0.0 }
+                let rr: i32 = skid_sample(b, sm, 0.85)
+            }
+        }
+    }
+    println("stored points, valid segments:")
+    println(skid_points(b))
+    println(skid_segments(b))
+    let pos: ptr<f32> = calloc(64 * 12, 4) as ptr<f32>
+    let col: ptr<u32> = calloc(64 * 4, 4) as ptr<u32>
+    let idx: ptr<i32> = calloc(64 * 6, 4) as ptr<i32>
+    ground(pos, col, idx)
+    let d: ptr<SkidDraw> = skid_draw_new(2500, 40000)
+    let aspect: f64 = (w as f64) / (h as f64)
+    let fovy: f64 = 1.0
+    let v: SkidView = skid_view(-3.0, 1.6, 0.0, 1.0, -0.12, 0.0, fovy, aspect, 400.0, 1.0)
+    rr_set_light(0.3, 1.0, 0.2, 1.0, 1.0, 1.0, 0.4, 0.4, 0.4)
+    rr_set_fog(0.0001, 20000.0)
+    let nframes: i32 = 60
+    let mut tCollect: f64 = 0.0
+    let mut tWith: f64 = 0.0
+    let mut tWithout: f64 = 0.0
+    let mut nDrawn: i32 = 0
+    let mut visible: i32 = 0
+    for pass in 0 to 2 {
+        for f in 0 to nframes {
+            rr_set_camera(1.6, 1.0, -0.12, 0.0, fovy, 0.25, 440.0)
+            rr_begin()
+            rr_add_soup(pos, col, idx, 64 * 4, 64 * 2, true, 0)
+            let t0: f64 = rr_now_ms()
+            if pass == 1 {
+                nDrawn = skid_collect(b, d, v)
+                visible = d.visible
+            }
+            let t1: f64 = rr_now_ms()
+            if pass == 1 {
+                let items: i32 = skid_submit_rr(d)
+            }
+            let t2: f64 = rr_now_ms()
+            let tris: i32 = rr_render()
+            rr_resolve(w, h)
+            let t3: f64 = rr_now_ms()
+            if f >= 10 {
+                if pass == 1 {
+                    tCollect = tCollect + (t1 - t0)
+                    tWith = tWith + (t3 - t0)
+                } else {
+                    tWithout = tWithout + (t3 - t0)
+                }
+            }
+        }
+    }
+    let n: f64 = ((nframes - 10) as f64)
+    println("threads, segments tested, visible, drawn, dropped triangles:")
+    println(rr_threads_used())
+    println(d.tested)
+    println(visible)
+    println(nDrawn)
+    println(rr_dropped())
+    println("per frame (ms): collect, frame with marks, frame without marks, cost of the marks:")
+    println(tCollect / n)
+    println(tWith / n)
+    println(tWithout / n)
+    println((tWith - tWithout) / n)
+    if d.tested < 39000 or tCollect / n > 2.0 or (tWith - tWithout) / n > 5.0 {
+        println("FAIL draw cost bound (collect 2 ms, total cost of the marks 5 ms)")
+        bad = bad + 1
+    }
+    let ok: bool = rr_write_ppm("/tmp/skid_draw_test.ppm", w, h)
+    if bad == 0 {
+        println("PASS skid_test_draw")
+    }
+    return bad
+}

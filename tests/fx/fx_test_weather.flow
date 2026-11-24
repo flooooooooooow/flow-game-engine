@@ -1,0 +1,315 @@
+# Weather. Puddles come from the height function and the wetness: none on a dry road, more on a wetter one. The grip that
+# the vehicle sees drops with the wetness through the world surface interface and drops further inside a puddle. A wet road
+# reflects the sky and brightens toward the horizon. Rain and snow are drawn in the picture. Snow cover whitens the ground.
+import world.terrain { wtHeight }
+import world.scene { wscInit, wscSetDetail, wscBegin }
+import world.weather { wwSet, wwForce, wwWetness }
+import world.interface { WorldSurface, world_surface_at }
+import vehicle.vmath { absd }
+import render.raster { rr_set_size, rr_set_post, rr_render, rr_color_ptr, rr_depth_ptr }
+import fx.fxcore { fx_init, fx_camera_set, fx_light_from_hours, fx_light_clear, fx_shadow_begin, fx_scene_prepare, fx_scene_run, fx_terrain_enable, fx_puddle, fx_grip_at, fx_set_snow_cover, fx_set_shadows, fx_set_ssr_enabled, fx_set_wet_tile_size, fx_set_scene_band_height }
+import fx.fxparts { fx_particles_init, fx_particles_reset, fx_particles_prepare, fx_precip_prepare, fx_particles_run, fx_precip_count, fx_particles_wind_override }
+
+extern {
+    function calloc(n: i64, size: i64) -> ptr<void>
+    function printf(fmt: string, ...) -> i32
+}
+
+const W: i32 = 640
+const H: i32 = 400
+
+function coverage(wet: f64) -> f64 {
+    wwForce(wet, 640.0)
+    let mut n: f64 = 0.0
+    let mut p: f64 = 0.0
+    for i in 0 to 400 {
+        for j in 0 to 50 {
+            let x: f64 = 10.0 + (i as f64) * 1.7
+            let z: f64 = -3.4 + (j as f64) * 0.136
+            n = n + 1.0
+            if fx_puddle(x, z) > 0.5 {
+                p = p + 1.0
+            }
+        }
+    }
+    return p / n
+}
+
+function lumof(c: u32) -> f64 {
+    return 0.3 * ((c & 255) as f64) + 0.59 * (((c >> 8) & 255) as f64) + 0.11 * (((c >> 16) & 255) as f64)
+}
+
+function render(hours: f64) -> void {
+    rr_set_size(W, H)
+    rr_set_post(0, 0.0)
+    wscSetDetail(2.4, 6000.0, 130.0, 1000.0)
+    let cy: f64 = wtHeight(0.0, 0.0) + 1.5
+    fx_light_from_hours(hours)
+    wscBegin(0.0, cy, 0.0, 1.0, -0.04, 0.0, 62.0, hours, 300, 80)
+    rr_render()
+    fx_camera_set(0.0, cy, 0.0, 1.0, -0.04, 0.0)
+    fx_set_shadows(false, 100.0)
+    fx_shadow_begin(0.0, cy, 0.0, 1.0, 0.0)
+    fx_light_clear()
+}
+
+# mean luma of the ground pixels with view depth between z0 and z1 in the middle columns
+function band(z0: f64, z1: f64) -> f64 {
+    let col: ptr<u32> = rr_color_ptr()
+    let dep: ptr<f32> = rr_depth_ptr()
+    let mut s: f64 = 0.0
+    let mut n: f64 = 0.0
+    for y in H / 2 to H {
+        for x in W * 4 / 10 to W * 6 / 10 {
+            let d: f64 = dep[y * W + x] as f64
+            if d > 0.0 {
+                let z: f64 = 1.0 / d
+                if z >= z0 and z < z1 {
+                    s = s + lumof(col[y * W + x])
+                    n = n + 1.0
+                }
+            }
+        }
+    }
+    if n < 1.0 {
+        return 0.0
+    }
+    return s / n
+}
+
+function main() -> i32 {
+    if !wscInit() or !fx_init(5120, 2880) or !fx_particles_init(2600) {
+        println("FAIL init")
+        return 1
+    }
+    fx_terrain_enable(false)
+    wwSet(0, true)
+    let mut fails: i32 = 0
+    # puddles
+    let c0: f64 = coverage(0.0)
+    let c1: f64 = coverage(0.65)
+    let c2: f64 = coverage(1.0)
+    printf("puddle coverage of the road at wetness 0, 0.65, 1: %.4f %.4f %.4f\n", c0, c1, c2)
+    if c0 != 0.0 or c1 < 0.03 or c1 > 0.40 or c2 < c1 * 1.2 {
+        println("FAIL puddle coverage")
+        fails = fails + 1
+    }
+    # grip
+    wwForce(0.0, 640.0)
+    let dryW: WorldSurface = world_surface_at(60.0, 0.0)
+    let dryG: f64 = fx_grip_at(60.0, 0.0)
+    wwForce(0.65, 640.0)
+    let mut px: f64 = 0.0
+    let mut pz: f64 = 0.0
+    let mut qx: f64 = 0.0
+    let mut qz: f64 = 0.0
+    let mut foundP: bool = false
+    let mut foundQ: bool = false
+    for i in 0 to 400 {
+        let x: f64 = 10.0 + (i as f64) * 1.7
+        if !foundP and fx_puddle(x, 0.0) > 0.85 {
+            px = x
+            foundP = true
+        }
+        if !foundQ and fx_puddle(x, 0.0) < 0.01 {
+            qx = x
+            foundQ = true
+        }
+    }
+    let wetW: WorldSurface = world_surface_at(qx, qz)
+    let wetDry: f64 = fx_grip_at(qx, qz)
+    let wetPud: f64 = fx_grip_at(px, pz)
+    printf("grip dry (world, fx), wet outside a puddle (world, fx), in a puddle: %.3f %.3f  %.3f %.3f  %.3f\n", dryW.frictionScale, dryG, wetW.frictionScale, wetDry, wetPud)
+    if dryG != dryW.frictionScale or wetDry != wetW.frictionScale or wetW.frictionScale > dryW.frictionScale * 0.8 or wetPud > wetDry * 0.85 or !foundP or !foundQ {
+        println("FAIL grip does not follow the wetness and the puddles")
+        fails = fails + 1
+    }
+    # reflection: the wet pass brightens the far road
+    wwForce(0.85, 640.0)
+    render(14.0)
+    let col: ptr<u32> = rr_color_ptr()
+    let before: ptr<u32> = calloc((W * H) as i64, 4) as ptr<u32>
+    let wetFine: ptr<u32> = calloc((W * H) as i64, 4) as ptr<u32>
+    let wetTwelve: ptr<u32> = calloc((W * H) as i64, 4) as ptr<u32>
+    let sceneSixteen: ptr<u32> = calloc((W * H) as i64, 4) as ptr<u32>
+    for i in 0 to W * H {
+        before[i] = col[i]
+    }
+    fx_scene_prepare(false, 0.0, false, false)
+    fx_scene_run()
+    let farOff: f64 = band(25.0, 40.0)
+    for i in 0 to W * H {
+        col[i] = before[i]
+    }
+    fx_set_wet_tile_size(8)
+    fx_scene_prepare(true, 0.0, false, false)
+    fx_scene_run()
+    for i in 0 to W * H {
+        wetFine[i] = col[i]
+    }
+    for i in 0 to W * H {
+        col[i] = before[i]
+    }
+    fx_set_wet_tile_size(12)
+    fx_scene_prepare(true, 0.0, false, false)
+    fx_scene_run()
+    let farOn: f64 = band(25.0, 40.0)
+    for i in 0 to W * H {
+        wetTwelve[i] = col[i]
+    }
+    let mut tileDiff: f64 = 0.0
+    for i in 0 to W * H {
+        tileDiff = tileDiff + absd(lumof(wetFine[i]) - lumof(col[i]))
+    }
+    tileDiff = tileDiff / ((W * H) as f64)
+    printf("wet reflection image mean luma difference, 8 px versus 12 px tiles: %.3f\n", tileDiff)
+    if tileDiff > 4.0 {
+        println("FAIL wet tile resolution")
+        fails = fails + 1
+    }
+    for i in 0 to W * H {
+        col[i] = before[i]
+    }
+    fx_set_wet_tile_size(16)
+    fx_scene_prepare(true, 0.0, false, false)
+    fx_scene_run()
+    for i in 0 to W * H {
+        sceneSixteen[i] = col[i]
+    }
+    let mut tileDiff16: f64 = 0.0
+    for i in 0 to W * H {
+        tileDiff16 = tileDiff16 + absd(lumof(wetTwelve[i]) - lumof(col[i]))
+    }
+    tileDiff16 = tileDiff16 / ((W * H) as f64)
+    printf("wet reflection image mean luma difference, 12 px versus 16 px tiles: %.3f\n", tileDiff16)
+    if tileDiff16 > 4.0 {
+        println("FAIL 16 px wet tile resolution")
+        fails = fails + 1
+    }
+    let mut fineTo16: f64 = 0.0
+    for i in 0 to W * H {
+        fineTo16 = fineTo16 + absd(lumof(wetFine[i]) - lumof(col[i]))
+    }
+    fineTo16 = fineTo16 / ((W * H) as f64)
+    printf("wet reflection image mean luma difference, 8 px versus 16 px tiles: %.3f\n", fineTo16)
+    if fineTo16 > 4.0 {
+        println("FAIL 8 px versus 16 px wet tile resolution")
+        fails = fails + 1
+    }
+    fx_set_scene_band_height(8)
+    for i in 0 to W * H {
+        col[i] = before[i]
+    }
+    fx_scene_prepare(true, 0.0, false, false)
+    fx_scene_run()
+    let mut bandDiff8: i32 = 0
+    for i in 0 to W * H {
+        if col[i] != sceneSixteen[i] {
+            bandDiff8 = bandDiff8 + 1
+        }
+    }
+    fx_set_scene_band_height(32)
+    for i in 0 to W * H {
+        col[i] = before[i]
+    }
+    fx_scene_prepare(true, 0.0, false, false)
+    fx_scene_run()
+    let mut bandDiff32: i32 = 0
+    for i in 0 to W * H {
+        if col[i] != sceneSixteen[i] {
+            bandDiff32 = bandDiff32 + 1
+        }
+    }
+    printf("scene output pixels changed versus 16-row chunks, 8 and 32 rows: %d %d\n", bandDiff8, bandDiff32)
+    if bandDiff8 != 0 or bandDiff32 != 0 {
+        println("FAIL scene band scheduling changed pixels")
+        fails = fails + 1
+    }
+    fx_set_scene_band_height(16)
+    for i in 0 to W * H {
+        col[i] = before[i]
+    }
+    fx_set_ssr_enabled(false)
+    fx_scene_prepare(true, 0.0, false, false)
+    fx_scene_run()
+    let farOnNoSsr: f64 = band(25.0, 40.0)
+    fx_set_ssr_enabled(true)
+    fx_set_wet_tile_size(0)
+    let mut changed: i32 = 0
+    for i in 0 to W * H {
+        let a: f64 = lumof(before[i])
+        let b: f64 = lumof(col[i])
+        if a > 4.0 and (b > a * 1.08 or b < a * 0.92) {
+            changed = changed + 1
+        }
+    }
+    printf("far road luma dry, wet with SSR, wet without SSR: %.2f %.2f %.2f, pixels changed %d\n", farOff, farOn, farOnNoSsr, changed)
+    if farOn < farOff * 1.10 or farOnNoSsr < farOff * 1.10 or changed < 1500 {
+        println("FAIL the wet road does not reflect the sky")
+        fails = fails + 1
+    }
+    # rain and snow in the picture
+    wwForce(0.0, 640.0)
+    render(14.0)
+    for i in 0 to W * H {
+        before[i] = col[i]
+    }
+    fx_scene_prepare(false, 0.0, false, false)
+    fx_particles_reset(1)
+    fx_particles_wind_override(true, 1.0, 0.0)
+    fx_particles_prepare(1.0)
+    let nr: i32 = fx_precip_prepare(0.8, 0.0, 3.0, 0.0, 0.0, 0.0, 0.0)
+    fx_particles_run()
+    let mut dr: i32 = 0
+    for i in 0 to W * H {
+        let a: f64 = lumof(before[i])
+        let b: f64 = lumof(col[i])
+        if b > a + 6.0 or b < a - 6.0 {
+            dr = dr + 1
+        }
+    }
+    printf("rain: %d items, %d pixels changed\n", nr, dr)
+    if nr < 800 or dr < 600 {
+        println("FAIL rain")
+        fails = fails + 1
+    }
+    for i in 0 to W * H {
+        col[i] = before[i]
+    }
+    fx_particles_prepare(1.0)
+    let ns: i32 = fx_precip_prepare(0.0, 0.8, 3.0, 0.0, 0.0, 0.0, 0.0)
+    fx_particles_run()
+    let mut ds: i32 = 0
+    for i in 0 to W * H {
+        let a: f64 = lumof(before[i])
+        let b: f64 = lumof(col[i])
+        if b > a + 20.0 {
+            ds = ds + 1
+        }
+    }
+    printf("snow: %d items, %d pixels brighter by 20\n", ns, ds)
+    if ns < 800 or ds < 150 {
+        println("FAIL snow")
+        fails = fails + 1
+    }
+    # snow cover on the ground
+    for i in 0 to W * H {
+        col[i] = before[i]
+    }
+    let g0: f64 = band(6.0, 30.0)
+    fx_set_snow_cover(1.0)
+    fx_scene_prepare(false, 0.0, false, false)
+    fx_scene_run()
+    let g1: f64 = band(6.0, 30.0)
+    fx_set_snow_cover(0.0)
+    printf("ground luma without and with snow cover: %.2f %.2f\n", g0, g1)
+    if g1 < g0 * 1.4 {
+        println("FAIL snow cover")
+        fails = fails + 1
+    }
+    if fails == 0 {
+        println("PASS fx_test_weather")
+        return 0
+    }
+    return 1
+}

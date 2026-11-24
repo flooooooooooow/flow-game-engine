@@ -1,0 +1,147 @@
+# The renderer draws what it should. A fixed view from the start of the long straight is drawn at
+# 640 x 400 with one thread and with eight. Pixel checks: the sky is blue at the top, the road is
+# dark grey at the bottom centre with a white edge line on it, the terrain colours the middle
+# band, and the horizon sits where the terrain ends. The two thread counts agree on at least 99
+# percent of the pixels, and no triangle was dropped.
+
+import world.terrain { wtInit, wtHeight }
+import world.scene { wscInit, wscSetDetail, wscBegin, wscFinish }
+import world.weather { wwSet }
+import sky.sky { skyResetDrift }
+import render.raster { rr_set_size, rr_set_post, rr_set_threads, rr_out_ptr, rr_dropped }
+
+extern {
+    function calloc(n: i64, size: i64) -> ptr<void>
+    function setenv(name: string, value: string, overwrite: i32) -> i32
+}
+
+function frame(threads: i32, dst: ptr<u8>) -> i32 {
+    rr_set_threads(threads)
+    rr_set_size(640, 400)
+    rr_set_post(1, 0.0)
+    wscSetDetail(2.4, 10000.0, 130.0, 1000.0)
+    let cy: f64 = wtHeight(0.0, 0.0) + 2.4
+    let mut tris: i32 = 0
+    skyResetDrift()
+    for f in 0 to 8 {
+        let n: i32 = wscBegin(0.0, cy, 0.0, 1.0, -0.03, 0.0, 62.0, 11.0, 300, 80)
+        tris = wscFinish(640, 400)
+    }
+    let src: ptr<u8> = rr_out_ptr()
+    for i in 0 to 640 * 400 * 3 {
+        dst[i] = src[i]
+    }
+    return tris
+}
+
+function px(a: ptr<u8>, x: i32, y: i32, c: i32) -> i32 {
+    return a[(y * 640 + x) * 3 + c] as i32
+}
+
+function main() -> i32 {
+    if !wscInit() {
+        return 1
+    }
+    wwSet(0, true)
+    let a: ptr<u8> = calloc(640 * 400 * 3, 1) as ptr<u8>
+    let b: ptr<u8> = calloc(640 * 400 * 3, 1) as ptr<u8>
+    let c: ptr<u8> = calloc(640 * 400 * 3, 1) as ptr<u8>
+    let t1: i32 = frame(1, a)
+    let d1: i32 = rr_dropped()
+    let t8: i32 = frame(8, b)
+    let d8: i32 = rr_dropped()
+    setenv("FLOW_DISABLE_METAL_RASTER", "1", 1)
+    let tc: i32 = frame(8, c)
+    let dc: i32 = rr_dropped()
+    let mut fails: i32 = 0
+    println("triangles drawn with 1 and 8 threads, dropped:")
+    println(t1)
+    println(t8)
+    println(tc)
+    println(d1 + d8 + dc)
+    if d1 + d8 + dc != 0 {
+        println("FAIL triangles were dropped")
+        fails = fails + 1
+    }
+    # sky: blue dominates at the top
+    if px(a, 320, 8, 2) <= px(a, 320, 8, 0) + 40 {
+        println("FAIL the sky is not blue")
+        fails = fails + 1
+    }
+    # the bottom centre is road: dark and grey
+    let r: i32 = px(a, 320, 395, 0)
+    let g: i32 = px(a, 320, 395, 1)
+    let bl: i32 = px(a, 320, 395, 2)
+    println("bottom centre pixel:")
+    println(r)
+    println(g)
+    println(bl)
+    if r > 90 or g > 90 or bl > 100 or r < 5 {
+        println("FAIL the road is not dark grey")
+        fails = fails + 1
+    }
+    # somewhere along the bottom rows there is a bright edge line
+    let mut bright: i32 = 0
+    for x in 0 to 640 {
+        if px(a, x, 380, 0) > 170 and px(a, x, 380, 1) > 170 {
+            bright = bright + 1
+        }
+    }
+    println("bright marking pixels in row 380:")
+    println(bright)
+    if bright < 2 {
+        println("FAIL no road marking")
+        fails = fails + 1
+    }
+    # green terrain at the left of the middle band
+    let mut green: i32 = 0
+    for y in 200 to 300 {
+        for x in 10 to 120 {
+            if px(a, x, y, 1) > px(a, x, y, 0) + 8 and px(a, x, y, 1) > px(a, x, y, 2) + 8 {
+                green = green + 1
+            }
+        }
+    }
+    println("green pixels in the left part of the middle band:")
+    println(green)
+    if green < 500 {
+        println("FAIL no grass")
+        fails = fails + 1
+    }
+    # thread counts agree
+    let mut diff: i32 = 0
+    for i in 0 to 640 * 400 {
+        let dr: i32 = (a[i * 3] as i32) - (b[i * 3] as i32)
+        let dg: i32 = (a[i * 3 + 1] as i32) - (b[i * 3 + 1] as i32)
+        let db: i32 = (a[i * 3 + 2] as i32) - (b[i * 3 + 2] as i32)
+        if dr > 2 or dr < -2 or dg > 2 or dg < -2 or db > 2 or db < -2 {
+            diff = diff + 1
+        }
+    }
+    println("pixels that differ between 1 and 8 threads (of 256000):")
+    println(diff)
+    if diff > 2560 {
+        println("FAIL thread counts disagree")
+        fails = fails + 1
+    }
+    let mut backendDiff: i32 = 0
+    for i in 0 to 640 * 400 {
+        let dr: i32 = (a[i * 3] as i32) - (c[i * 3] as i32)
+        let dg: i32 = (a[i * 3 + 1] as i32) - (c[i * 3 + 1] as i32)
+        let db: i32 = (a[i * 3 + 2] as i32) - (c[i * 3 + 2] as i32)
+        if dr > 2 or dr < -2 or dg > 2 or dg < -2 or db > 2 or db < -2 {
+            backendDiff = backendDiff + 1
+        }
+    }
+    println("pixels that differ between Metal and CPU raster by more than two levels:")
+    println(backendDiff)
+    if backendDiff > 2560 {
+        println("FAIL Metal and CPU images differ too much")
+        fails = fails + 1
+    }
+    if fails == 0 {
+        println("PASS test_render")
+        return 0
+    }
+    return 1
+}

@@ -1,0 +1,276 @@
+# The car and its lights. Dust grows on gravel and washes off in rain, and the dirt weight is larger on the sills than
+# on the roof. Wheels fade to a disc at speed and squash under load. A hot disc glows. Head lamps follow the time of day
+# and the key map. Brake and indicator lights change the lights list, and the brake light changes the pixels behind the
+# car at night.
+import world.terrain { wtHeight }
+import world.scene { wscInit, wscSetDetail, wscBegin }
+import world.weather { wwSet }
+import render.raster { rr_set_size, rr_set_post, rr_color_ptr, rr_depth_ptr }
+import fx.fxcore { FxConfig, FxIn, fx_config_new, fx_in_new, fx_terrain_enable, fx_light_count }
+import fx.fxframe { fx_audio, fx_open, fx_frame_begin, fx_frame_end, fx_draw_car, fx_draw_world, fx_set_chase, fx_cam, fx_fov, fx_car_dirt, fx_car_set_dirt, fx_dirt_weight, fx_wheel_visual, fx_disc_glow, fx_key, fx_head_lamps_on }
+
+extern {
+    function printf(fmt: string, ...) -> i32
+}
+
+const W: i32 = 480
+const H: i32 = 300
+
+function place(fi: ptr<FxIn>, x: f64) -> void {
+    let y: f64 = wtHeight(x, 0.0) + 0.55
+    fi.px = x
+    fi.py = y
+    fi.pz = 0.0
+    fi.fx = 1.0
+    fi.uy = 1.0
+    fi.rz = 1.0
+    fi.vx = fi.speed
+    fi.dt = 0.1
+    fi.rpm = 3000.0
+    fi.hub0x = x + 1.3
+    fi.hub1x = x + 1.3
+    fi.hub2x = x - 1.3
+    fi.hub3x = x - 1.3
+    fi.hub0z = -0.8
+    fi.hub1z = 0.8
+    fi.hub2z = -0.8
+    fi.hub3z = 0.8
+    fi.hub0y = y - 0.2
+    fi.hub1y = y - 0.2
+    fi.hub2y = y - 0.2
+    fi.hub3y = y - 0.2
+}
+
+function lights_at(c: ptr<FxConfig>, fi: ptr<FxIn>, hours: f64) -> i32 {
+    fi.hours = hours
+    fx_frame_begin(c, fi)
+    return fx_light_count()
+}
+
+function main() -> i32 {
+    if !wscInit() or !fx_open(5120, 2880) {
+        println("FAIL init")
+        return 1
+    }
+    fx_terrain_enable(false)
+    wwSet(0, true)
+    let c: ptr<FxConfig> = fx_config_new()
+    let fi: ptr<FxIn> = fx_in_new()
+    let mut fails: i32 = 0
+    c.shadows = 0
+    c.particles = 0
+    # dirt
+    fx_car_set_dirt(0.0)
+    fi.speed = 20.0
+    fi.surface = 3
+    for f in 0 to 600 {
+        place(fi, 100.0)
+        fi.time = (f as f64) * 0.1
+        fx_frame_begin(c, fi)
+    }
+    let dirty: f64 = fx_car_dirt()
+    wwSet(2, true)
+    fi.surface = 1
+    for f in 0 to 600 {
+        place(fi, 100.0)
+        fi.time = 60.0 + (f as f64) * 0.1
+        fx_frame_begin(c, fi)
+    }
+    let washed: f64 = fx_car_dirt()
+    printf("dirt after 60 s of gravel at 20 m/s, after 60 s of rain on asphalt: %.3f %.3f\n", dirty, washed)
+    if dirty < 0.6 or washed > 0.2 {
+        println("FAIL dirt growth and washing")
+        fails = fails + 1
+    }
+    fx_car_set_dirt(0.8)
+    let wLow: f64 = fx_dirt_weight(0.05)
+    let wHigh: f64 = fx_dirt_weight(0.7)
+    println("dirt weight at the sill and at 0.7 m:")
+    println(wLow)
+    println(wHigh)
+    if wLow < 0.5 or wHigh > 0.1 {
+        println("FAIL dirt weight by height")
+        fails = fails + 1
+    }
+    # wheels
+    let mut out: array<f64, 4> = []
+    let op: ptr<f64> = out
+    fi.spin0 = 0.0
+    fi.load0 = 4200.0
+    fx_wheel_visual(fi, 0, op)
+    fi.spin0 = 0.06
+    fx_wheel_visual(fi, 0, op)
+    let slowBlur: f64 = op[1]
+    let slowSq: f64 = op[2]
+    fi.spin0 = 1.06
+    fi.load0 = 14000.0
+    fx_wheel_visual(fi, 0, op)
+    let fastBlur: f64 = op[1]
+    let fastSq: f64 = op[2]
+    println("wheel blur slow, fast; squash static load, heavy load:")
+    println(slowBlur)
+    println(fastBlur)
+    println(slowSq)
+    println(fastSq)
+    if slowBlur > 0.05 or fastBlur < 0.55 or fastSq < slowSq + 0.008 or fastSq > 0.0501 {
+        println("FAIL wheel visual")
+        fails = fails + 1
+    }
+    let mut g: array<f64, 4> = []
+    let gp: ptr<f64> = g
+    fx_disc_glow(300.0, gp)
+    let cold: f64 = gp[3]
+    fx_disc_glow(800.0, gp)
+    println("disc glow at 300 C and 800 C (red, strength):")
+    println(gp[0])
+    println(gp[3])
+    if cold > 0.0 or gp[0] < 0.9 or gp[3] < 0.5 {
+        println("FAIL disc glow")
+        fails = fails + 1
+    }
+    # lights list
+    wwSet(0, true)
+    fi.speed = 10.0
+    fi.brake = 0.0
+    fi.reverse = 0
+    place(fi, 100.0)
+    c.headlights = 1
+    c.auto_lights = 1
+    c.indicator = 0
+    let day: i32 = lights_at(c, fi, 12.0)
+    let night: i32 = lights_at(c, fi, 23.0)
+    let nightOn: bool = fx_head_lamps_on()
+    fi.brake = 0.8
+    let braking: i32 = lights_at(c, fi, 23.0)
+    fi.brake = 0.0
+    fi.reverse = 1
+    let rev: i32 = lights_at(c, fi, 23.0)
+    fi.reverse = 0
+    c.indicator = 1
+    fi.time = 0.1
+    let blinkOn: i32 = lights_at(c, fi, 23.0)
+    fi.time = 0.5
+    let blinkOff: i32 = lights_at(c, fi, 23.0)
+    c.indicator = 0
+    fi.time = 0.0
+    fx_key(c, 32)
+    let fog: i32 = lights_at(c, fi, 23.0)
+    fx_key(c, 32)
+    println("lights in the list: day, night, braking, reverse, indicator on, off, fog lamps:")
+    println(day)
+    println(night)
+    println(braking)
+    println(rev)
+    println(blinkOn)
+    println(blinkOff)
+    println(fog)
+    if day != 0 or night < 4 or !nightOn or braking != night + 2 or rev != night + 2 or blinkOn != night + 2 or blinkOff != night or fog != night + 2 {
+        println("FAIL lights list")
+        fails = fails + 1
+    }
+    let hb0: i32 = c.headlights
+    fx_key(c, 4)
+    let hb1: i32 = c.headlights
+    fx_key(c, 4)
+    println("headlights state after H, after H again:")
+    println(hb1)
+    println(c.headlights)
+    if hb0 != 1 or hb1 != 2 or c.headlights != 1 {
+        println("FAIL high beam key")
+        fails = fails + 1
+    }
+    # audio parameters
+    wwSet(2, true)
+    fi.speed = 20.0
+    fi.surface = 1
+    fi.slip0 = 40000.0
+    fi.slip1 = 40000.0
+    fi.slipv0 = 6.0
+    fi.slipv1 = 6.0
+    fi.contact = 1
+    fi.time = 3.0
+    place(fi, 100.0)
+    fx_frame_begin(c, fi)
+    println("audio parameters: rain, wind, airflow, skid, scrape:")
+    println(fx_audio(0))
+    println(fx_audio(1))
+    println(fx_audio(3))
+    println(fx_audio(5))
+    println(fx_audio(7))
+    if fx_audio(0) < 0.3 or fx_audio(1) <= 0.0 or fx_audio(3) < 10.0 or fx_audio(5) < 0.3 or fx_audio(7) != 1.0 {
+        println("FAIL audio parameters")
+        fails = fails + 1
+    }
+    fi.contact = 0
+    fi.slip0 = 0.0
+    fi.slip1 = 0.0
+    wwSet(0, true)
+    # street lamps appear in a town and not on the open road
+    fi.brake = 0.0
+    place(fi, 1990.0)
+    let town: i32 = lights_at(c, fi, 23.0)
+    place(fi, 100.0)
+    let open: i32 = lights_at(c, fi, 23.0)
+    println("lights in the list in a town and on the open road at night:")
+    println(town)
+    println(open)
+    if town < open + 4 {
+        println("FAIL street lamps")
+        fails = fails + 1
+    }
+    # the brake light changes the pixels behind the car at night
+    let col: ptr<u32> = rr_color_ptr()
+    let dep: ptr<f32> = rr_depth_ptr()
+    let mut redOff: f64 = 0.0
+    let mut redOn: f64 = 0.0
+    for state in 0 to 2 {
+        fi.brake = if state == 0 { 0.0 } else { 0.9 }
+        fi.speed = 6.0
+        place(fi, 100.0)
+        fi.hours = 23.0
+        c.post = 0
+        c.precip = 0
+        c.wet = 0
+        c.cam = 0
+        fx_set_chase(93.0, wtHeight(93.0, 0.0) + 2.4, 0.0, 7.0, -1.2, 0.0)
+        fx_frame_begin(c, fi)
+        rr_set_size(W, H)
+        rr_set_post(0, 0.0)
+        wscSetDetail(2.0, 5000.0, 130.0, 1000.0)
+        wscBegin(fx_cam(0), fx_cam(1), fx_cam(2), fx_cam(3), fx_cam(4), fx_cam(5), fx_fov(), 23.0, 200, 60)
+        fx_draw_car(c, fi)
+        fx_frame_end(c, fi, W, H)
+        let mut s: f64 = 0.0
+        let mut n: f64 = 0.0
+        for y in H / 2 to H {
+            for x in W * 3 / 10 to W * 7 / 10 {
+                let d: f64 = dep[y * W + x] as f64
+                if d > 0.0 {
+                    let z: f64 = 1.0 / d
+                    if z > 3.0 and z < 6.5 {
+                        s = s + ((col[y * W + x] & 255) as f64)
+                        n = n + 1.0
+                    }
+                }
+            }
+        }
+        let m: f64 = s / (n + 1.0)
+        if state == 0 {
+            redOff = m
+        } else {
+            redOn = m
+        }
+    }
+    println("mean red of the road behind the car, brake off and on:")
+    println(redOff)
+    println(redOn)
+    if redOn < redOff + 4.0 {
+        println("FAIL the brake light does not change the road behind the car")
+        fails = fails + 1
+    }
+    if fails == 0 {
+        println("PASS fx_test_car")
+        return 0
+    }
+    return 1
+}

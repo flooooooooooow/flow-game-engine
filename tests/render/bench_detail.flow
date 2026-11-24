@@ -1,0 +1,59 @@
+# Focused moving-road renderer benchmark for Metal asphalt detail and final upsampling.
+# Run with Metal enabled, then with FLOW_DISABLE_METAL_RASTER=1 to compare the CPU fallback.
+
+import world.terrain { wtHeight }
+import world.scene { wscInit, wscSetDetail, wscBegin, wscFinish }
+import world.weather { wwSet }
+import render.raster { rr_now_ms, rr_set_size, rr_set_threads, rr_stage_ms, rr_gpu_ms }
+
+extern {
+    function printf(fmt: string, ...) -> i32
+}
+
+function main() -> i32 {
+    if !wscInit() {
+        return 1
+    }
+    wwSet(0, true)
+    rr_set_threads(12)
+    rr_set_size(720, 450)
+    rr_set_post(0, 0.12)
+    wscSetDetail(2.2, 1000.0, 110.0, 1000.0)
+    let mut total: f64 = 0.0
+    let mut transform: f64 = 0.0
+    let mut raster: f64 = 0.0
+    let mut resolve: f64 = 0.0
+    let mut upload: f64 = 0.0
+    let mut encode: f64 = 0.0
+    let mut gpu: f64 = 0.0
+    let mut wait: f64 = 0.0
+    let mut readback: f64 = 0.0
+    let mut scaleGpu: f64 = 0.0
+    let mut scaleTotal: f64 = 0.0
+    let mut tris: i32 = 0
+    let frames: i32 = 72
+    for f in 0 to frames {
+        let x: f64 = 35.0 + (f as f64) * 0.18
+        let y: f64 = wtHeight(x, 0.0) + 2.4
+        let t0: f64 = rr_now_ms()
+        wscBegin(x, y, -7.0, 1.0, -0.03, 0.0, 62.0, 11.0, 120, 28)
+        tris = wscFinish(2880, 1800)
+        let elapsed: f64 = rr_now_ms() - t0
+        if f >= 12 {
+            total = total + elapsed
+            transform = transform + rr_stage_ms(0)
+            raster = raster + rr_stage_ms(1)
+            resolve = resolve + rr_stage_ms(2)
+            upload = upload + rr_gpu_ms(0)
+            encode = encode + rr_gpu_ms(1)
+            gpu = gpu + rr_gpu_ms(2)
+            wait = wait + rr_gpu_ms(3)
+            readback = readback + rr_gpu_ms(4)
+            scaleGpu = scaleGpu + rr_gpu_ms(5)
+            scaleTotal = scaleTotal + rr_gpu_ms(6)
+        }
+    }
+    let measured: f64 = (frames - 12) as f64
+    printf("DETAIL_BENCH backend=%s internal=720x450 output=2880x1800 workers=12 frame=%.3f transform=%.3f raster_effects=%.3f resolve=%.3f upload=%.3f encode=%.3f gpu=%.3f wait=%.3f readback=%.3f scale_gpu=%.3f scale_total=%.3f triangles=%d\n", if rr_gpu_ms(2) > 0.0 { "metal" } else { "cpu" }, total/measured, transform/measured, raster/measured, resolve/measured, upload/measured, encode/measured, gpu/measured, wait/measured, readback/measured, scaleGpu/measured, scaleTotal/measured, tris)
+    return 0
+}

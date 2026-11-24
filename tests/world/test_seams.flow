@@ -1,0 +1,227 @@
+# Seam continuity between levels of detail. Two checks.
+# 1. A fine chunk next to a coarser one: with the stitched edge heights, every vertex on the shared
+#    edge lies on the coarse chunk's edge polyline, for a factor of 2 and of 4.
+# 2. A real frame: for every pair of drawn chunks that share an edge, the finer side's stitched
+#    edge heights equal the coarser side's polyline.
+# The program returns 0 when every check passes.
+
+import world.terrain { wtInit, wtHeight }
+import world.chunk { WC_N, wcFill, wcSize, wcOriginX, wcOriginZ }
+import world.stream { wmInit, wmFrame, wmDrawn, wmDrawnInfo, wmSlotHeights, wmMissing }
+import render.raster { rr_init, rr_set_size, rr_set_camera, rr_begin, rr_grid_height }
+
+extern {
+    function malloc(n: i64) -> ptr<void>
+}
+
+# Height at parameter u in [0, 32] along an edge polyline sampled at stride m.
+function polyline(edge: ptr<f32>, u: f64, m: i32) -> f64 {
+    let k: i32 = (u / (m as f64)) as i32
+    let mut k0: i32 = k * m
+    if k0 > 32 - m {
+        k0 = 32 - m
+    }
+    let t: f64 = (u - (k0 as f64)) / (m as f64)
+    return (edge[k0] as f64) + ((edge[k0 + m] as f64) - (edge[k0] as f64)) * t
+}
+
+function absf(x: f64) -> f64 {
+    if x < 0.0 {
+        return -x
+    }
+    return x
+}
+
+# Fine chunk (level, ix, iz) east edge against the coarse chunk (level + k, ...) west edge.
+function checkPair(level: i32, ix: i32, iz: i32, k: i32) -> f64 {
+    let n: i32 = WC_N
+    let fine: ptr<f32> = malloc((n * n * 4) as i64) as ptr<f32>
+    let fn2: ptr<u32> = malloc((n * n * 4) as i64) as ptr<u32>
+    let fa: ptr<u32> = malloc((n * n * 4) as i64) as ptr<u32>
+    let fb: ptr<f32> = malloc(8) as ptr<f32>
+    wcFill(level, ix, iz, fine, fn2, fa, fb)
+    # the coarse chunk to the east at level + k covering the same z range
+    let mut f: i32 = 1
+    for q in 0 to k {
+        f = f * 2
+    }
+    let cix: i32 = (ix + 1) / f
+    let ciz: i32 = iz / f
+    let coarse: ptr<f32> = malloc((n * n * 4) as i64) as ptr<f32>
+    wcFill(level + k, cix, ciz, coarse, fn2, fa, fb)
+    # the coarse west edge (i = 0), indexed by j
+    let cedge: ptr<f32> = malloc((n * 4) as i64) as ptr<f32>
+    for j in 0 to n {
+        cedge[j] = coarse[j]
+    }
+    # where the fine chunk starts along the coarse edge, in coarse vertex units
+    let z0f: f64 = wcOriginZ(level, iz)
+    let z0c: f64 = wcOriginZ(level + k, ciz)
+    let stepc: f64 = wcSize(level + k) / 32.0
+    let mut worst: f64 = 0.0
+    for j in 0 to n {
+        let z: f64 = z0f + (j as f64) * wcSize(level) / 32.0
+        let u: f64 = (z - z0c) / stepc
+        let hc: f64 = polyline(cedge, u, 1)
+        let hf: f64 = rr_grid_height(fine, n, n - 1, j, 1, f, 1, 1) as f64
+        let d: f64 = absf(hf - hc)
+        if d > worst {
+            worst = d
+        }
+    }
+    return worst
+}
+
+function main() -> i32 {
+    wtInit()
+    let mut fails: i32 = 0
+    # 1. synthetic pairs: level 2 beside level 3 and level 1 beside level 3, in rugged and flat places
+    let mut w1: f64 = 0.0
+    let mut w2: f64 = 0.0
+    for a in 0 to 12 {
+        let ix: i32 = 200 + a * 7
+        let iz: i32 = 150 + a * 5
+        let ixe: i32 = (ix / 2) * 2 + 1
+        let d1: f64 = checkPair(2, ixe * 2 - 1, iz, 1)
+        if d1 > w1 {
+            w1 = d1
+        }
+        let d2: f64 = checkPair(1, ((ix / 4) * 4 + 3), iz, 2)
+        if d2 > w2 {
+            w2 = d2
+        }
+    }
+    println("synthetic factor 2 worst seam gap (m):")
+    println(w1)
+    println("synthetic factor 4 worst seam gap (m):")
+    println(w2)
+    if w1 > 0.002 or w2 > 0.002 {
+        println("FAIL synthetic seam")
+        fails = fails + 1
+    }
+    # without the stitch the gap would be visible: check the test can fail
+    let n: i32 = WC_N
+    let fine: ptr<f32> = malloc((n * n * 4) as i64) as ptr<f32>
+    let t1: ptr<u32> = malloc((n * n * 4) as i64) as ptr<u32>
+    let t2: ptr<u32> = malloc((n * n * 4) as i64) as ptr<u32>
+    let bb: ptr<f32> = malloc(8) as ptr<f32>
+    wcFill(0, 258, 259, fine, t1, t2, bb)
+    let mut unst: f64 = 0.0
+    for j in 0 to n {
+        let a: f64 = rr_grid_height(fine, n, n - 1, j, 1, 2, 1, 1) as f64
+        let b: f64 = rr_grid_height(fine, n, n - 1, j, 1, 1, 1, 1) as f64
+        if absf(a - b) > unst {
+            unst = absf(a - b)
+        }
+    }
+    println("stitch moves an edge vertex by up to (m):")
+    println(unst)
+    if unst < 0.001 {
+        println("FAIL stitch has no effect, the seam test cannot fail")
+        fails = fails + 1
+    }
+    # 2. a real frame
+    rr_init(640, 400, 4)
+    rr_set_size(640, 400)
+    wmInit(500)
+    let mut pairs: i32 = 0
+    let mut worstReal: f64 = 0.0
+    let mut diffLevels: i32 = 0
+    for pass in 0 to 3 {
+        let camx: f64 = 0.0 + (pass as f64) * 700.0
+        let camz: f64 = 0.0 + (pass as f64) * 260.0
+        let cy: f64 = wtHeight(camx, camz) + 3.0
+        for fr in 0 to 6 {
+            rr_set_camera(cy, 1.0, -0.05, 0.3 * ((pass - 1) as f64), 1.1, 0.3, 10000.0)
+            rr_begin()
+            wmFrame(camx, cy, camz, 3.0, 10000.0, 200)
+        }
+        let nd: i32 = wmDrawn()
+        let ia: ptr<i32> = malloc(32) as ptr<i32>
+        let ib: ptr<i32> = malloc(32) as ptr<i32>
+        for a in 0 to nd {
+            wmDrawnInfo(a, ia)
+            let la: i32 = ia[0]
+            let csa: f64 = wcSize(la)
+            let xa: f64 = wcOriginX(la, ia[1])
+            let za: f64 = wcOriginZ(la, ia[2])
+            let ha: ptr<f32> = wmSlotHeights(ia[3])
+            for b in 0 to nd {
+                if a == b {
+                    continue
+                }
+                wmDrawnInfo(b, ib)
+                let lb: i32 = ib[0]
+                if lb < la {
+                    continue
+                }
+                let csb: f64 = wcSize(lb)
+                let xb: f64 = wcOriginX(lb, ib[1])
+                let zb: f64 = wcOriginZ(lb, ib[2])
+                let hb: ptr<f32> = wmSlotHeights(ib[3])
+                # A east edge touches B west edge
+                if absf(xa + csa - xb) < 0.01 and zb <= za + 0.01 and za + csa <= zb + csb + 0.01 {
+                    let stepb: f64 = csb / 32.0
+                    let cedge: ptr<f32> = malloc(33 * 4) as ptr<f32>
+                    for j in 0 to 33 {
+                        cedge[j] = rr_grid_height(hb, 33, 0, j, ib[4], 1, 1, 1)
+                    }
+                    for j in 0 to 33 {
+                        let z: f64 = za + (j as f64) * csa / 32.0
+                        let u: f64 = (z - zb) / stepb
+                        let hc: f64 = polyline(cedge, u, 1)
+                        let hf: f64 = rr_grid_height(ha, 33, 32, j, ia[4], ia[5], ia[6], ia[7]) as f64
+                        let d: f64 = absf(hf - hc)
+                        if d > worstReal {
+                            worstReal = d
+                        }
+                    }
+                    pairs = pairs + 1
+                    if lb != la {
+                        diffLevels = diffLevels + 1
+                    }
+                }
+                # A north edge (z max) touches B south edge (z min)
+                if absf(za + csa - zb) < 0.01 and xb <= xa + 0.01 and xa + csa <= xb + csb + 0.01 {
+                    let stepb: f64 = csb / 32.0
+                    let cedge: ptr<f32> = malloc(33 * 4) as ptr<f32>
+                    for i in 0 to 33 {
+                        cedge[i] = rr_grid_height(hb, 33, i, 0, 1, 1, ib[6], 1)
+                    }
+                    for i in 0 to 33 {
+                        let x: f64 = xa + (i as f64) * csa / 32.0
+                        let u: f64 = (x - xb) / stepb
+                        let hc: f64 = polyline(cedge, u, 1)
+                        let hf: f64 = rr_grid_height(ha, 33, i, 32, ia[4], ia[5], ia[6], ia[7]) as f64
+                        let d: f64 = absf(hf - hc)
+                        if d > worstReal {
+                            worstReal = d
+                        }
+                    }
+                    pairs = pairs + 1
+                    if lb != la {
+                        diffLevels = diffLevels + 1
+                    }
+                }
+            }
+        }
+    }
+    println("real frames: edge pairs checked, of which across levels:")
+    println(pairs)
+    println(diffLevels)
+    println("real frames worst seam gap (m):")
+    println(worstReal)
+    if pairs < 20 or diffLevels < 5 {
+        println("FAIL too few seams were checked")
+        fails = fails + 1
+    }
+    if worstReal > 0.002 {
+        println("FAIL real seam")
+        fails = fails + 1
+    }
+    if fails == 0 {
+        println("PASS test_seams")
+        return 0
+    }
+    return 1
+}

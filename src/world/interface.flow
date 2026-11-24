@@ -1,0 +1,191 @@
+# @module world.interface
+# The calls the vehicle code uses to ask the world about the ground, the air and gravity.
+# See docs/world-interface.md.
+
+import world.weather { wwWetness }
+import world.surface { wsClassify, SURF_GRASS, SURF_ASPHALT, SURF_GRAVEL, SURF_DIRT, SURF_ROCK, SURF_SNOW, SURF_SAND, SURF_ICE, SURF_WATER }
+import world.terrain { wtHeight, wtSlopeX, wtSlopeZ }
+import world.atmosphere { waDensity, waTemperature, waPressure, waGravity, waWindXNow, waWindZNow }
+
+export struct WorldSurface {
+    id: i32,
+    frictionScale: f64,
+    rollingResistance: f64,
+    sinkage: f64,
+    wetness: f64
+}
+
+export struct WorldAir {
+    density: f64,
+    temperature: f64,
+    pressure: f64,
+    windX: f64,
+    windY: f64,
+    windZ: f64
+}
+
+export struct WorldGravity {
+    alongX: f64,
+    alongZ: f64,
+    normal: f64,
+    magnitude: f64
+}
+
+# Friction scale of a dry surface relative to dry asphalt.
+export function wiDryMu(id: i32) -> f64 {
+    if id == SURF_ASPHALT {
+        return 1.0
+    }
+    if id == SURF_GRAVEL {
+        return 0.72
+    }
+    if id == SURF_DIRT {
+        return 0.62
+    }
+    if id == SURF_GRASS {
+        return 0.55
+    }
+    if id == SURF_SAND {
+        return 0.6
+    }
+    if id == SURF_ROCK {
+        return 0.8
+    }
+    if id == SURF_SNOW {
+        return 0.28
+    }
+    if id == SURF_ICE {
+        return 0.12
+    }
+    return 0.2
+}
+
+# Multiplier on the dry friction when the surface is fully wet.
+export function wiWetFactor(id: i32) -> f64 {
+    if id == SURF_ASPHALT {
+        return 0.62
+    }
+    if id == SURF_GRAVEL {
+        return 0.85
+    }
+    if id == SURF_DIRT {
+        return 0.72
+    }
+    if id == SURF_GRASS {
+        return 0.65
+    }
+    if id == SURF_SAND {
+        return 0.8
+    }
+    if id == SURF_ROCK {
+        return 0.7
+    }
+    if id == SURF_SNOW {
+        return 0.9
+    }
+    return 1.0
+}
+
+export function wiRolling(id: i32, wet: f64) -> f64 {
+    if id == SURF_ASPHALT {
+        return 0.012 + 0.002 * wet
+    }
+    if id == SURF_GRAVEL {
+        return 0.025
+    }
+    if id == SURF_DIRT {
+        return 0.035
+    }
+    if id == SURF_GRASS {
+        return 0.055
+    }
+    if id == SURF_SAND {
+        return 0.08
+    }
+    if id == SURF_ROCK {
+        return 0.03
+    }
+    if id == SURF_SNOW {
+        return 0.05
+    }
+    if id == SURF_ICE {
+        return 0.01
+    }
+    return 0.3
+}
+
+export function wiSinkage(id: i32) -> f64 {
+    if id == SURF_GRAVEL {
+        return 0.01
+    }
+    if id == SURF_DIRT {
+        return 0.025
+    }
+    if id == SURF_GRASS {
+        return 0.015
+    }
+    if id == SURF_SAND {
+        return 0.04
+    }
+    if id == SURF_SNOW {
+        return 0.06
+    }
+    return 0.0
+}
+
+# The surface for an explicit class and wetness. Snow and ice ignore rain.
+export function wiSurfaceFor(id: i32, wetness: f64) -> WorldSurface {
+    let mut w: f64 = wetness
+    if id == SURF_SNOW or id == SURF_ICE {
+        w = 0.0
+    }
+    let mu: f64 = wiDryMu(id) * (1.0 + (wiWetFactor(id) - 1.0) * w)
+    return WorldSurface { id: id, frictionScale: mu, rollingResistance: wiRolling(id, w), sinkage: wiSinkage(id), wetness: w }
+}
+
+export function world_surface_at(x: f64, z: f64) -> WorldSurface {
+    return wiSurfaceFor(wsClassify(x, z), wwWetness())
+}
+
+# Air state at absolute altitude y, with the wind at that point. Wind height above ground is
+# taken from the terrain under (x, z).
+export function world_air(x: f64, y: f64, z: f64, t: f64) -> WorldAir {
+    let above: f64 = y - wtHeight(x, z)
+    return WorldAir {
+        density: waDensity(y), temperature: waTemperature(y), pressure: waPressure(y),
+        windX: waWindXNow(above, t), windY: 0.0, windZ: waWindZNow(above, t)
+    }
+}
+
+export function world_gravity(y: f64) -> f64 {
+    return waGravity(y)
+}
+
+# Gravity split on the ground at (x, z). The slope components point downhill in the x-z plane.
+# normal is the part along the surface normal and along is the part tangent to the surface, so
+# that alongX^2 + alongZ^2 + normal^2 equals g^2. Here along is the horizontal projection of the
+# tangent part, scaled so the sum is exact.
+export function world_slope_gravity(x: f64, z: f64) -> WorldGravity {
+    let g: f64 = waGravity(wtHeight(x, z))
+    let sx: f64 = wtSlopeX(x, z, 0.25)
+    let sz: f64 = wtSlopeZ(x, z, 0.25)
+    return wiGravityFromSlope(g, sx, sz)
+}
+
+# Exact decomposition for a plane with slopes sx = dh/dx and sz = dh/dz. The unit normal is
+# n = (-sx, 1, -sz) / s with s = sqrt(1 + sx^2 + sz^2). Gravity (0, -g, 0) has normal part g / s
+# and tangent part g sqrt(sx^2 + sz^2) / s. The tangent part points down the fall line, and its
+# x and z components are returned.
+export function wiGravityFromSlope(g: f64, sx: f64, sz: f64) -> WorldGravity {
+    let s: f64 = sqrt(1.0 + sx * sx + sz * sz)
+    let m2: f64 = sx * sx + sz * sz
+    let mut ax: f64 = 0.0
+    let mut az: f64 = 0.0
+    if m2 > 0.0 {
+        let tang: f64 = g * sqrt(m2) / s
+        let m: f64 = sqrt(m2)
+        ax = -tang * sx / m
+        az = -tang * sz / m
+    }
+    return WorldGravity { alongX: ax, alongZ: az, normal: g / s, magnitude: g }
+}

@@ -1,0 +1,325 @@
+# @module skid.skid_draw
+# Turns the stored marks into quads for one view. The result is renderer independent: vertex
+# positions (x and z relative to the camera, y absolute, as the soups of render.raster want),
+# packed colours and triangle indices, split into chunks of 256 segments so that the soups spread
+# over the threads of the rasteriser.
+#
+# Per segment:
+#   1. Cull. A segment is dropped when it lies farther than `far`, behind the camera, or outside the
+#      frustum, tested with a sphere around the middle of the segment.
+#   2. Fade. alpha = I * (1 - smoothstep(ageStart, ageEnd, age)) * (1 - smoothstep(0.55 far, far, distance)).
+#      A segment with alpha below 0.02 is dropped.
+#   3. Limit. maxSeg is 2500 by default, so that the shade triangles (two per segment) stay within the
+#      RR_OVCAP of 6000 per thread of render.raster even on one thread. When more than maxSeg segments survive, the nearest maxSeg are kept (a histogram of the
+#      distance picks the cut, so the cost stays linear in the number of segments).
+#   4. Quad. The corners are the end points moved by their averaged normals times the half width. Their
+#      heights are y + gx dx + gz dz + lift, with the ground slope (gx, gz) stored at the point and a
+#      lift of lift0 + lift1 * distance metres. The lift keeps the ribbon above the ground mesh, whose
+#      far levels of detail lie within a few centimetres of the true height. The ribbon follows the
+#      stored heights of its points.
+#   Rubber marks are shade triangles (the rasteriser multiplies the colour under them by the red byte
+#   of the first vertex), so the dark rubber is an alpha blend without a texture. Tracks on loose ground
+#   are opaque: a darker groove with a lighter berm on each side.
+
+import skid.skid_rec { SkidBuf, SKID_RUBBER, SKID_TRACK }
+import friction.fric_env { fric_smoothstep, fric_clamp }
+import friction.fric_surface { FricSurface, fric_surface }
+
+export const SKID_CHUNK: i32 = 256
+
+export struct SkidView {
+    camX: f64,
+    camY: f64,
+    camZ: f64,
+    fx: f64,
+    fy: f64,
+    fz: f64,
+    rx: f64,
+    rz: f64,
+    ux: f64,
+    uy: f64,
+    uz: f64,
+    tanX: f64,
+    tanY: f64,
+    far: f64,
+    now: f64,
+    maxSeg: i32,
+    ageStart: f64,
+    ageEnd: f64,
+    lift0: f64,
+    lift1: f64,
+    darkest: f64
+}
+
+export struct SkidDraw {
+    maxSeg: i32,
+    cand: ptr<i32>,
+    candD: ptr<f32>,
+    candA: ptr<f32>,
+    sPos: ptr<f32>,
+    sCol: ptr<u32>,
+    sIdx: ptr<i32>,
+    sNv: ptr<i32>,
+    sNt: ptr<i32>,
+    sChunks: i32,
+    oPos: ptr<f32>,
+    oCol: ptr<u32>,
+    oIdx: ptr<i32>,
+    oNv: ptr<i32>,
+    oNt: ptr<i32>,
+    oChunks: i32,
+    tested: i32,
+    visible: i32,
+    drawn: i32,
+    hist: ptr<i32>
+}
+
+extern {
+    function calloc(n: i64, size: i64) -> ptr<void>
+}
+
+export const SD_SV: i32 = 1024
+export const SD_ST: i32 = 512
+export const SD_OV: i32 = 3072
+export const SD_OT: i32 = 1536
+const SD_BINS: i32 = 128
+
+function sdAlloc(n: i32, size: i32) -> ptr<void> {
+    return calloc(n as i64, size as i64)
+}
+
+export function skid_draw_new(maxSeg: i32, capacity: i32) -> ptr<SkidDraw> {
+    let d: ptr<SkidDraw> = sdAlloc(1, sizeof<SkidDraw>()) as ptr<SkidDraw>
+    let chunks: i32 = (maxSeg + SKID_CHUNK - 1) / SKID_CHUNK + 1
+    d.maxSeg = maxSeg
+    d.cand = sdAlloc(capacity, 4) as ptr<i32>
+    d.candD = sdAlloc(capacity, 4) as ptr<f32>
+    d.candA = sdAlloc(capacity, 4) as ptr<f32>
+    d.sPos = sdAlloc(chunks * SD_SV * 3, 4) as ptr<f32>
+    d.sCol = sdAlloc(chunks * SD_SV, 4) as ptr<u32>
+    d.sIdx = sdAlloc(chunks * SD_ST * 3, 4) as ptr<i32>
+    d.sNv = sdAlloc(chunks, 4) as ptr<i32>
+    d.sNt = sdAlloc(chunks, 4) as ptr<i32>
+    d.oPos = sdAlloc(chunks * SD_OV * 3, 4) as ptr<f32>
+    d.oCol = sdAlloc(chunks * SD_OV, 4) as ptr<u32>
+    d.oIdx = sdAlloc(chunks * SD_OT * 3, 4) as ptr<i32>
+    d.oNv = sdAlloc(chunks, 4) as ptr<i32>
+    d.oNt = sdAlloc(chunks, 4) as ptr<i32>
+    d.hist = sdAlloc(SD_BINS, 4) as ptr<i32>
+    return d
+}
+
+# View from a camera position, a viewing direction, the vertical field of view (rad) and the aspect ratio.
+export function skid_view(cx: f64, cy: f64, cz: f64, fx: f64, fy: f64, fz: f64, fovy: f64, aspect: f64, far: f64, now: f64) -> SkidView {
+    let fl: f64 = sqrt(fx * fx + fy * fy + fz * fz)
+    let ax: f64 = fx / fl
+    let ay: f64 = fy / fl
+    let az: f64 = fz / fl
+    let mut rx: f64 = -az
+    let mut rz: f64 = ax
+    let rl: f64 = sqrt(rx * rx + rz * rz)
+    rx = rx / rl
+    rz = rz / rl
+    let ux: f64 = 0.0 * az - rz * ay
+    let uy: f64 = rz * ax - rx * az
+    let uz: f64 = rx * ay - 0.0 * ax
+    let ty: f64 = tan(fovy * 0.5)
+    return SkidView {
+        camX: cx, camY: cy, camZ: cz, fx: ax, fy: ay, fz: az, rx: rx, rz: rz, ux: ux, uy: uy, uz: uz,
+        tanX: ty * aspect, tanY: ty, far: far, now: now, maxSeg: 2500, ageStart: 120.0, ageEnd: 600.0,
+        lift0: 0.02, lift1: 0.001, darkest: 0.82
+    }
+}
+
+function sdPack(r: f64, g: f64, b: f64) -> u32 {
+    let ri: u32 = (fric_clamp(r, 0.0, 1.0) * 255.0 + 0.5) as u32
+    let gi: u32 = (fric_clamp(g, 0.0, 1.0) * 255.0 + 0.5) as u32
+    let bi: u32 = (fric_clamp(b, 0.0, 1.0) * 255.0 + 0.5) as u32
+    return ri | (gi << 8) | (bi << 16) | 4278190080
+}
+
+# Writes one vertex into a chunk.
+function sdVert(pos: ptr<f32>, col: ptr<u32>, base: i32, n: i32, v: SkidView, x: f64, y: f64, z: f64, c: u32) -> void {
+    let o: i32 = (base + n) * 3
+    pos[o] = (x - v.camX) as f32
+    pos[o + 1] = y as f32
+    pos[o + 2] = (z - v.camZ) as f32
+    col[base + n] = c
+}
+
+# Culls, fades and limits the segments of b for the view v and writes the quads. Returns the number of segments drawn.
+export function skid_collect(b: ptr<SkidBuf>, d: ptr<SkidDraw>, v: SkidView) -> i32 {
+    let far2: f64 = v.far * v.far
+    let fadeNear: f64 = 0.55 * v.far
+    let mut nc: i32 = 0
+    d.tested = 0
+    for i in 0 to b.cap {
+        if b.seq[i] <= 0 {
+            continue
+        }
+        let p: i32 = b.prev[i]
+        if p < 0 or b.seq[p] != b.prevSeq[i] {
+            continue
+        }
+        d.tested = d.tested + 1
+        let mx: f64 = 0.5 * (b.x[i] + b.x[p]) - v.camX
+        let mz: f64 = 0.5 * (b.z[i] + b.z[p]) - v.camZ
+        let my: f64 = 0.5 * (b.y[i] + b.y[p]) - v.camY
+        let sx: f64 = b.x[i] - b.x[p]
+        let sz: f64 = b.z[i] - b.z[p]
+        let rad: f64 = 0.5 * sqrt(sx * sx + sz * sz) + (b.hw[i] as f64) + 0.6
+        let dist2: f64 = mx * mx + my * my + mz * mz
+        if dist2 > (v.far + rad) * (v.far + rad) {
+            continue
+        }
+        let zc: f64 = mx * v.fx + my * v.fy + mz * v.fz
+        if zc < -rad {
+            continue
+        }
+        let xc: f64 = mx * v.rx + mz * v.rz
+        let yc: f64 = mx * v.ux + my * v.uy + mz * v.uz
+        let ax: f64 = if xc < 0.0 { -xc } else { xc }
+        let ay: f64 = if yc < 0.0 { -yc } else { yc }
+        if ax > zc * v.tanX + rad * 1.5 or ay > zc * v.tanY + rad * 1.5 {
+            continue
+        }
+        let dist: f64 = sqrt(dist2)
+        let age: f64 = v.now - b.t[i]
+        let af: f64 = 1.0 - fric_smoothstep(v.ageStart, v.ageEnd, age)
+        let df: f64 = 1.0 - fric_smoothstep(fadeNear, v.far, dist)
+        let inten: f64 = 0.5 * ((b.inten[i] as f64) + (b.inten[p] as f64))
+        let alpha: f64 = inten * af * df
+        if alpha < 0.02 {
+            continue
+        }
+        d.cand[nc] = i
+        d.candD[nc] = dist as f32
+        d.candA[nc] = alpha as f32
+        nc = nc + 1
+    }
+    d.visible = nc
+    # limit
+    let mut cut: f64 = v.far * 2.0
+    if nc > v.maxSeg {
+        for k in 0 to SD_BINS {
+            d.hist[k] = 0
+        }
+        let scale: f64 = (SD_BINS as f64) / (v.far + 1.0)
+        for k in 0 to nc {
+            let mut bin: i32 = ((d.candD[k] as f64) * scale) as i32
+            if bin >= SD_BINS {
+                bin = SD_BINS - 1
+            }
+            d.hist[bin] = d.hist[bin] + 1
+        }
+        let mut acc: i32 = 0
+        let mut kb: i32 = 0
+        while kb < SD_BINS and acc + d.hist[kb] <= v.maxSeg {
+            acc = acc + d.hist[kb]
+            kb = kb + 1
+        }
+        cut = ((kb as f64) / scale)
+    }
+    for c in 0 to d.sChunks + 1 {
+        d.sNv[c] = 0
+        d.sNt[c] = 0
+    }
+    for c in 0 to d.oChunks + 1 {
+        d.oNv[c] = 0
+        d.oNt[c] = 0
+    }
+    d.sChunks = 0
+    d.oChunks = 0
+    let mut sSeg: i32 = 0
+    let mut oSeg: i32 = 0
+    let mut drawn: i32 = 0
+    for k in 0 to nc {
+        let dist: f64 = d.candD[k] as f64
+        if dist >= cut and nc > v.maxSeg {
+            continue
+        }
+        let i: i32 = d.cand[k]
+        let p: i32 = b.prev[i]
+        let alpha: f64 = d.candA[k] as f64
+        let lift: f64 = v.lift0 + v.lift1 * dist
+        let hwA: f64 = b.hw[p] as f64
+        let hwB: f64 = b.hw[i] as f64
+        let kind: i32 = b.kind[i]
+        if kind == SKID_RUBBER {
+            let ch: i32 = sSeg / SKID_CHUNK
+            let base: i32 = ch * SD_SV
+            let n: i32 = d.sNv[ch]
+            let kdark: f64 = 1.0 - v.darkest * alpha
+            let c: u32 = sdPack(kdark, kdark, kdark)
+            sdQuad(d.sPos, d.sCol, base, n, v, b, p, i, hwA, hwB, -1.0, 1.0, lift, c)
+            let ib: i32 = (ch * SD_ST + d.sNt[ch]) * 3
+            d.sIdx[ib] = n
+            d.sIdx[ib + 1] = n + 1
+            d.sIdx[ib + 2] = n + 2
+            d.sIdx[ib + 3] = n
+            d.sIdx[ib + 4] = n + 2
+            d.sIdx[ib + 5] = n + 3
+            d.sNv[ch] = n + 4
+            d.sNt[ch] = d.sNt[ch] + 2
+            if ch + 1 > d.sChunks {
+                d.sChunks = ch + 1
+            }
+            sSeg = sSeg + 1
+        } else {
+            let sf: FricSurface = fric_surface(b.surf[i])
+            let gr: f64 = fric_clamp(sf.markR * 1.7 + 0.05, 0.0, 1.0)
+            let gg: f64 = fric_clamp(sf.markG * 1.7 + 0.05, 0.0, 1.0)
+            let gb: f64 = fric_clamp(sf.markB * 1.7 + 0.05, 0.0, 1.0)
+            let cg: u32 = sdPack(sf.markR * alpha + gr * (1.0 - alpha), sf.markG * alpha + gg * (1.0 - alpha), sf.markB * alpha + gb * (1.0 - alpha))
+            let cb: u32 = sdPack(fric_clamp(gr * 1.12, 0.0, 1.0), fric_clamp(gg * 1.12, 0.0, 1.0), fric_clamp(gb * 1.12, 0.0, 1.0))
+            let ch: i32 = oSeg / SKID_CHUNK
+            let base: i32 = ch * SD_OV
+            let n: i32 = d.oNv[ch]
+            # groove over 0.8 of the half width, berms from 0.8 to 1.3 on each side
+            sdQuad(d.oPos, d.oCol, base, n, v, b, p, i, hwA, hwB, -0.8, 0.8, lift, cg)
+            sdQuad(d.oPos, d.oCol, base, n + 4, v, b, p, i, hwA, hwB, 0.8, 1.3, lift, cb)
+            sdQuad(d.oPos, d.oCol, base, n + 8, v, b, p, i, hwA, hwB, -1.3, -0.8, lift, cb)
+            for q in 0 to 3 {
+                let ib: i32 = (ch * SD_OT + d.oNt[ch] + q * 2) * 3
+                let o: i32 = n + q * 4
+                d.oIdx[ib] = o
+                d.oIdx[ib + 1] = o + 1
+                d.oIdx[ib + 2] = o + 2
+                d.oIdx[ib + 3] = o
+                d.oIdx[ib + 4] = o + 2
+                d.oIdx[ib + 5] = o + 3
+            }
+            d.oNv[ch] = n + 12
+            d.oNt[ch] = d.oNt[ch] + 6
+            if ch + 1 > d.oChunks {
+                d.oChunks = ch + 1
+            }
+            oSeg = oSeg + 1
+        }
+        drawn = drawn + 1
+    }
+    d.drawn = drawn
+    return drawn
+}
+
+# Writes the four corners of the strip between points p and i that covers the lateral range from lo to hi
+# half widths on the normal side of the path (lo = -1 and hi = 1 is the whole ribbon).
+function sdQuad(pos: ptr<f32>, col: ptr<u32>, base: i32, n: i32, v: SkidView, b: ptr<SkidBuf>, p: i32, i: i32,
+                hwA: f64, hwB: f64, lo: f64, hi: f64, lift: f64, c: u32) -> void {
+    let nxa: f64 = b.nx[p] as f64
+    let nza: f64 = b.nz[p] as f64
+    let nxb: f64 = b.nx[i] as f64
+    let nzb: f64 = b.nz[i] as f64
+    sdCorner(pos, col, base, n, v, b, p, nxa, nza, hwA * lo, lift, c)
+    sdCorner(pos, col, base, n + 1, v, b, p, nxa, nza, hwA * hi, lift, c)
+    sdCorner(pos, col, base, n + 2, v, b, i, nxb, nzb, hwB * hi, lift, c)
+    sdCorner(pos, col, base, n + 3, v, b, i, nxb, nzb, hwB * lo, lift, c)
+}
+
+function sdCorner(pos: ptr<f32>, col: ptr<u32>, base: i32, n: i32, v: SkidView, b: ptr<SkidBuf>, k: i32, nx: f64, nz: f64,
+                  lateral: f64, lift: f64, c: u32) -> void {
+    let x: f64 = b.x[k] + nx * lateral
+    let z: f64 = b.z[k] + nz * lateral
+    let y: f64 = b.y[k] + (b.gx[k] as f64) * nx * lateral + (b.gz[k] as f64) * nz * lateral + lift
+    sdVert(pos, col, base, n, v, x, y, z, c)
+}

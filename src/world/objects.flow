@@ -1,0 +1,958 @@
+# @module world.objects
+# Instanced objects: the trees, shrubs and ground cover of the biomes, rocks, the furniture of the
+# roads and the buildings of four towns. The world is cut into 128 m tiles, the same grid as the
+# road index. A tile is filled on demand from deterministic hashes, kept in a fixed pool and evicted
+# by age. Several tiles are filled at once on the worker threads.
+#
+# Clearance. No object stands on a road. Every placement reads wrSdf, the signed distance from the
+# point to the edge of the nearest carriageway, which is the same function that the height, the
+# surface and the collision queries use. A tree needs the distance to the edge to be at least
+# max(3.5 + 0.35 r, r + 2.0) metres, where r is the radius of its canopy, a rock r + 2.5, a shrub
+# r + 1.2, a house r + 7. Ground cover may grow up to the kerb. Furniture stands on the verge by rule:
+# delineator posts 0.9 m from the edge, signs 2.0 m, chevrons 1.6 m on the outside of a bend, lamps
+# 2.4 m, guard rails 1.0 m where the ground falls away.
+
+import "stdlib/concurrent.flow"
+import world.noise { wnRand, wnSmooth, wnClamp }
+import world.base { WORLD_HALF, WATER_LEVEL, wbAbs, wbRiverSurface, WB_NONE }
+import world.terrain { wtHeight, wtTownAt, wtTownX, wtTownZ, WT_TOWNS }
+import world.road { wrNearest, wrSdf, wrHalfWidth, wrCellRange, wrCellNode, wrNodeX, wrNodeZ, wrNodeHeading, wrNodeKind, wrNodeS, wrNodeCurv, wrNodeElev }
+import world.scatter { wfForest, wfMoisture, wfMeadow, WF_TREELINE }
+import nature.assets { naInit, naTemplate, naWidth, NK_SPRUCE, NK_PINE, NK_OAK, NK_BIRCH, NK_POPLAR, NK_DEAD, NK_SHRUB, NK_GRASS, NK_FERN, NK_FLOWERS, NK_BOULDER, NK_SLAB, NK_STONES, NK_POST, NK_SIGN30, NK_SIGN50, NK_SIGN80, NK_CHEV_L, NK_CHEV_R, NK_LAMP, NK_MILE, NK_RAIL, NK_HOUSE_A, NK_HOUSE_B, NK_HOUSE_C }
+import render.raster { RrItem, RrTemplate, RR_INST, rr_new_item, rr_sphere_visible, rr_threads_used }
+
+extern {
+    function calloc(n: i64, size: i64) -> ptr<void>
+    function flow_atomic_fetch_add_i32(ptr: ptr<i32>, val: i32, memorder: i32) -> i32
+}
+
+const WO_TILE: f64 = 128.0
+const WO_GRID: i32 = 128
+const WO_STRIDE: i32 = 9
+const WO_NK: i32 = 22
+const WO_MAXB: i32 = 400
+const WO_MAXG: i32 = 64
+
+# Kinds in a tile are the template kinds 0 to 21. The capacities fix the layout of a tile block.
+let mut wo_cap: array<i32, 22> = [110, 40, 60, 40, 20, 10, 80, 120, 50, 60, 10, 8, 20, 20, 3, 3, 3, 14, 14, 12, 2, 48]
+let mut wo_off: array<i32, 22> = []
+let mut wo_block: i32 = 0
+let mut wo_r0: array<f64, 22> = []
+let mut wo_r1: array<f64, 22> = []
+
+let mut wo_ready: bool = false
+let mut wo_slots: i32 = 0
+let mut wo_pool: ptr<f32> = null
+let mut wo_slotTile: ptr<i32> = null
+let mut wo_tileSlot: ptr<i32> = null
+let mut wo_stamp: ptr<i32> = null
+let mut wo_cnt: ptr<i32> = null
+let mut wo_tileY: ptr<f32> = null
+let mut wo_frame: i32 = 0
+let mut wo_tpl: ptr<ptr<RrTemplate>> = null
+let mut wo_build: ptr<f32> = null
+let mut wo_buildN: array<i32, 3> = [0, 0, 0]
+let mut wo_nBuild: i32 = 0
+let mut wo_statTiles: i32 = 0
+let mut wo_statGen: i32 = 0
+let mut wo_statInst: i32 = 0
+let mut wo_mx: ptr<i32> = null
+let mut wo_mz: ptr<i32> = null
+let mut wo_md: ptr<f64> = null
+let mut wo_gtile: ptr<i32> = null
+let mut wo_gslot: ptr<i32> = null
+let mut wo_gn: i32 = 0
+let mut wo_gcounter: ptr<i32> = null
+let mut wo_density: f64 = 1.0
+let mut wo_lodBias: f64 = 1.0
+let mut wo_wid: ptr<i32> = null
+let mut wo_threads: ptr<Thread> = null
+
+function woTint(r: f64, g: f64, b: f64) -> u32 {
+    return ((r * 128.0) as u32) | (((g * 128.0) as u32) << 8) | (((b * 128.0) as u32) << 16)
+}
+
+function woPut(a: ptr<f32>, k: i32, x: f64, y: f64, z: f64, yaw: f64, sx: f64, sy: f64, sz: f64, tint: u32) -> void {
+    let o: i32 = k * WO_STRIDE
+    let au: ptr<u32> = a as ptr<u32>
+    a[o] = x as f32
+    a[o + 1] = y as f32
+    a[o + 2] = z as f32
+    a[o + 3] = yaw as f32
+    a[o + 4] = sx as f32
+    a[o + 5] = sy as f32
+    a[o + 6] = sz as f32
+    au[o + 7] = tint
+}
+
+# Appends an instance of a kind to a tile's list, if the list has room. n is the count array of the
+# tile and blk its block.
+function woAdd(blk: ptr<f32>, n: ptr<i32>, kind: i32, x: f64, y: f64, z: f64, yaw: f64, sx: f64, sy: f64, sz: f64, tint: u32) -> bool {
+    if n[kind] >= wo_cap[kind] {
+        return false
+    }
+    woPut(&blk[wo_off[kind] * WO_STRIDE], n[kind], x, y, z, yaw, sx, sy, sz, tint)
+    n[kind] = n[kind] + 1
+    return true
+}
+
+# Sets the density of the vegetation and the bias of the level-of-detail distances. These are the
+# cheap quality controls: a density below 1 drops that share of the trees, shrubs and ground cover
+# at draw time, and a bias below 1 pulls the mesh and impostor ranges in.
+export function woSetQuality(density: f64, lodBias: f64) -> void {
+    wo_density = density
+    wo_lodBias = lodBias
+}
+
+# Allocates the tile pool, builds the templates and places the buildings of the towns.
+export function woInit(slots: i32) -> void {
+    if wo_ready {
+        return
+    }
+    naInit()
+    wo_tpl = calloc(32, 8) as ptr<ptr<RrTemplate>>
+    let mut acc: i32 = 0
+    for k in 0 to WO_NK {
+        wo_off[k] = acc
+        acc = acc + wo_cap[k]
+    }
+    wo_block = acc
+    for k in 0 to 25 {
+        wo_tpl[k] = naTemplate(k)
+    }
+    # ranges: the distance to which the mesh is drawn and to which the impostor is drawn
+    for k in 0 to WO_NK {
+        wo_r0[k] = 200.0
+        wo_r1[k] = 200.0
+    }
+    wo_r0[NK_SHRUB] = 90.0
+    wo_r1[NK_SHRUB] = 90.0
+    wo_r0[NK_GRASS] = 50.0
+    wo_r1[NK_GRASS] = 50.0
+    wo_r0[NK_FERN] = 60.0
+    wo_r1[NK_FERN] = 60.0
+    wo_r0[NK_FLOWERS] = 60.0
+    wo_r1[NK_FLOWERS] = 60.0
+    wo_r0[NK_BOULDER] = 220.0
+    wo_r1[NK_BOULDER] = 520.0
+    wo_r0[NK_SLAB] = 220.0
+    wo_r1[NK_SLAB] = 520.0
+    wo_r0[NK_STONES] = 70.0
+    wo_r1[NK_STONES] = 70.0
+    wo_r0[NK_SIGN30] = 320.0
+    wo_r1[NK_SIGN30] = 320.0
+    wo_r0[NK_SIGN50] = 320.0
+    wo_r1[NK_SIGN50] = 320.0
+    wo_r0[NK_SIGN80] = 320.0
+    wo_r1[NK_SIGN80] = 320.0
+    wo_r0[NK_CHEV_L] = 380.0
+    wo_r1[NK_CHEV_L] = 380.0
+    wo_r0[NK_CHEV_R] = 380.0
+    wo_r1[NK_CHEV_R] = 380.0
+    wo_r0[NK_LAMP] = 420.0
+    wo_r1[NK_LAMP] = 420.0
+    wo_r0[NK_MILE] = 160.0
+    wo_r1[NK_MILE] = 160.0
+    wo_slots = slots
+    wo_pool = calloc((slots * wo_block * WO_STRIDE) as i64, 4) as ptr<f32>
+    wo_slotTile = calloc(slots as i64, 4) as ptr<i32>
+    wo_tileSlot = calloc((WO_GRID * WO_GRID) as i64, 4) as ptr<i32>
+    wo_stamp = calloc(slots as i64, 4) as ptr<i32>
+    wo_cnt = calloc((slots * WO_NK) as i64, 4) as ptr<i32>
+    wo_tileY = calloc(slots as i64, 4) as ptr<f32>
+    wo_mx = calloc(8192, 4) as ptr<i32>
+    wo_mz = calloc(8192, 4) as ptr<i32>
+    wo_md = calloc(8192, 8) as ptr<f64>
+    wo_gtile = calloc(WO_MAXG as i64, 4) as ptr<i32>
+    wo_gslot = calloc(WO_MAXG as i64, 4) as ptr<i32>
+    wo_gcounter = calloc(16, 4) as ptr<i32>
+    wo_wid = calloc(16, 4) as ptr<i32>
+    wo_threads = calloc(16, 16) as ptr<Thread>
+    for t in 0 to 16 {
+        wo_wid[t] = t
+    }
+    for i in 0 to WO_GRID * WO_GRID {
+        wo_tileSlot[i] = -1
+    }
+    for i in 0 to slots {
+        wo_slotTile[i] = -1
+    }
+    wo_build = calloc((3 * WO_MAXB * WO_STRIDE) as i64, 4) as ptr<f32>
+    woBuildTowns()
+    wo_ready = true
+}
+
+# The buildings of the towns, in three lists by kind, each at a fixed place. A house keeps the clearance
+# of the placement rules from every road, and its door faces the nearest road.
+function woBuildTowns() -> void {
+    let mut buf: array<f64, 8> = []
+    let road: ptr<f64> = buf
+    let mut n: array<i32, 3> = [0, 0, 0]
+    for k in 0 to WT_TOWNS {
+        let tx: f64 = wtTownX(k)
+        let tz: f64 = wtTownZ(k)
+        for a in -6 to 7 {
+            for b in -6 to 7 {
+                let hx: i32 = ((tx / 24.0) as i32) + a + k * 1000
+                let hz: i32 = ((tz / 24.0) as i32) + b
+                let jx: f64 = (wnRand(hx, hz, 11) - 0.5) * 8.0
+                let jz: f64 = (wnRand(hx, hz, 12) - 0.5) * 8.0
+                let x: f64 = tx + (a as f64) * 24.0 + jx
+                let z: f64 = tz + (b as f64) * 24.0 + jz
+                let dx: f64 = x - tx
+                let dz: f64 = z - tz
+                let dc: f64 = sqrt(dx * dx + dz * dz)
+                if dc > 120.0 {
+                    continue
+                }
+                if wnRand(hx, hz, 13) < 0.28 {
+                    continue
+                }
+                let w: f64 = 8.0 + 7.0 * wnRand(hx, hz, 14)
+                let d: f64 = 8.0 + 6.0 * wnRand(hx, hz, 15)
+                let ht: f64 = 5.0 + 5.0 * wnRand(hx, hz, 16)
+                let fr: f64 = 0.5 * sqrt(w * w + d * d)
+                if wrSdf(x, z) < fr + 7.0 {
+                    continue
+                }
+                let mut kind: i32 = 0
+                let pick: f64 = wnRand(hx, hz, 21)
+                if dc < 50.0 and pick < 0.3 {
+                    kind = 2
+                } elif pick < 0.55 {
+                    kind = 1
+                }
+                if n[kind] >= WO_MAXB {
+                    continue
+                }
+                let y: f64 = wtHeight(x, z)
+                let mut yaw: f64 = 6.283185307179586 * wnRand(hx, hz, 17)
+                if wrNearest(x, z, 60.0, road) {
+                    let hd: f64 = road[6]
+                    if road[0] > 0.0 {
+                        yaw = 3.141592653589793 - hd
+                    } else {
+                        yaw = -hd
+                    }
+                    yaw = yaw + (wnRand(hx, hz, 22) - 0.5) * 0.18
+                }
+                let lum: f64 = 0.86 + 0.28 * wnRand(hx, hz, 18)
+                let cr: f64 = lum * (0.97 + 0.06 * wnRand(hx, hz, 19))
+                let cg: f64 = lum
+                let cb: f64 = lum * (0.97 + 0.06 * wnRand(hx, hz, 20))
+                woPut(&wo_build[kind * WO_MAXB * WO_STRIDE], n[kind], x, y - 0.3, z, yaw, w, ht + 0.3, d, woTint(cr, cg, cb))
+                n[kind] = n[kind] + 1
+            }
+        }
+    }
+    for q in 0 to 3 {
+        wo_buildN[q] = n[q]
+    }
+    wo_nBuild = n[0] + n[1] + n[2]
+}
+
+export function woBuildingCount() -> i32 {
+    return wo_nBuild
+}
+
+# Which tree grows where. h is the altitude, m the moisture, r a random number in [0, 1).
+function woSpecies(h: f64, m: f64, r: f64) -> i32 {
+    if h > WF_TREELINE - 140.0 {
+        if r < 0.28 {
+            return NK_DEAD
+        }
+        if r < 0.8 {
+            return NK_SPRUCE
+        }
+        return NK_PINE
+    }
+    if h > 430.0 {
+        if r < 0.55 {
+            return NK_SPRUCE
+        }
+        if r < 0.82 {
+            return NK_PINE
+        }
+        return NK_BIRCH
+    }
+    if h > 230.0 {
+        if r < 0.32 {
+            return NK_SPRUCE
+        }
+        if r < 0.55 {
+            return NK_PINE
+        }
+        if r < 0.8 {
+            return NK_BIRCH
+        }
+        return NK_OAK
+    }
+    if m > 0.62 and r < 0.3 {
+        return NK_POPLAR
+    }
+    if r < 0.42 {
+        return NK_OAK
+    }
+    if r < 0.62 {
+        return NK_BIRCH
+    }
+    if r < 0.82 {
+        return NK_SPRUCE
+    }
+    return NK_PINE
+}
+
+# Distance from the edge of the carriageway that a tree with a canopy of radius r needs.
+function woTreeClear(r: f64) -> f64 {
+    let a: f64 = 3.5 + 0.35 * r
+    let b: f64 = r + 2.0
+    if a > b {
+        return a
+    }
+    return b
+}
+
+function woGenTile(tx: i32, tz: i32, s: i32) -> void {
+    let x0: f64 = -WORLD_HALF + (tx as f64) * WO_TILE
+    let z0: f64 = -WORLD_HALF + (tz as f64) * WO_TILE
+    let blk: ptr<f32> = &wo_pool[s * wo_block * WO_STRIDE]
+    let n: ptr<i32> = &wo_cnt[s * WO_NK]
+    for k in 0 to WO_NK {
+        n[k] = 0
+    }
+    let seed: i32 = tx * 7919 + tz * 104729
+    let cell: f64 = 7.2
+    for cx in 0 to 18 {
+        for cz in 0 to 18 {
+            let x: f64 = x0 + ((cx as f64) + wnRand(seed + cx, cz, 1)) * cell
+            let z: f64 = z0 + ((cz as f64) + wnRand(seed + cx, cz, 2)) * cell
+            if x > x0 + WO_TILE or z > z0 + WO_TILE {
+                continue
+            }
+            let h: f64 = wtHeight(x, z)
+            if h < WATER_LEVEL + 1.0 {
+                continue
+            }
+            let sx: f64 = (wtHeight(x + 1.5, z) - h) / 1.5
+            let sz: f64 = (wtHeight(x, z + 1.5) - h) / 1.5
+            let slope: f64 = sqrt(sx * sx + sz * sz)
+            if h < 200.0 {
+                let rs: f64 = wbRiverSurface(x, z)
+                if rs > WB_NONE and h < rs + 0.4 {
+                    continue
+                }
+            }
+            if wtTownAt(x, z, 30.0) >= 0 {
+                continue
+            }
+            let sdf: f64 = wrSdf(x, z)
+            let f: f64 = wfForest(x, z, h, slope)
+            let moist: f64 = wfMoisture(x, z, h)
+            let tint: u32 = woTint(0.85 + 0.3 * wnRand(seed + cx, cz, 6), 0.85 + 0.3 * wnRand(seed + cx, cz, 7), 0.85 + 0.25 * wnRand(seed + cx, cz, 8))
+            let yaw: f64 = 6.283185307179586 * wnRand(seed + cx, cz, 5)
+            let mut placed: bool = false
+            # a tree
+            if slope < 0.62 and wnRand(seed + cx, cz, 3) < f * 0.9 + 0.012 {
+                let kind: i32 = woSpecies(h, moist, wnRand(seed + cx, cz, 9))
+                let mut sc: f64 = 0.7 + 0.65 * wnRand(seed + cx, cz, 4)
+                if h > WF_TREELINE - 140.0 {
+                    sc = sc * 0.8
+                }
+                let fr: f64 = naWidth(kind) * 0.5 * sc
+                if sdf >= woTreeClear(fr) {
+                    let wx: f64 = sc * (0.92 + 0.16 * wnRand(seed + cx, cz, 10))
+                    placed = woAdd(blk, n, kind, x, h - 0.15, z, yaw, wx, sc, wx, tint)
+                }
+            }
+            # a shrub in the understory, denser at the edge of a forest
+            if !placed and slope < 0.7 and wnRand(seed + cx, cz, 13) < 0.06 + 0.35 * f * (1.0 - f) * 3.0 * 0.5 + 0.12 * moist * f {
+                let sc: f64 = 0.8 + 0.8 * wnRand(seed + cx, cz, 14)
+                if sdf >= naWidth(NK_SHRUB) * 0.5 * sc + 1.2 {
+                    placed = woAdd(blk, n, NK_SHRUB, x, h - 0.1, z, yaw, sc, sc, sc, tint)
+                }
+            }
+            # ground cover beside it, up to the kerb
+            if slope < 0.8 and sdf > 0.6 and h > WATER_LEVEL + 1.4 and h < 700.0 {
+                let ox: f64 = (wnRand(seed + cx, cz, 15) - 0.5) * 5.0
+                let oz: f64 = (wnRand(seed + cx, cz, 16) - 0.5) * 5.0
+                let gh: f64 = h + sx * ox + sz * oz
+                let meadow: f64 = wfMeadow(x, z, h)
+                let pick: f64 = wnRand(seed + cx, cz, 17)
+                let gs: f64 = 0.8 + 0.9 * wnRand(seed + cx, cz, 18)
+                if meadow > 0.5 and f < 0.3 and pick < 0.55 {
+                    woAdd(blk, n, NK_FLOWERS, x + ox, gh - 0.02, z + oz, yaw, gs, gs, gs, woTint(1.0, 1.0, 1.0))
+                } elif f > 0.25 and moist > 0.45 and pick < 0.4 {
+                    woAdd(blk, n, NK_FERN, x + ox, gh - 0.02, z + oz, yaw, gs * 1.1, gs, gs * 1.1, tint)
+                } elif pick < 0.75 {
+                    woAdd(blk, n, NK_GRASS, x + ox, gh - 0.02, z + oz, yaw, gs * 1.3, gs * 1.2, gs * 1.3, tint)
+                }
+            }
+        }
+    }
+    # rocks: a few per tile, more on steep ground
+    for k in 0 to 12 {
+        let x: f64 = x0 + WO_TILE * wnRand(seed, k, 21)
+        let z: f64 = z0 + WO_TILE * wnRand(seed, k, 22)
+        let h: f64 = wtHeight(x, z)
+        if h < WATER_LEVEL + 1.0 {
+            continue
+        }
+        let sx: f64 = (wtHeight(x + 1.5, z) - wtHeight(x - 1.5, z)) / 3.0
+        let sz: f64 = (wtHeight(x, z + 1.5) - wtHeight(x, z - 1.5)) / 3.0
+        let slope: f64 = sqrt(sx * sx + sz * sz)
+        if wnRand(seed, k, 23) > 0.2 + slope * 1.4 + 0.25 * wnSmooth(h, 500.0, 900.0) {
+            continue
+        }
+        if wtTownAt(x, z, 20.0) >= 0 {
+            continue
+        }
+        let sc: f64 = 0.6 + 2.2 * wnRand(seed, k, 24) * wnRand(seed, k, 25)
+        let pick: f64 = wnRand(seed, k, 27)
+        let mut kind: i32 = NK_BOULDER
+        let mut fr: f64 = 1.05 * sc
+        if pick > 0.72 {
+            kind = NK_SLAB
+            fr = 1.7 * sc
+        } elif pick > 0.5 {
+            kind = NK_STONES
+            fr = 0.9 * sc
+        }
+        if wrSdf(x, z) < fr + 2.5 {
+            continue
+        }
+        woAdd(blk, n, kind, x, h - 0.1, z, 6.28 * wnRand(seed, k, 26), sc * 1.2, sc, sc, woTint(1.0, 1.0, 1.0))
+    }
+    woFurniture(tx, tz, blk, n)
+    wo_tileY[s] = wtHeight(x0 + 64.0, z0 + 64.0) as f32
+}
+
+# Places a piece of furniture at (x, z) on the ground, unless the point is inside the carriageway of
+# some road, which can happen where two roads meet.
+function woFAdd(blk: ptr<f32>, n: ptr<i32>, kind: i32, x: f64, z: f64, yaw: f64) -> void {
+    if wrSdf(x, z) < 0.45 {
+        return
+    }
+    woAdd(blk, n, kind, x, wtHeight(x, z) - 0.05, z, yaw, 1.0, 1.0, 1.0, woTint(1.0, 1.0, 1.0))
+}
+
+# The furniture of the roads in a tile, placed by rule from the nodes of the road in the tile.
+function woFurniture(tx: i32, tz: i32, blk: ptr<f32>, n: ptr<i32>) -> void {
+    let mut rng: array<i32, 2> = []
+    let pr: ptr<i32> = rng
+    wrCellRange(tx, tz, pr)
+    let white: u32 = woTint(1.0, 1.0, 1.0)
+    for q in pr[0] to pr[1] {
+        let i: i32 = wrCellNode(q)
+        let kind: i32 = wrNodeKind(i)
+        let hd: f64 = wrNodeHeading(i)
+        let hw: f64 = wrHalfWidth(kind)
+        let nx: f64 = wrNodeX(i)
+        let nz: f64 = wrNodeZ(i)
+        # the right-hand normal of the direction of travel, toward positive lateral offset
+        let rx: f64 = -sin(hd)
+        let rz: f64 = cos(hd)
+        let s: f64 = wrNodeS(i)
+        let kap: f64 = wrNodeCurv(i)
+        # the yaw that turns a sign's +z face toward the driver coming along the road
+        let faceDriver: f64 = atan2(-cos(hd), -sin(hd))
+        # delineator posts every 48 m on both sides
+        if i % 8 == 0 {
+            for side in 0 to 2 {
+                let sg: f64 = (side as f64) * 2.0 - 1.0
+                let off: f64 = (hw + 0.9) * sg
+                let x: f64 = nx + rx * off
+                let z: f64 = nz + rz * off
+                woFAdd(blk, n, NK_POST, x, z, hd)
+            }
+        }
+        if kind == 0 {
+            # speed signs at 800 m, from the curvature ahead
+            if s - floor(s / 800.0) * 800.0 < 6.0 and s > 60.0 {
+                let mut kmax: f64 = 0.0
+                for j in 0 to 24 {
+                    let kj: f64 = wrNodeCurv(i + j)
+                    let ak: f64 = wbAbs(kj)
+                    if ak > kmax {
+                        kmax = ak
+                    }
+                }
+                let mut sk: i32 = NK_SIGN80
+                if kmax > 0.02 {
+                    sk = NK_SIGN30
+                } elif kmax > 0.008 {
+                    sk = NK_SIGN50
+                }
+                let off: f64 = hw + 2.0
+                let x: f64 = nx + rx * off
+                let z: f64 = nz + rz * off
+                woFAdd(blk, n, sk, x, z, faceDriver)
+                # and one on the left for the traffic that comes the other way
+                let x2: f64 = nx - rx * off
+                let z2: f64 = nz - rz * off
+                woFAdd(blk, n, sk, x2, z2, faceDriver + 3.141592653589793)
+            }
+            # a mile marker every kilometre
+            if s - floor(s / 1000.0) * 1000.0 < 6.0 and s > 60.0 {
+                let off: f64 = hw + 2.0
+                let x: f64 = nx + rx * off
+                let z: f64 = nz + rz * off
+                woFAdd(blk, n, NK_MILE, x, z, faceDriver)
+            }
+            # chevrons on the outside of a bend
+            if wbAbs(kap) > 0.0065 and i % 4 == 0 {
+                let mut off: f64 = -(hw + 1.6)
+                let mut ck: i32 = NK_CHEV_R
+                if kap < 0.0 {
+                    off = hw + 1.6
+                    ck = NK_CHEV_L
+                }
+                let x: f64 = nx + rx * off
+                let z: f64 = nz + rz * off
+                woFAdd(blk, n, ck, x, z, faceDriver)
+            }
+            # lamps along the roads that pass a town
+            for t in 0 to WT_TOWNS {
+                let dx: f64 = nx - wtTownX(t)
+                let dz: f64 = nz - wtTownZ(t)
+                if dx * dx + dz * dz < 230.0 * 230.0 and i % 5 == 0 {
+                    let off: f64 = hw + 2.4
+                    let x: f64 = nx + rx * off
+                    let z: f64 = nz + rz * off
+                    woFAdd(blk, n, NK_LAMP, x, z, 3.141592653589793 - hd)
+                    if i % 10 == 0 {
+                        let x2: f64 = nx - rx * off
+                        let z2: f64 = nz - rz * off
+                        woFAdd(blk, n, NK_LAMP, x2, z2, -hd)
+                    }
+                }
+            }
+        }
+        # guard rails where the ground falls away from the edge
+        if kind != 3 {
+            let e: f64 = wrNodeElev(i)
+            for side in 0 to 2 {
+                let sg: f64 = (side as f64) * 2.0 - 1.0
+                let xo: f64 = nx + rx * (hw + 8.0) * sg
+                let zo: f64 = nz + rz * (hw + 8.0) * sg
+                if e - wtHeight(xo, zo) > 2.4 {
+                    let off: f64 = (hw + 1.0) * sg
+                    # the section runs from this node toward the next, centred 3 m ahead
+                    let x: f64 = nx + rx * off + cos(hd) * 3.0
+                    let z: f64 = nz + rz * off + sin(hd) * 3.0
+                    let mut yaw: f64 = -hd
+                    if side == 0 {
+                        yaw = -hd + 3.141592653589793
+                    }
+                    woFAdd(blk, n, NK_RAIL, x, z, yaw)
+                }
+            }
+        }
+    }
+}
+
+function woAlloc() -> i32 {
+    for s in 0 to wo_slots {
+        if wo_slotTile[s] < 0 {
+            return s
+        }
+    }
+    let mut best: i32 = -1
+    let mut bs: i32 = 2147483647
+    for s in 0 to wo_slots {
+        if wo_stamp[s] < wo_frame and wo_stamp[s] < bs {
+            bs = wo_stamp[s]
+            best = s
+        }
+    }
+    if best >= 0 {
+        wo_tileSlot[wo_slotTile[best]] = -1
+        wo_slotTile[best] = -1
+    }
+    return best
+}
+
+function woGenWorker(arg: ptr<i8>) -> void {
+    while true {
+        let k: i32 = flow_atomic_fetch_add_i32(&wo_gcounter[0], 1, 5)
+        if k >= wo_gn {
+            break
+        }
+        let t: i32 = wo_gtile[k]
+        woGenTile(t % WO_GRID, t / WO_GRID, wo_gslot[k])
+    }
+}
+
+# Fills the tiles queued in wo_gtile on the worker threads.
+function woRunGen() -> void {
+    if wo_gn == 0 {
+        return
+    }
+    wo_gcounter[0] = 0
+    let mut nt: i32 = rr_threads_used()
+    if nt > wo_gn {
+        nt = wo_gn
+    }
+    if nt < 1 {
+        nt = 1
+    }
+    for t in 0 to nt {
+        wo_threads[t] = thread_spawn(woGenWorker as ptr<i8>, &wo_wid[t] as ptr<i8>)
+    }
+    for t in 0 to nt {
+        let r: i32 = thread_join(&wo_threads[t])
+    }
+    wo_gn = 0
+}
+
+function woAddItem(kind: i32, arr: ptr<f32>, cnt: i32, camx: f64, camz: f64, d0: f64, d1: f64, thinA: f64, thinB: f64, key: f64) -> void {
+    if cnt <= 0 {
+        return
+    }
+    let it: ptr<RrItem> = rr_new_item(RR_INST)
+    if it == null {
+        return
+    }
+    it.tpl = wo_tpl[kind]
+    it.f0 = arr
+    it.n = cnt
+    it.ox = (-camx) as f32
+    it.oz = (-camz) as f32
+    it.d0 = d0 as f32
+    it.d1 = d1 as f32
+    it.d2 = d1 as f32
+    it.stride = 1
+    it.step = thinA as f32
+    it.oy = thinB as f32
+    it.key = key as f32
+    wo_statInst = wo_statInst + cnt
+}
+
+# Submits the objects around the camera. fullR is the radius of the full trees (the end of their simplified
+# mesh), billR the radius of the impostors. maxGen limits the tiles filled this frame. The density and the
+# bias of woSetQuality apply here.
+export function woFrame(camx: f64, camy: f64, camz: f64, fullR: f64, billR: f64, maxGen: i32) -> void {
+    wo_frame = wo_frame + 1
+    wo_statTiles = 0
+    wo_statGen = 0
+    wo_statInst = 0
+    let full: f64 = fullR * wo_lodBias
+    let bill: f64 = billR * wo_lodBias
+    let reach: f64 = bill + 100.0
+    let mut t0x: i32 = ((camx - reach + WORLD_HALF) / WO_TILE) as i32
+    let mut t1x: i32 = ((camx + reach + WORLD_HALF) / WO_TILE) as i32
+    let mut t0z: i32 = ((camz - reach + WORLD_HALF) / WO_TILE) as i32
+    let mut t1z: i32 = ((camz + reach + WORLD_HALF) / WO_TILE) as i32
+    if t0x < 0 { t0x = 0 }
+    if t0z < 0 { t0z = 0 }
+    if t1x > WO_GRID - 1 { t1x = WO_GRID - 1 }
+    if t1z > WO_GRID - 1 { t1z = WO_GRID - 1 }
+    let mut nm: i32 = 0
+    let reachSq: f64 = (bill + 90.0) * (bill + 90.0)
+    for tz in t0z to t1z + 1 {
+        for tx in t0x to t1x + 1 {
+            let cx: f64 = -WORLD_HALF + ((tx as f64) + 0.5) * WO_TILE - camx
+            let cz: f64 = -WORLD_HALF + ((tz as f64) + 0.5) * WO_TILE - camz
+            let d2: f64 = cx * cx + cz * cz
+            if d2 > reachSq {
+                continue
+            }
+            let s: i32 = wo_tileSlot[tz * WO_GRID + tx]
+            if s < 0 {
+                if nm < 8192 {
+                    wo_mx[nm] = tx
+                    wo_mz[nm] = tz
+                    wo_md[nm] = d2
+                    nm = nm + 1
+                }
+            }
+        }
+    }
+    # fill the nearest missing tiles, several at once
+    let mut made: i32 = 0
+    let mut lim: i32 = maxGen
+    if lim > WO_MAXG {
+        lim = WO_MAXG
+    }
+    wo_gn = 0
+    while made < lim and nm > 0 {
+        let mut bi: i32 = 0
+        for i in 1 to nm {
+            if wo_md[i] < wo_md[bi] {
+                bi = i
+            }
+        }
+        let tx: i32 = wo_mx[bi]
+        let tz: i32 = wo_mz[bi]
+        wo_mx[bi] = wo_mx[nm - 1]
+        wo_mz[bi] = wo_mz[nm - 1]
+        wo_md[bi] = wo_md[nm - 1]
+        nm = nm - 1
+        let s: i32 = woAlloc()
+        if s < 0 {
+            break
+        }
+        wo_tileSlot[tz * WO_GRID + tx] = s
+        wo_slotTile[s] = tz * WO_GRID + tx
+        wo_stamp[s] = wo_frame
+        wo_gtile[wo_gn] = tz * WO_GRID + tx
+        wo_gslot[wo_gn] = s
+        wo_gn = wo_gn + 1
+        made = made + 1
+    }
+    woRunGen()
+    wo_statGen = made
+    let dens: f64 = wo_density
+    let billSq: f64 = (bill + 90.0) * (bill + 90.0)
+    for tz in t0z to t1z + 1 {
+        for tx in t0x to t1x + 1 {
+            let s: i32 = wo_tileSlot[tz * WO_GRID + tx]
+            if s < 0 {
+                continue
+            }
+            let cx: f64 = -WORLD_HALF + ((tx as f64) + 0.5) * WO_TILE - camx
+            let cz: f64 = -WORLD_HALF + ((tz as f64) + 0.5) * WO_TILE - camz
+            let d2: f64 = cx * cx + cz * cz
+            if d2 > billSq {
+                continue
+            }
+            wo_stamp[s] = wo_frame
+            if !rr_sphere_visible(cx as f32, (wo_tileY[s] as f64 - camy) as f32 + 12.0, cz as f32, 140.0) {
+                continue
+            }
+            let d: f64 = sqrt(d2)
+            wo_statTiles = wo_statTiles + 1
+            let blk: ptr<f32> = &wo_pool[s * wo_block * WO_STRIDE]
+            let n: ptr<i32> = &wo_cnt[s * WO_NK]
+            for k in 0 to WO_NK {
+                if n[k] == 0 {
+                    continue
+                }
+                let mut r0: f64 = wo_r0[k] * wo_lodBias
+                let mut r1: f64 = wo_r1[k] * wo_lodBias
+                let mut thinA: f64 = 0.0
+                let mut thinB: f64 = 0.0
+                let mut cnt: i32 = n[k]
+                if k <= NK_POPLAR {
+                    r0 = full
+                    r1 = bill
+                    thinA = bill * 0.5
+                    thinB = bill * 0.62
+                }
+                if d - 91.0 > r1 {
+                    continue
+                }
+                # density: the first share of the list, which is in placement order
+                if dens < 0.999 and (k <= NK_SHRUB or k == NK_GRASS or k == NK_FERN or k == NK_FLOWERS) {
+                    cnt = ((cnt as f64) * dens + 0.5) as i32
+                }
+                woAddItem(k, &blk[wo_off[k] * WO_STRIDE], cnt, camx, camz, r0, r1, thinA, thinB, d)
+            }
+        }
+    }
+    for q in 0 to 3 {
+        woAddItem(NK_HOUSE_A + q, &wo_build[q * WO_MAXB * WO_STRIDE], wo_buildN[q], camx, camz, 9000.0, 9000.0, 0.0, 0.0, 3000.0)
+    }
+}
+
+export function woTilesDrawn() -> i32 {
+    return wo_statTiles
+}
+
+export function woTilesGenerated() -> i32 {
+    return wo_statGen
+}
+
+export function woInstances() -> i32 {
+    return wo_statInst
+}
+
+export function woSlotCount() -> i32 {
+    return wo_slots
+}
+
+export function woResidentTiles() -> i32 {
+    let mut n: i32 = 0
+    for s in 0 to wo_slots {
+        if wo_slotTile[s] >= 0 {
+            n = n + 1
+        }
+    }
+    return n
+}
+
+export function woPoolBytes() -> i64 {
+    return (wo_slots as i64) * (wo_block as i64) * (WO_STRIDE as i64) * 4
+}
+
+# ---- collision queries -------------------------------------------------------------------------
+# Read access to the objects that the renderer draws, for the physics side (apps/drive/src/drive). A tile that is
+# not resident is generated into the same pool by the same code (woGenTile), so what a car hits is what is
+# on screen.
+#
+# Each object is eight floats: kind, x, y, z, yaw, sx, sy, sz. Kind 0 is a conifer, 1 a broadleaf, 2 a
+# rock, 3 a road post, 4 a building. x, y, z is the base of the object, yaw turns about +Y and the scale
+# triple is the instance scale. Shrubs, ground cover and stones are not collidable and are not returned.
+export const WO_KIND_CONIFER: i32 = 0
+export const WO_KIND_BROADLEAF: i32 = 1
+export const WO_KIND_ROCK: i32 = 2
+export const WO_KIND_POST: i32 = 3
+export const WO_KIND_BUILDING: i32 = 4
+
+# The collision kind of a template kind, or -1 when the object cannot be hit.
+function woCollKind(k: i32) -> i32 {
+    if k == NK_SPRUCE or k == NK_PINE or k == NK_DEAD {
+        return WO_KIND_CONIFER
+    }
+    if k == NK_OAK or k == NK_BIRCH or k == NK_POPLAR {
+        return WO_KIND_BROADLEAF
+    }
+    if k == NK_BOULDER or k == NK_SLAB {
+        return WO_KIND_ROCK
+    }
+    if k >= NK_POST and k <= NK_RAIL {
+        return WO_KIND_POST
+    }
+    return -1
+}
+
+function woEmit(out: ptr<f32>, n: i32, kind: i32, a: ptr<f32>, i: i32) -> void {
+    let o: i32 = i * WO_STRIDE
+    let q: i32 = n * 8
+    out[q] = kind as f32
+    out[q + 1] = a[o]
+    out[q + 2] = a[o + 1]
+    out[q + 3] = a[o + 2]
+    out[q + 4] = a[o + 3]
+    out[q + 5] = a[o + 4]
+    out[q + 6] = a[o + 5]
+    out[q + 7] = a[o + 6]
+}
+
+# The same objects with their template kinds (NK_ values in nature.assets) instead of the collision kinds,
+# and with every kind including the ground cover. Used by the tests. Buildings have the kind of their
+# template, 22 to 24.
+export function woQueryAll(x: f64, z: f64, r: f64, out: ptr<f32>, cap: i32, maxGen: i32) -> i32 {
+    return woQueryImpl(x, z, r, out, cap, maxGen, true)
+}
+
+export function woQuery(x: f64, z: f64, r: f64, out: ptr<f32>, cap: i32, maxGen: i32) -> i32 {
+    return woQueryImpl(x, z, r, out, cap, maxGen, false)
+}
+
+function woQueryImpl(x: f64, z: f64, r: f64, out: ptr<f32>, cap: i32, maxGen: i32, all: bool) -> i32 {
+    if !wo_ready {
+        return 0
+    }
+    let t0x: i32 = woMax32(((x - r + WORLD_HALF) / WO_TILE) as i32, 0)
+    let t1x: i32 = woMin32(((x + r + WORLD_HALF) / WO_TILE) as i32, WO_GRID - 1)
+    let t0z: i32 = woMax32(((z - r + WORLD_HALF) / WO_TILE) as i32, 0)
+    let t1z: i32 = woMin32(((z + r + WORLD_HALF) / WO_TILE) as i32, WO_GRID - 1)
+    let mut n: i32 = 0
+    let mut made: i32 = 0
+    let r2: f64 = r * r
+    for tz in t0z to t1z + 1 {
+        for tx in t0x to t1x + 1 {
+            let mut s: i32 = wo_tileSlot[tz * WO_GRID + tx]
+            if s < 0 {
+                if made >= maxGen {
+                    continue
+                }
+                s = woAlloc()
+                if s < 0 {
+                    continue
+                }
+                wo_tileSlot[tz * WO_GRID + tx] = s
+                wo_slotTile[s] = tz * WO_GRID + tx
+                woGenTile(tx, tz, s)
+                made = made + 1
+            }
+            wo_stamp[s] = wo_frame
+            let blk: ptr<f32> = &wo_pool[s * wo_block * WO_STRIDE]
+            for k in 0 to WO_NK {
+                let ck: i32 = woCollKind(k)
+                if !all and ck < 0 {
+                    continue
+                }
+                let cnt: i32 = wo_cnt[s * WO_NK + k]
+                let base: ptr<f32> = &blk[wo_off[k] * WO_STRIDE]
+                let mut outKind: i32 = ck
+                if all {
+                    outKind = k
+                }
+                for i in 0 to cnt {
+                    let dx: f64 = (base[i * WO_STRIDE] as f64) - x
+                    let dz: f64 = (base[i * WO_STRIDE + 2] as f64) - z
+                    if dx * dx + dz * dz <= r2 and n < cap {
+                        woEmit(out, n, outKind, base, i)
+                        n = n + 1
+                    }
+                }
+            }
+        }
+    }
+    for q in 0 to 3 {
+        for i in 0 to wo_buildN[q] {
+            let b: ptr<f32> = &wo_build[q * WO_MAXB * WO_STRIDE]
+            let dx: f64 = (b[i * WO_STRIDE] as f64) - x
+            let dz: f64 = (b[i * WO_STRIDE + 2] as f64) - z
+            if dx * dx + dz * dz <= r2 and n < cap {
+                if all {
+                    woEmit(out, n, NK_HOUSE_A + q, b, i)
+                } else {
+                    woEmit(out, n, WO_KIND_BUILDING, b, i)
+                }
+                n = n + 1
+            }
+        }
+    }
+    return n
+}
+
+function woMax32(a: i32, b: i32) -> i32 {
+    if a > b {
+        return a
+    }
+    return b
+}
+
+function woMin32(a: i32, b: i32) -> i32 {
+    if a < b {
+        return a
+    }
+    return b
+}
+
+# The positions of the instances of one template kind in the resident tiles within r metres of (x, z),
+# as triples (x, z, yaw) in out, at most cap of them. It never generates a tile. The scene uses it to put a pool of
+# light under every lamp.
+export function woNear(kind: i32, x: f64, z: f64, r: f64, out: ptr<f32>, cap: i32) -> i32 {
+    if !wo_ready {
+        return 0
+    }
+    let t0x: i32 = woMax32(((x - r + WORLD_HALF) / WO_TILE) as i32, 0)
+    let t1x: i32 = woMin32(((x + r + WORLD_HALF) / WO_TILE) as i32, WO_GRID - 1)
+    let t0z: i32 = woMax32(((z - r + WORLD_HALF) / WO_TILE) as i32, 0)
+    let t1z: i32 = woMin32(((z + r + WORLD_HALF) / WO_TILE) as i32, WO_GRID - 1)
+    let mut n: i32 = 0
+    let r2: f64 = r * r
+    for tz in t0z to t1z + 1 {
+        for tx in t0x to t1x + 1 {
+            let s: i32 = wo_tileSlot[tz * WO_GRID + tx]
+            if s < 0 {
+                continue
+            }
+            let base: ptr<f32> = &wo_pool[s * wo_block * WO_STRIDE + wo_off[kind] * WO_STRIDE]
+            for i in 0 to wo_cnt[s * WO_NK + kind] {
+                let dx: f64 = (base[i * WO_STRIDE] as f64) - x
+                let dz: f64 = (base[i * WO_STRIDE + 2] as f64) - z
+                if dx * dx + dz * dz <= r2 and n < cap {
+                    out[n * 3] = base[i * WO_STRIDE]
+                    out[n * 3 + 1] = base[i * WO_STRIDE + 2]
+                    out[n * 3 + 2] = base[i * WO_STRIDE + 3]
+                    n = n + 1
+                }
+            }
+        }
+    }
+    return n
+}

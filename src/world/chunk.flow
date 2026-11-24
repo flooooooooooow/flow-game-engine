@@ -1,0 +1,233 @@
+# @module world.chunk
+# Fills one terrain chunk: a 33 x 33 grid of vertices over a square of the world. A chunk at level
+# L covers 32 m x 2^L and has vertices every 2^L metres. The grid is aligned so that the vertices
+# of a level L+1 chunk are vertices of its four children, which is what makes the seams close.
+# Heights come from wtHeight, the same function the physics reads. Lake vertices are raised to the
+# water level and coloured by depth. Everything here is pure and thread-safe.
+
+import world.noise { wnFbm, wnNoise, wnClamp, wnSmooth }
+import world.base { WORLD_HALF, WATER_LEVEL, wbAbs, WB_NONE }
+import world.terrain { wtHeight, wtHeightRiver }
+import world.road { wrNearest, wrHalfWidth }
+import world.surface { wsClassifyAtWater, SURF_GRASS, SURF_ASPHALT, SURF_GRAVEL, SURF_DIRT, SURF_ROCK, SURF_SNOW, SURF_SAND, SURF_WATER }
+import world.scatter { wfForest, wfMoisture, wfMeadow }
+
+export const WC_N: i32 = 33
+export const WC_CELLS: i32 = 32
+export const WC_LEVELS: i32 = 10
+
+# Side of a chunk at a level in metres.
+export function wcSize(level: i32) -> f64 {
+    let mut s: f64 = 32.0
+    for i in 0 to level {
+        s = s * 2.0
+    }
+    return s
+}
+
+export function wcOriginX(level: i32, ix: i32) -> f64 {
+    return -WORLD_HALF + (ix as f64) * wcSize(level)
+}
+
+export function wcOriginZ(level: i32, iz: i32) -> f64 {
+    return -WORLD_HALF + (iz as f64) * wcSize(level)
+}
+
+# Number of chunks along one side at a level.
+export function wcCount(level: i32) -> i32 {
+    let mut n: i32 = 512
+    for i in 0 to level {
+        n = n / 2
+    }
+    if n < 1 {
+        n = 1
+    }
+    return n
+}
+
+function wcByte(v: f64) -> u32 {
+    let mut k: i32 = (v * 127.0 + 127.5) as i32
+    if k < 0 {
+        k = 0
+    }
+    if k > 254 {
+        k = 254
+    }
+    return k as u32
+}
+
+function wcPackRgb(r: f64, g: f64, b: f64, id: i32) -> u32 {
+    let mut ri: i32 = (r * 255.0 + 0.5) as i32
+    let mut gi: i32 = (g * 255.0 + 0.5) as i32
+    let mut bi: i32 = (b * 255.0 + 0.5) as i32
+    if ri < 0 { ri = 0 }
+    if gi < 0 { gi = 0 }
+    if bi < 0 { bi = 0 }
+    if ri > 255 { ri = 255 }
+    if gi > 255 { gi = 255 }
+    if bi > 255 { bi = 255 }
+    return (ri as u32) | ((gi as u32) << 8) | ((bi as u32) << 16) | ((id as u32) << 24)
+}
+
+# Ground colour for a surface id, packed with the id in the top byte. The materials follow altitude,
+# slope, curvature, moisture and the forest:
+#   grass   lush green in the damp lowland, drying to olive and straw with altitude and to the dry side of
+#           the moisture noise, with broad patches of different tone and a dark brown-green floor under
+#           forest
+#   rock    strata: bands that follow the altitude, between grey, ochre and a cool dark, tinted by a broad
+#           noise; scree (a gentle rock slope) is lighter and warmer, a cliff darker
+#   dirt    mud (dark, wet) near the water, otherwise a warm brown
+#   water   turquoise in the shallows to deep blue, with foam on the first 35 cm
+# ao is the baked occlusion from the curvature of the ground, 1 in the open and lower in hollows.
+function wcColour(id: i32, x: f64, z: f64, h: f64, forest: f64, depth: f64, slope: f64, ao: f64) -> u32 {
+    let v: f64 = wnFbm(x * 0.045, z * 0.045, 3, 31)
+    let v2: f64 = wnNoise(x * 0.4, z * 0.4, 32)
+    let macro: f64 = wnFbm(x * 0.0031 + 7.0, z * 0.0031 - 5.0, 2, 35)
+    if id == SURF_WATER {
+        let t: f64 = wnClamp(depth / 5.0, 0.0, 1.0)
+        let mut r: f64 = 0.20 - 0.17 * t
+        let mut g: f64 = 0.50 - 0.34 * t
+        let mut b: f64 = 0.50 - 0.22 * t
+        let foam: f64 = (1.0 - wnClamp(depth / 0.35, 0.0, 1.0)) * (0.55 + 0.4 * v)
+        r = r + (0.86 - r) * foam
+        g = g + (0.90 - g) * foam
+        b = b + (0.92 - b) * foam
+        return wcPackRgb(r, g, b, id)
+    }
+    if id == SURF_ASPHALT {
+        let g: f64 = 0.16 + 0.025 * v + 0.012 * v2 + 0.012 * macro
+        return wcPackRgb(g, g, g + 0.015, id)
+    }
+    if id == SURF_GRAVEL {
+        let g: f64 = 0.43 + 0.05 * v + 0.04 * v2
+        return wcPackRgb(g * 0.72, g * 0.70, g * 0.64, id)
+    }
+    if id == SURF_DIRT {
+        let mud: f64 = 1.0 - wnSmooth(h, 0.5, 4.0)
+        let dr: f64 = 0.34 + 0.05 * v
+        let dg: f64 = 0.25 + 0.04 * v
+        let db: f64 = 0.16 + 0.03 * v
+        return wcPackRgb((dr + (0.19 - dr) * mud) * ao, (dg + (0.14 - dg) * mud) * ao, (db + (0.09 - db) * mud) * ao, id)
+    }
+    if id == SURF_ROCK {
+        # strata that follow the altitude, with a slow wobble so the layers are not planes
+        let band: f64 = sin(h * 0.36 + 3.0 * macro + 2.0 * v) * 0.5 + sin(h * 1.31 + 5.0 * v) * 0.22
+        let tone: f64 = 0.40 + 0.07 * v + 0.05 * v2
+        let warm: f64 = wnSmooth(band, -0.2, 0.5)
+        let cool: f64 = wnSmooth(-band, 0.1, 0.6)
+        let mut r: f64 = tone * (1.0 + 0.20 * warm - 0.06 * cool)
+        let mut g: f64 = tone * (0.97 + 0.07 * warm - 0.03 * cool)
+        let mut b: f64 = tone * (0.93 - 0.12 * warm + 0.04 * cool)
+        # scree on the gentler rock slopes, a darker face on a cliff
+        let scree: f64 = 1.0 - wnSmooth(slope, 0.85, 1.35)
+        let cliff: f64 = wnSmooth(slope, 1.1, 2.0)
+        r = r * (1.0 + 0.18 * scree - 0.22 * cliff)
+        g = g * (1.0 + 0.14 * scree - 0.22 * cliff)
+        b = b * (1.0 + 0.06 * scree - 0.18 * cliff)
+        return wcPackRgb(r * ao, g * ao, b * ao, id)
+    }
+    if id == SURF_SNOW {
+        return wcPackRgb((0.90 + 0.03 * v) * (0.9 + 0.1 * ao), (0.92 + 0.03 * v) * (0.9 + 0.1 * ao), 0.96, id)
+    }
+    if id == SURF_SAND {
+        return wcPackRgb((0.68 + 0.04 * v) * ao, (0.61 + 0.04 * v) * ao, 0.43 * ao, id)
+    }
+    # grass: lush in the damp lowland, olive and straw higher up and on the dry side of the moisture noise
+    let moist: f64 = wfMoisture(x, z, h)
+    let dry: f64 = wnClamp(wnSmooth(h, 130.0, 430.0) * 0.85 + 0.45 * (0.5 - moist) + 0.25 * macro, 0.0, 1.0)
+    let patch: f64 = 0.5 + 0.5 * v
+    let mut r: f64 = 0.15 + 0.06 * patch + 0.24 * dry
+    let mut g: f64 = 0.31 + 0.06 * patch - 0.02 * dry
+    let mut b: f64 = 0.09 + 0.03 * patch + 0.04 * dry
+    r = r + 0.03 * v2
+    g = g + 0.04 * v2
+    # a floor of needles and leaf litter under the forest
+    let fl: f64 = forest * 0.75
+    r = r + (0.16 - r) * fl
+    g = g + (0.17 - g) * fl
+    b = b + (0.07 - b) * fl
+    return wcPackRgb(r * ao, g * ao, b * ao, id)
+}
+
+# Fills the three arrays for chunk (level, ix, iz). hts gets WC_N * WC_N render heights (index
+# i * WC_N + j with x along i and z along j), nrm the packed normals and alb the packed colours.
+# bounds receives the lowest and highest render height.
+export function wcFill(level: i32, ix: i32, iz: i32, hts: ptr<f32>, nrm: ptr<u32>, alb: ptr<u32>, bounds: ptr<f32>) -> void {
+    let n: i32 = WC_N
+    let m: i32 = n + 2
+    let cs: f64 = wcSize(level)
+    let step: f64 = cs / 32.0
+    let x0: f64 = wcOriginX(level, ix)
+    let z0: f64 = wcOriginZ(level, iz)
+    let mut hh: array<f64, 1225> = []
+    let mut rv: array<f64, 1225> = []
+    # wbHeightEx writes three values: river surface, peak weight and channel.
+    let mut one: array<f64, 3> = []
+    let op: ptr<f64> = one
+    for a in 0 to m {
+        for b in 0 to m {
+            hh[a * m + b] = wtHeightRiver(x0 + ((a - 1) as f64) * step, z0 + ((b - 1) as f64) * step, op)
+            rv[a * m + b] = op[0]
+        }
+    }
+    let mut buf: array<f64, 8> = []
+    let road: ptr<f64> = buf
+    let mut lo: f64 = 1.0e9
+    let mut hi: f64 = -1.0e9
+    for i in 0 to n {
+        for j in 0 to n {
+            let a: i32 = i + 1
+            let b: i32 = j + 1
+            let x: f64 = x0 + (i as f64) * step
+            let z: f64 = z0 + (j as f64) * step
+            let h: f64 = hh[a * m + b]
+            let sx: f64 = (hh[(a + 1) * m + b] - hh[(a - 1) * m + b]) / (2.0 * step)
+            let sz: f64 = (hh[a * m + b + 1] - hh[a * m + b - 1]) / (2.0 * step)
+            let slope: f64 = sqrt(sx * sx + sz * sz)
+            # the curvature across one cell: positive in a hollow, negative on a crest
+            let lap: f64 = (hh[(a + 1) * m + b] + hh[(a - 1) * m + b] + hh[a * m + b + 1] + hh[a * m + b - 1] - 4.0 * h) / step
+            let k: i32 = i * n + j
+            let mut rh: f64 = h
+            let mut nx: f64 = -sx
+            let mut ny: f64 = 1.0
+            let mut nz: f64 = -sz
+            let has: bool = wrNearest(x, z, 14.0, road)
+            let mut wl: f64 = WB_NONE
+            if h < WATER_LEVEL - 0.05 {
+                wl = WATER_LEVEL
+            } elif h < 230.0 and rv[a * m + b] > WB_NONE and h < rv[a * m + b] - 0.05 {
+                wl = rv[a * m + b]
+            }
+            let id: i32 = wsClassifyAtWater(x, z, h, slope, road, has, 1.0e9, wl)
+            let mut forest: f64 = 0.0
+            if id == SURF_GRASS {
+                forest = wfForest(x, z, h, slope)
+            }
+            let mut depth: f64 = 0.0
+            if id == SURF_WATER {
+                rh = wl
+                depth = wl - h
+                nx = 0.0
+                nz = 0.0
+            }
+            let mut ao: f64 = 1.0
+            if lap > 0.0 {
+                ao = 1.0 - 0.5 * wnClamp(lap * 1.2, 0.0, 1.0)
+            } else {
+                ao = 1.0 + 0.08 * wnClamp(-lap * 1.2, 0.0, 1.0)
+            }
+            let nl: f64 = sqrt(nx * nx + ny * ny + nz * nz)
+            hts[k] = rh as f32
+            nrm[k] = wcByte(nx / nl) | (wcByte(ny / nl) << 8) | (wcByte(nz / nl) << 16)
+            alb[k] = wcColour(id, x, z, h, forest, depth, slope, ao)
+            if rh < lo {
+                lo = rh
+            }
+            if rh > hi {
+                hi = rh
+            }
+        }
+    }
+    bounds[0] = lo as f32
+    bounds[1] = hi as f32
+}

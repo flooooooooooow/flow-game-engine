@@ -1,0 +1,215 @@
+# @module world.weather
+# Weather state: rain, surface wetness, cloud, fog, snow line, wind and offsets for the
+# atmosphere. One global state, set by a preset and advanced by wwUpdate. Reads are cheap and
+# thread-safe as long as nothing calls wwSet or wwUpdate at the same time.
+
+export const WW_CLEAR: i32 = 0
+export const WW_OVERCAST: i32 = 1
+export const WW_RAIN: i32 = 2
+export const WW_STORM: i32 = 3
+export const WW_FOG: i32 = 4
+export const WW_SNOW: i32 = 5
+export const WW_COUNT: i32 = 6
+
+let mut ww_preset: i32 = 0
+# targets set by the preset
+let mut ww_rainT: f64 = 0.0
+let mut ww_cloudT: f64 = 0.1
+let mut ww_fogT: f64 = 0.00011
+let mut ww_snowLineT: f64 = 800.0
+let mut ww_windT: f64 = 3.0
+let mut ww_gustT: f64 = 0.25
+let mut ww_tempOffT: f64 = 0.0
+let mut ww_presOffT: f64 = 0.0
+# current values, which move toward the targets
+let mut ww_rain: f64 = 0.0
+let mut ww_wet: f64 = 0.0
+let mut ww_cloud: f64 = 0.1
+let mut ww_fog: f64 = 0.00011
+let mut ww_snowLine: f64 = 800.0
+let mut ww_wind: f64 = 3.0
+let mut ww_gust: f64 = 0.25
+let mut ww_windDir: f64 = 0.6
+let mut ww_tempOff: f64 = 0.0
+let mut ww_presOff: f64 = 0.0
+
+export function wwName(p: i32) -> string {
+    if p == WW_OVERCAST {
+        return "OVERCAST"
+    }
+    if p == WW_RAIN {
+        return "RAIN"
+    }
+    if p == WW_STORM {
+        return "STORM"
+    }
+    if p == WW_FOG {
+        return "FOG"
+    }
+    if p == WW_SNOW {
+        return "SNOW"
+    }
+    return "CLEAR"
+}
+
+# Chooses a preset. With instant true the current values jump to the targets.
+export function wwSet(p: i32, instant: bool) -> void {
+    ww_preset = p
+    if p == WW_CLEAR {
+        ww_rainT = 0.0
+        ww_cloudT = 0.12
+        ww_fogT = 0.00011
+        ww_snowLineT = 800.0
+        ww_windT = 3.0
+        ww_gustT = 0.25
+        ww_tempOffT = 0.0
+        ww_presOffT = 400.0
+    } elif p == WW_OVERCAST {
+        ww_rainT = 0.0
+        ww_cloudT = 0.8
+        ww_fogT = 0.00016
+        ww_snowLineT = 800.0
+        ww_windT = 6.0
+        ww_gustT = 0.3
+        ww_tempOffT = -3.0
+        ww_presOffT = -300.0
+    } elif p == WW_RAIN {
+        ww_rainT = 0.65
+        ww_cloudT = 0.9
+        ww_fogT = 0.00022
+        ww_snowLineT = 700.0
+        ww_windT = 8.0
+        ww_gustT = 0.35
+        ww_tempOffT = -5.0
+        ww_presOffT = -1200.0
+    } elif p == WW_STORM {
+        ww_rainT = 1.0
+        ww_cloudT = 1.0
+        ww_fogT = 0.00035
+        ww_snowLineT = 600.0
+        ww_windT = 15.0
+        ww_gustT = 0.5
+        ww_tempOffT = -7.0
+        ww_presOffT = -2500.0
+    } elif p == WW_FOG {
+        ww_rainT = 0.0
+        ww_cloudT = 0.6
+        ww_fogT = 0.0016
+        ww_snowLineT = 750.0
+        ww_windT = 1.5
+        ww_gustT = 0.2
+        ww_tempOffT = -6.0
+        ww_presOffT = 800.0
+    } else {
+        ww_rainT = 0.0
+        ww_cloudT = 0.95
+        ww_fogT = 0.0006
+        ww_snowLineT = 0.0
+        ww_windT = 4.0
+        ww_gustT = 0.3
+        ww_tempOffT = -16.0
+        ww_presOffT = -500.0
+    }
+    if instant {
+        ww_rain = ww_rainT
+        ww_wet = ww_rainT
+        if p == WW_SNOW {
+            ww_wet = 0.2
+        }
+        ww_cloud = ww_cloudT
+        ww_fog = ww_fogT
+        ww_snowLine = ww_snowLineT
+        ww_wind = ww_windT
+        ww_gust = ww_gustT
+        ww_tempOff = ww_tempOffT
+        ww_presOff = ww_presOffT
+    }
+}
+
+function wwToward(cur: f64, target: f64, rate: f64, dt: f64) -> f64 {
+    let d: f64 = target - cur
+    let step: f64 = rate * dt
+    if d > step {
+        return cur + step
+    }
+    if d < -step {
+        return cur - step
+    }
+    return target
+}
+
+# Advances the state by dt seconds. Rain follows its target in about 30 s. The surface wetness
+# rises with rain in about 20 s and dries in about 4 minutes.
+export function wwUpdate(dt: f64) -> void {
+    ww_rain = wwToward(ww_rain, ww_rainT, 0.035, dt)
+    ww_cloud = wwToward(ww_cloud, ww_cloudT, 0.03, dt)
+    ww_fog = wwToward(ww_fog, ww_fogT, ww_fogT * 0.05 + 0.000002, dt)
+    ww_snowLine = wwToward(ww_snowLine, ww_snowLineT, 40.0, dt)
+    ww_wind = wwToward(ww_wind, ww_windT, 0.3, dt)
+    ww_gust = wwToward(ww_gust, ww_gustT, 0.02, dt)
+    ww_tempOff = wwToward(ww_tempOff, ww_tempOffT, 0.05, dt)
+    ww_presOff = wwToward(ww_presOff, ww_presOffT, 15.0, dt)
+    if ww_wet < ww_rain {
+        ww_wet = wwToward(ww_wet, ww_rain, 0.05, dt)
+    } else {
+        let dry: f64 = 0.004
+        ww_wet = wwToward(ww_wet, ww_rain, dry, dt)
+    }
+}
+
+export function wwPreset() -> i32 {
+    return ww_preset
+}
+
+export function wwRain() -> f64 {
+    return ww_rain
+}
+
+# Surface wetness in [0, 1]. Snow weather keeps a damp floor of 0.2.
+export function wwWetness() -> f64 {
+    return ww_wet
+}
+
+export function wwCloud() -> f64 {
+    return ww_cloud
+}
+
+export function wwFogDensity() -> f64 {
+    return ww_fog
+}
+
+# Altitude in metres above which the ground is snow.
+export function wwSnowLine() -> f64 {
+    return ww_snowLine
+}
+
+export function wwWindSpeed() -> f64 {
+    return ww_wind
+}
+
+export function wwGustAmount() -> f64 {
+    return ww_gust
+}
+
+export function wwWindDir() -> f64 {
+    return ww_windDir
+}
+
+export function wwSetWindDir(a: f64) -> void {
+    ww_windDir = a
+}
+
+export function wwTempOffset() -> f64 {
+    return ww_tempOff
+}
+
+# Sea-level pressure offset in pascals from the standard 101325 Pa.
+export function wwPressureOffset() -> f64 {
+    return ww_presOff
+}
+
+# Test hook: sets the wetness and the snow line directly.
+export function wwForce(wet: f64, snowLine: f64) -> void {
+    ww_wet = wet
+    ww_snowLine = snowLine
+}

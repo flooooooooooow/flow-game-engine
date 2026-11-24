@@ -1,0 +1,38 @@
+# @module world.scatter
+# Where things grow. The forest density, the moisture and the meadow mask are shared by the ground
+# colour, which darkens under the trees, and by the placement of trees, shrubs and ground cover, so
+# a distant forest reads as forest before its trees draw.
+
+import world.noise { wnFbm, wnSmooth }
+import world.base { WATER_LEVEL }
+
+# Altitude in metres above which trees stop, and above which the stunted ones and the dead ones stand.
+export const WF_TREELINE: f64 = 780.0
+
+# Forest density in [0, 1] at a point with ground height h and slope (rise over run). Clearings are
+# cut out of it by a second noise, so a forest has glades.
+export function wfForest(x: f64, z: f64, h: f64, slope: f64) -> f64 {
+    if h < WATER_LEVEL + 2.0 {
+        return 0.0
+    }
+    let n: f64 = wnFbm(x * 0.0013 + 5.0, z * 0.0013 - 3.0, 4, 909)
+    let f: f64 = wnSmooth(n, -0.12, 0.28)
+    let alt: f64 = 1.0 - wnSmooth(h, 520.0, WF_TREELINE)
+    let sl: f64 = 1.0 - wnSmooth(slope, 0.40, 0.75)
+    let glade: f64 = wnSmooth(wnFbm(x * 0.0042 - 11.0, z * 0.0042 + 6.0, 3, 912), 0.30, 0.55)
+    return f * alt * sl * (1.0 - 0.85 * glade)
+}
+
+# Ground moisture in [0, 1]: wetter in the lowland and in broad bands of noise. Poplars and ferns
+# follow it.
+export function wfMoisture(x: f64, z: f64, h: f64) -> f64 {
+    let n: f64 = wnFbm(x * 0.0021 + 31.0, z * 0.0021 - 17.0, 3, 915)
+    let low: f64 = 1.0 - wnSmooth(h, 5.0, 160.0)
+    return wnSmooth(n * 0.8 + low * 0.5, 0.1, 0.7)
+}
+
+# Meadow mask in [0, 1]: open ground with flowers.
+export function wfMeadow(x: f64, z: f64, h: f64) -> f64 {
+    let n: f64 = wnFbm(x * 0.0058 + 2.0, z * 0.0058 + 9.0, 3, 918)
+    return wnSmooth(n, 0.05, 0.4) * (1.0 - wnSmooth(h, 380.0, 600.0))
+}

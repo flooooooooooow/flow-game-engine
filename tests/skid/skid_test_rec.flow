@@ -1,0 +1,442 @@
+# Recorder tests: braking marks (length, width, darkness), a handbrake turn (curved marks), a wheel
+# in the air, ring recycling, fading and a hill from libraries/game-engine/src/world.
+# Run: flow run tests/skid/skid_test_rec.flow
+import friction.fric_rig { RigParams, RigState, RigInput, RigOut, RigWheel, rig_params, rig_init, rig_step, rig_input, rig_speed, rig_wheel }
+import friction.fric_surface { FRIC_ASPHALT }
+import skid.skid_rec { SkidBuf, SkidSample, SKID_WHEELS, skid_new, skid_sample, skid_segments, skid_points, skid_seg_valid, skid_intensity }
+import skid.skid_draw { SkidDraw, SkidView, SD_SV, SD_OV, skid_draw_new, skid_view, skid_collect }
+import world.terrain { wtInit, wtHeight, wtSlopeX, wtSlopeZ }
+
+function absd(x: f64) -> f64 {
+    if x < 0.0 {
+        return -x
+    }
+    return x
+}
+
+const HALF_W: f64 = 0.09225
+
+function feed(b: ptr<SkidBuf>, o: RigOut, s: RigState, t: f64) -> void {
+    for w in 0 to 4 {
+        let rw: RigWheel = rig_wheel(o, w)
+        let sm: SkidSample = SkidSample {
+            wheel: w, contact: if rw.fz > 20.0 { 1 } else { 0 }, x: rw.px, y: 0.0, z: rw.pz, slopeX: 0.0, slopeZ: 0.0,
+            halfWidth: HALF_W, slipPower: rw.slipPower, slipSpeed: rw.slipSpeed, speed: rig_speed(s), temperature: rw.temperature,
+            markKind: 1, surface: FRIC_ASPHALT, sinkage: 0.0, time: t
+        }
+        let r: i32 = skid_sample(b, sm, 0.85)
+    }
+}
+
+# Length of the polyline of the valid segments of one wheel, number of ribbons, largest turn between
+# neighbouring segments (rad), total heading change (rad).
+struct RibbonStats {
+    length: f64,
+    ribbons: i32,
+    maxTurn: f64,
+    totalTurn: f64,
+    firstX: f64,
+    lastX: f64,
+    maxSeg: f64,
+    meanInt: f64,
+    segs: i32
+}
+
+function stats(b: ptr<SkidBuf>, wheel: i32) -> RibbonStats {
+    let mut len: f64 = 0.0
+    let mut rib: i32 = 0
+    let mut maxTurn: f64 = 0.0
+    let mut total: f64 = 0.0
+    let mut fx: f64 = 1.0e30
+    let mut lx: f64 = -1.0e30
+    let mut maxSeg: f64 = 0.0
+    let mut isum: f64 = 0.0
+    let mut n: i32 = 0
+    for i in 0 to b.cap {
+        if b.seq[i] <= 0 or b.wid[i] != wheel {
+            continue
+        }
+        if b.prev[i] < 0 or !skid_seg_valid(b, i) {
+            rib = rib + 1
+        }
+        if b.x[i] < fx {
+            fx = b.x[i]
+        }
+        if b.x[i] > lx {
+            lx = b.x[i]
+        }
+        if skid_seg_valid(b, i) {
+            let p: i32 = b.prev[i]
+            let dx: f64 = b.x[i] - b.x[p]
+            let dz: f64 = b.z[i] - b.z[p]
+            let l: f64 = sqrt(dx * dx + dz * dz)
+            len = len + l
+            if l > maxSeg {
+                maxSeg = l
+            }
+            isum = isum + (b.inten[i] as f64)
+            n = n + 1
+            if skid_seg_valid(b, p) {
+                let q: i32 = b.prev[p]
+                let ex: f64 = b.x[p] - b.x[q]
+                let ez: f64 = b.z[p] - b.z[q]
+                let el: f64 = sqrt(ex * ex + ez * ez)
+                let mut turn: f64 = atan2(ex * dz - ez * dx, ex * dx + ez * dz)
+                let at: f64 = absd(turn)
+                if at > maxTurn {
+                    maxTurn = at
+                }
+                total = total + turn
+            }
+        }
+    }
+    let mi: f64 = if n > 0 { isum / (n as f64) } else { 0.0 }
+    return RibbonStats { length: len, ribbons: rib, maxTurn: maxTurn, totalTurn: total, firstX: fx, lastX: lx, maxSeg: maxSeg, meanInt: mi, segs: n }
+}
+
+# Largest distance of any point of the wheel's ribbons from the straight line between the first and last point written.
+function chordDeviation(b: ptr<SkidBuf>, wheel: i32) -> f64 {
+    let mut first: i32 = -1
+    let mut last: i32 = -1
+    let mut sf: i32 = 1000000000
+    let mut sl: i32 = -1
+    for i in 0 to b.cap {
+        if b.seq[i] > 0 and b.wid[i] == wheel {
+            if b.seq[i] < sf {
+                sf = b.seq[i]
+                first = i
+            }
+            if b.seq[i] > sl {
+                sl = b.seq[i]
+                last = i
+            }
+        }
+    }
+    if first < 0 {
+        return 0.0
+    }
+    let cx: f64 = b.x[last] - b.x[first]
+    let cz: f64 = b.z[last] - b.z[first]
+    let cl: f64 = sqrt(cx * cx + cz * cz)
+    let mut m: f64 = 0.0
+    for i in 0 to b.cap {
+        if b.seq[i] > 0 and b.wid[i] == wheel {
+            let dx: f64 = b.x[i] - b.x[first]
+            let dz: f64 = b.z[i] - b.z[first]
+            let dev: f64 = absd((cx * dz - cz * dx) / cl)
+            if dev > m {
+                m = dev
+            }
+        }
+    }
+    return m
+}
+
+function main() -> i32 {
+    let mut bad: i32 = 0
+    # ---- 1. Hard braking from 100 km/h, wheels locked (no ABS)
+    let p: RigParams = rig_params(1)
+    let mut s: RigState = rig_init(p, 0.0, 0.0, 0.0, 27.78, 20.0)
+    let mut u: RigInput = rig_input(FRIC_ASPHALT)
+    u.brake = 1.0
+    let b: ptr<SkidBuf> = skid_new(40000)
+    let mut xLock: f64 = -1.0
+    let mut xV1: f64 = -1.0
+    for k in 0 to 4000 {
+        let o: RigOut = rig_step(p, s, u, 0.002)
+        feed(b, o, s, s.time)
+        s = o.state
+        if xLock < 0.0 and o.w0.kappa < -0.5 and o.w1.kappa < -0.5 {
+            xLock = s.x
+        }
+        if xV1 < 0.0 and rig_speed(s) < 1.0 {
+            xV1 = s.x
+        }
+        if rig_speed(s) < 0.02 {
+            break
+        }
+    }
+    println("braking: stop distance (m), lock-up at x (m), speed < 1 m/s at x (m):")
+    println(s.x)
+    println(xLock)
+    println(xV1)
+    let st0: RibbonStats = stats(b, 0)
+    let st3: RibbonStats = stats(b, 3)
+    println("front left mark: length (m), ribbons, first x, last x, mean intensity; rear right: length, ribbons")
+    println(st0.length)
+    println(st0.ribbons)
+    println(st0.firstX)
+    println(st0.lastX)
+    println(st0.meanInt)
+    println(st3.length)
+    println(st3.ribbons)
+    let refLen: f64 = xV1 - xLock
+    println("expected mark length from lock-up to 1 m/s (m):")
+    println(refLen)
+    if absd(st0.length - refLen) / refLen > 0.05 or absd(st3.length - refLen) / refLen > 0.06 {
+        println("FAIL mark length")
+        bad = bad + 1
+    }
+    if st0.ribbons != 1 or st3.ribbons != 1 {
+        println("FAIL expected one ribbon per wheel")
+        bad = bad + 1
+    }
+    if st0.meanInt < 0.5 {
+        println("FAIL mark not dark enough")
+        bad = bad + 1
+    }
+    # width: collect and measure the first quad
+    let d: ptr<SkidDraw> = skid_draw_new(2500, 40000)
+    let v: SkidView = skid_view(-6.0, 2.0, 0.0, 1.0, -0.15, 0.0, 1.0, 1.6, 300.0, s.time)
+    let nd: i32 = skid_collect(b, d, v)
+    let wx: f64 = (d.sPos[3] - d.sPos[0]) as f64
+    let wz: f64 = (d.sPos[5] - d.sPos[2]) as f64
+    let w0: f64 = sqrt(wx * wx + wz * wz)
+    println("segments drawn, width of the first quad (m), patch width 2 x 0.09225:")
+    println(nd)
+    println(w0)
+    if absd(w0 - 2.0 * HALF_W) > 0.002 or nd < 100 {
+        println("FAIL width or count")
+        bad = bad + 1
+    }
+    # ---- 2. Handbrake turn at 80 km/h: steer right, pull the handbrake at 1 s, counter-steer, release at 3 s
+    let mut s2: RigState = rig_init(p, 0.0, 0.0, 0.0, 22.2, 20.0)
+    let b2: ptr<SkidBuf> = skid_new(40000)
+    let mut u2: RigInput = rig_input(FRIC_ASPHALT)
+    for k in 0 to 3500 {
+        let t: f64 = s2.time
+        u2.steer = 0.0
+        u2.handbrake = 0.0
+        if t > 0.5 and t < 1.5 {
+            u2.steer = 0.2
+        }
+        if t >= 1.5 and t < 4.0 {
+            u2.steer = -0.1
+        }
+        if t > 1.0 and t < 3.0 {
+            u2.handbrake = 1.0
+        }
+        let o: RigOut = rig_step(p, s2, u2, 0.002)
+        feed(b2, o, s2, t)
+        s2 = o.state
+    }
+    let hl: RibbonStats = stats(b2, 2)
+    let hr: RibbonStats = stats(b2, 3)
+    println("handbrake turn: rear left mark length (m), total heading change (rad), largest turn between segments (rad), ribbons:")
+    println(hl.length)
+    println(hl.totalTurn)
+    println(hl.maxTurn)
+    println(hl.ribbons)
+    println("chord deviation of the four marks (m):")
+    for w in 0 to 4 {
+        println(chordDeviation(b2, w))
+    }
+    println("rear right:")
+    println(hr.length)
+    println(hr.totalTurn)
+    println("car yaw after 7 s (rad), speed (m/s):")
+    println(s2.psi)
+    println(rig_speed(s2))
+    if chordDeviation(b2, 2) < 0.5 or chordDeviation(b2, 3) < 0.5 or hl.maxTurn > 0.35 or hl.length < 8.0 {
+        println("FAIL handbrake marks not curved or not smooth")
+        bad = bad + 1
+    }
+    # ---- 3. Wheel in the air
+    let b3: ptr<SkidBuf> = skid_new(2000)
+    for k in 0 to 300 {
+        let x: f64 = (k as f64) * 0.1
+        let air: bool = x > 10.0 and x < 15.0
+        let sm: SkidSample = SkidSample { wheel: 1, contact: if air { 0 } else { 1 }, x: x, y: 0.0, z: 0.0, slopeX: 0.0, slopeZ: 0.0,
+            halfWidth: HALF_W, slipPower: 40000.0, slipSpeed: 8.0, speed: 10.0, temperature: 80.0, markKind: 1, surface: 1, sinkage: 0.0, time: x * 0.1 }
+        let r: i32 = skid_sample(b3, sm, 0.85)
+    }
+    let air: RibbonStats = stats(b3, 1)
+    let mut cross: i32 = 0
+    for i in 0 to b3.cap {
+        if skid_seg_valid(b3, i) {
+            let p0: i32 = b3.prev[i]
+            if b3.x[p0] < 10.0 and b3.x[i] > 15.0 {
+                cross = cross + 1
+            }
+            if b3.x[p0] < 14.9 and b3.x[i] > 10.1 and (b3.x[i] - b3.x[p0]) > 0.0 and b3.x[p0] > 10.0 {
+                cross = cross + 1
+            }
+        }
+    }
+    println("airborne 10 m to 15 m: ribbons, segments across the gap, last point before the gap, first after:")
+    println(air.ribbons)
+    println(cross)
+    if air.ribbons != 2 or cross != 0 {
+        println("FAIL ribbon not broken in the air")
+        bad = bad + 1
+    }
+    # ---- 4. Ring recycling: a spiral of 5000 samples into 1000 slots, then four wheels
+    let b4: ptr<SkidBuf> = skid_new(1000)
+    let mut hx: f64 = 0.0
+    let mut hz: f64 = 0.0
+    let mut ang: f64 = 0.0
+    for k in 0 to 5000 {
+        ang = ang + 0.05
+        hx = hx + 0.2 * cos(ang)
+        hz = hz + 0.2 * sin(ang)
+        let sm: SkidSample = SkidSample { wheel: 0, contact: 1, x: hx, y: 0.0, z: hz, slopeX: 0.0, slopeZ: 0.0,
+            halfWidth: HALF_W, slipPower: 40000.0, slipSpeed: 8.0, speed: 10.0, temperature: 80.0, markKind: 1, surface: 1, sinkage: 0.0, time: (k as f64) * 0.02 }
+        let r: i32 = skid_sample(b4, sm, 0.85)
+    }
+    println("ring of 1000: points, segments, total ever written, oldest serial:")
+    println(skid_points(b4))
+    println(skid_segments(b4))
+    println(b4.total)
+    let mut oldest: i32 = 1000000000
+    for i in 0 to b4.cap {
+        if b4.seq[i] > 0 and b4.seq[i] < oldest {
+            oldest = b4.seq[i]
+        }
+    }
+    println(oldest)
+    if skid_points(b4) != 1000 or skid_segments(b4) != 999 or oldest != b4.total - 999 {
+        println("FAIL ring recycling")
+        bad = bad + 1
+    }
+    let d4: ptr<SkidDraw> = skid_draw_new(2500, 1000)
+    let v4: SkidView = skid_view(hx, 30.0, hz, 0.0, -1.0, 0.1, 1.0, 1.6, 300.0, 100.0)
+    let n4: i32 = skid_collect(b4, d4, v4)
+    println("collected from the recycled ring (tested, drawn):")
+    println(d4.tested)
+    println(n4)
+    if d4.tested != 999 {
+        println("FAIL stale segment in the ring")
+        bad = bad + 1
+    }
+    # fading: the same ring seen 700 s later is empty, 360 s later it is drawn with a lower alpha
+    let v5: SkidView = skid_view(hx, 30.0, hz, 0.0, -1.0, 0.1, 1.0, 1.6, 300.0, 100.0 + 700.0)
+    let n5: i32 = skid_collect(b4, d4, v5)
+    let v6: SkidView = skid_view(hx, 30.0, hz, 0.0, -1.0, 0.1, 1.0, 1.6, 300.0, 100.0 + 360.0)
+    let n6: i32 = skid_collect(b4, d4, v6)
+    let mut a6: f64 = 0.0
+    for k in 0 to d4.visible {
+        a6 = a6 + (d4.candA[k] as f64)
+    }
+    let n4b: i32 = skid_collect(b4, d4, v4)
+    let mut a4: f64 = 0.0
+    for k in 0 to d4.visible {
+        a4 = a4 + (d4.candA[k] as f64)
+    }
+    println("segments drawn 0 and 600 s after the last sample; mean alpha at 0 s and at 360 s:")
+    println(n4b)
+    println(n5)
+    println(a4 / (n4b as f64))
+    println(a6 / (n6 as f64))
+    if n5 != 0 or a6 / (n6 as f64) > 0.7 * a4 / (n4b as f64) or n6 == 0 {
+        println("FAIL age fade")
+        bad = bad + 1
+    }
+    # four wheels interleaved
+    let b5: ptr<SkidBuf> = skid_new(1000)
+    let mut a2: f64 = 0.0
+    let mut px: f64 = 0.0
+    let mut pz: f64 = 0.0
+    for k in 0 to 2000 {
+        a2 = a2 + 0.05
+        px = px + 0.2 * cos(a2)
+        pz = pz + 0.2 * sin(a2)
+        for w in 0 to 4 {
+            let sm: SkidSample = SkidSample { wheel: w, contact: 1, x: px + (w as f64) * 2.0, y: 0.0, z: pz, slopeX: 0.0, slopeZ: 0.0,
+                halfWidth: HALF_W, slipPower: 40000.0, slipSpeed: 8.0, speed: 10.0, temperature: 80.0, markKind: 1, surface: 1, sinkage: 0.0, time: (k as f64) * 0.02 }
+            let r: i32 = skid_sample(b5, sm, 0.85)
+        }
+    }
+    println("four wheels, ring 1000: points, segments:")
+    println(skid_points(b5))
+    println(skid_segments(b5))
+    if skid_points(b5) != 1000 or skid_segments(b5) < 996 or skid_segments(b5) > 999 {
+        println("FAIL interleaved ring")
+        bad = bad + 1
+    }
+    # ---- 5. A hill of the world: ribbon vertices follow wtHeight
+    wtInit()
+    let mut bx: f64 = 0.0
+    let mut bz: f64 = 0.0
+    let mut bs: f64 = 0.0
+    for i in 0 to 60 {
+        for j in 0 to 60 {
+            let x: f64 = 1500.0 + (i as f64) * 40.0
+            let z: f64 = 1500.0 + (j as f64) * 40.0
+            let h: f64 = wtHeight(x, z)
+            let gx: f64 = wtSlopeX(x, z, 0.5)
+            let gz: f64 = wtSlopeZ(x, z, 0.5)
+            let sl: f64 = sqrt(gx * gx + gz * gz)
+            if h > 20.0 and sl > bs and sl < 0.35 {
+                bs = sl
+                bx = x
+                bz = z
+            }
+        }
+    }
+    println("steepest slope found below 0.35 at (x, z) and its slope:")
+    println(bx)
+    println(bz)
+    println(bs)
+    let b6: ptr<SkidBuf> = skid_new(2000)
+    let gx0: f64 = wtSlopeX(bx, bz, 0.5)
+    let gz0: f64 = wtSlopeZ(bx, bz, 0.5)
+    let gl: f64 = sqrt(gx0 * gx0 + gz0 * gz0)
+    let dirx: f64 = gx0 / gl
+    let dirz: f64 = gz0 / gl
+    for k in 0 to 400 {
+        let x: f64 = bx + dirx * (k as f64) * 0.1
+        let z: f64 = bz + dirz * (k as f64) * 0.1
+        let sm: SkidSample = SkidSample { wheel: 0, contact: 1, x: x, y: wtHeight(x, z), z: z, slopeX: wtSlopeX(x, z, 0.5), slopeZ: wtSlopeZ(x, z, 0.5),
+            halfWidth: HALF_W, slipPower: 40000.0, slipSpeed: 8.0, speed: 10.0, temperature: 80.0, markKind: 1, surface: 1, sinkage: 0.0, time: (k as f64) * 0.01 }
+        let r: i32 = skid_sample(b6, sm, 0.85)
+    }
+    let d6: ptr<SkidDraw> = skid_draw_new(2500, 2000)
+    let mut v7: SkidView = skid_view(bx - 8.0 * dirx, wtHeight(bx, bz) + 3.0, bz - 8.0 * dirz, dirx, -0.2, dirz, 1.0, 1.6, 300.0, 1.0)
+    let n7: i32 = skid_collect(b6, d6, v7)
+    let nv: i32 = d6.sNv[0]
+    let mut maxRes: f64 = 0.0
+    let mut minDev: f64 = 1.0e9
+    for k in 0 to nv {
+        let rx: f64 = d6.sPos[k * 3] as f64
+        let rz: f64 = d6.sPos[k * 3 + 2] as f64
+        let wx2: f64 = rx + v7.camX
+        let wz2: f64 = rz + v7.camZ
+        let wy2: f64 = d6.sPos[k * 3 + 1] as f64
+        let dev: f64 = wy2 - wtHeight(wx2, wz2)
+        let dist: f64 = sqrt(rx * rx + (wy2 - v7.camY) * (wy2 - v7.camY) + rz * rz)
+        let res: f64 = absd(dev - (0.02 + 0.001 * dist))
+        if res > maxRes {
+            maxRes = res
+        }
+        if dev < minDev {
+            minDev = dev
+        }
+    }
+    println("hill: segments drawn, largest deviation of a quad vertex from (surface + lift) (m), lowest vertex above the surface (m):")
+    println(n7)
+    println(maxRes)
+    println(minDev)
+    if n7 < 3 or maxRes > 0.03 or minDev < 0.0 {
+        println("FAIL ribbon does not follow the hill")
+        bad = bad + 1
+    }
+    # ---- 6. Intensity law
+    println("intensity: q = 600, 1500, 4000, 8000 J/m on hot rubber and cold rubber:")
+    let mut qs: array<f64, 4> = [600.0, 1500.0, 4000.0, 8000.0]
+    for k in 0 to 4 {
+        println(skid_intensity(1, 0.85, qs[k] * 10.0, 10.0, 8.0, 100.0, 0.0))
+        println(skid_intensity(1, 0.85, qs[k] * 10.0, 10.0, 8.0, 20.0, 0.0))
+    }
+    if skid_intensity(1, 0.85, 4000.0, 10.0, 8.0, 100.0, 0.0) != 0.0 or skid_intensity(1, 0.85, 40000.0, 10.0, 0.5, 100.0, 0.0) != 0.0 {
+        println("FAIL threshold")
+        bad = bad + 1
+    }
+    if skid_intensity(1, 0.85, 40000.0, 10.0, 8.0, 100.0, 0.0) <= skid_intensity(1, 0.85, 40000.0, 10.0, 8.0, 20.0, 0.0) {
+        println("FAIL temperature")
+        bad = bad + 1
+    }
+    if bad == 0 {
+        println("PASS skid_test_rec")
+    }
+    return bad
+}

@@ -1,0 +1,229 @@
+# Shadows in the picture. A wall of known size on the flat plain casts a shadow on the ground. For every ground pixel
+# the geometric shadow is computed by a ray against the wall, and the picture with the shadow pass is compared with the
+# picture without it: pixels well inside the shadow must be darker (no light leaking, no acne), pixels well outside must be
+# unchanged (no false shadow, no peter-panning). The same test with the shadow pass off must fail, which shows that
+# the check can. The car shadow lies on the ground under the car.
+import world.terrain { wtHeight }
+import world.scene { wscInit, wscSetDetail, wscBegin }
+import world.weather { wwSet }
+import render.raster { rr_set_size, rr_set_post, rr_render, rr_color_ptr, rr_depth_ptr, rr_width, rr_height }
+import fx.fxcore { FxConfig, FxIn, fx_config_new, fx_in_new, fx_camera_set, fx_light_from_hours, fx_light_dir, fx_light_clear, fx_shadow_begin, fx_shadow_box, fx_scene_prepare, fx_scene_run, fx_terrain_enable, fx_terrain_warm, fx_env, fx_shadow_query, fx_set_shadows }
+import fx.fxframe { fx_open, fx_frame_begin }
+
+extern {
+    function calloc(n: i64, size: i64) -> ptr<void>
+    function printf(fmt: string, ...) -> i32
+}
+
+const W: i32 = 640
+const H: i32 = 400
+
+let mut g_wy: f64 = 0.0
+
+# true when the ray from the ground point g toward the light hits the wall (half sizes 4, 3, 0.15 centred at (14, 3, 0)).
+function hit_wall(gx: f64, gy: f64, gz: f64, lx: f64, ly: f64, lz: f64) -> bool {
+    let mut t0: f64 = 0.0
+    let mut t1: f64 = 1.0e9
+    for ax in 0 to 3 {
+        let o: f64 = if ax == 0 { gx - 14.0 } else { if ax == 1 { gy - g_wy - 3.0 } else { gz } }
+        let d: f64 = if ax == 0 { lx } else { if ax == 1 { ly } else { lz } }
+        let h: f64 = if ax == 0 { 4.0 } else { if ax == 1 { 3.0 } else { 0.15 } }
+        if d > -1.0e-9 and d < 1.0e-9 {
+            if o < -h or o > h {
+                return false
+            }
+        } else {
+            let a: f64 = (-h - o) / d
+            let b: f64 = (h - o) / d
+            let lo: f64 = if a < b { a } else { b }
+            let hi: f64 = if a < b { b } else { a }
+            if lo > t0 {
+                t0 = lo
+            }
+            if hi < t1 {
+                t1 = hi
+            }
+        }
+    }
+    return t0 <= t1
+}
+
+function lumof(c: u32) -> f64 {
+    return 0.3 * ((c & 255) as f64) + 0.59 * (((c >> 8) & 255) as f64) + 0.11 * (((c >> 16) & 255) as f64)
+}
+
+function main() -> i32 {
+    if !wscInit() or !fx_open(5120, 2880) {
+        println("FAIL init")
+        return 1
+    }
+    wwSet(0, true)
+    let mut fails: i32 = 0
+    let cy: f64 = wtHeight(0.0, 0.0) + 2.0
+    rr_set_size(W, H)
+    rr_set_post(0, 0.0)
+    wscSetDetail(2.4, 6000.0, 130.0, 1000.0)
+    fx_light_from_hours(12.0)
+    wscBegin(0.0, cy, 0.0, 1.0, -0.12, 0.25, 62.0, 12.0, 300, 80)
+    rr_render()
+    fx_camera_set(0.0, cy, 0.0, 1.0, -0.12, 0.25)
+    fx_terrain_enable(true)
+    fx_terrain_warm(4000)
+    fx_set_shadows(true, 400.0)
+    fx_shadow_begin(0.0, cy, 0.0, 1.0, 0.25)
+    fx_shadow_box(14.0, 3.0 + wtHeight(14.0, 0.0), 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 4.0, 3.0, 0.15)
+    fx_light_clear()
+    let col: ptr<u32> = rr_color_ptr()
+    let dep: ptr<f32> = rr_depth_ptr()
+    let before: ptr<u32> = calloc((W * H) as i64, 4) as ptr<u32>
+    for i in 0 to W * H {
+        before[i] = col[i]
+    }
+    let mut results: array<f64, 8> = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let lx: f64 = fx_light_dir(0)
+    let ly: f64 = fx_light_dir(1)
+    let lz: f64 = fx_light_dir(2)
+    g_wy = wtHeight(14.0, 0.0)
+    for pass in 0 to 2 {
+        # pass 0 with the shadow pass, pass 1 without (the control)
+        for i in 0 to W * H {
+            col[i] = before[i]
+        }
+        fx_scene_prepare(false, 0.0, pass == 0, false)
+        fx_scene_run()
+        let mut inN: f64 = 0.0
+        let mut inLit: f64 = 0.0
+        let mut inSum: f64 = 0.0
+        let mut outN: f64 = 0.0
+        let mut outDark: f64 = 0.0
+        for y in H / 2 to H {
+            for x in 0 to W {
+                let d: f32 = dep[y * W + x]
+                if d <= 0.0 {
+                    continue
+                }
+                let z: f64 = 1.0 / (d as f64)
+                if z > 45.0 {
+                    continue
+                }
+                let vx: f64 = (((x as f64) + 0.5) - (W as f64) * 0.5) / fx_env(11)
+                let vy: f64 = -(((y as f64) + 0.5) - (H as f64) * 0.5) / fx_env(12)
+                let ex: f64 = z * (fx_env(6) + vx * fx_env(0) + vy * fx_env(3))
+                let ey: f64 = z * (fx_env(7) + vx * fx_env(1) + vy * fx_env(4))
+                let ez: f64 = z * (fx_env(8) + vx * fx_env(2) + vy * fx_env(5))
+                let gx: f64 = ex
+                let gz: f64 = ez
+                let gy: f64 = cy + ey
+                let gh: f64 = wtHeight(gx, gz)
+                if gy - gh > 0.12 or gy - gh < -0.12 {
+                    continue
+                }
+                if gx > 25.0 or gx < 2.0 {
+                    continue
+                }
+                # inside / outside with a margin of 0.5 m
+                let mut nin: i32 = 0
+                for k in 0 to 9 {
+                    let ox: f64 = if k % 3 == 0 { -0.5 } else { if k % 3 == 1 { 0.0 } else { 0.5 } }
+                    let oz: f64 = if k / 3 == 0 { -0.5 } else { if k / 3 == 1 { 0.0 } else { 0.5 } }
+                    if hit_wall(gx + ox, gy, gz + oz, lx, ly, lz) {
+                        nin = nin + 1
+                    }
+                }
+                let a: f64 = lumof(before[y * W + x])
+                let b: f64 = lumof(col[y * W + x])
+                if a < 6.0 {
+                    continue
+                }
+                let ratio: f64 = b / a
+                if nin == 9 {
+                    inN = inN + 1.0
+                    inSum = inSum + ratio
+                    if ratio > 0.85 {
+                        inLit = inLit + 1.0
+                    }
+                } elif nin == 0 {
+                    outN = outN + 1.0
+                    if ratio < 0.94 {
+                        outDark = outDark + 1.0
+                    }
+                }
+            }
+        }
+        results[pass * 4] = inN
+        results[pass * 4 + 1] = inLit
+        results[pass * 4 + 2] = outN
+        results[pass * 4 + 3] = outDark
+        printf("pass %d: pixels inside the shadow %.0f (still lit %.0f, mean ratio %.3f), outside %.0f (darkened %.0f)\n", pass, inN, inLit, inSum / (inN + 1.0), outN, outDark)
+    }
+    if results[0] < 300.0 or results[2] < 3000.0 {
+        println("FAIL too few pixels to judge")
+        fails = fails + 1
+    }
+    if results[1] > results[0] * 0.03 {
+        println("FAIL acne or light leaking: lit pixels inside the shadow")
+        fails = fails + 1
+    }
+    if results[3] > results[2] * 0.012 {
+        println("FAIL false shadow outside the geometric shadow")
+        fails = fails + 1
+    }
+    # the control without the shadow pass must show the failure that the checks look for
+    if results[5] < results[4] * 0.9 {
+        println("FAIL the control did not fail, the check cannot see a missing shadow")
+        fails = fails + 1
+    }
+    # the car shadow under the car, through the frame sequence
+    let c: ptr<FxConfig> = fx_config_new()
+    let fi: ptr<FxIn> = fx_in_new()
+    fi.px = 120.0
+    fi.pz = 0.0
+    fi.py = wtHeight(120.0, 0.0) + 0.55
+    fi.hours = 12.0
+    fi.speed = 0.0
+    c.cam = 0
+    fx_frame_begin(c, fi)
+    let gy: f64 = wtHeight(120.0, 0.0) + 0.02
+    let under: f64 = fx_shadow_query(120.0, gy, 0.0, 0.0, 1.0, 0.0)
+    let aside: f64 = fx_shadow_query(120.0, gy, 6.0, 0.0, 1.0, 0.0)
+    let ahead: f64 = fx_shadow_query(128.0, gy, 0.0, 0.0, 1.0, 0.0)
+    println("lit fraction under the car, 6 m aside, 8 m ahead:")
+    println(under)
+    println(aside)
+    println(ahead)
+    if under > 0.25 or aside < 0.97 or ahead < 0.97 {
+        println("FAIL the car shadow is not under the car")
+        fails = fails + 1
+    }
+    let mut sx: f64 = 0.0
+    let mut sz: f64 = 0.0
+    let mut sn: f64 = 0.0
+    for i in 0 to 61 {
+        for j in 0 to 61 {
+            let x: f64 = 120.0 + ((i as f64) - 30.0) * 0.2
+            let z: f64 = ((j as f64) - 30.0) * 0.2
+            if fx_shadow_query(x, wtHeight(x, z) + 0.02, z, 0.0, 1.0, 0.0) < 0.5 {
+                sx = sx + x
+                sz = sz + z
+                sn = sn + 1.0
+            }
+        }
+    }
+    let cx: f64 = sx / sn - 120.0
+    let cz: f64 = sz / sn
+    let hl: f64 = sqrt(lx * lx + lz * lz)
+    println("shadow centre offset from the car (x, z) and the direction away from the light:")
+    println(cx)
+    println(cz)
+    println(0.0 - lx / hl)
+    println(0.0 - lz / hl)
+    if sn < 40.0 or sqrt(cx * cx + cz * cz) > 1.8 or (cx * (0.0 - lx / hl) + cz * (0.0 - lz / hl)) < 0.0 {
+        println("FAIL the shadow centre is not under the car, shifted away from the light")
+        fails = fails + 1
+    }
+    if fails == 0 {
+        println("PASS fx_test_shadowpix")
+        return 0
+    }
+    return 1
+}

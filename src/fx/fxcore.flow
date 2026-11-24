@@ -1,0 +1,3017 @@
+# @module fx.fxcore
+# Realism effects, part 1: configuration, frame inputs, light, cast shadows, the lights list, wet roads
+# and the per-pixel scene pass. docs/realism-fx.md describes every algorithm and parameter.
+#
+# The passes work on the image after rr_render and before rr_resolve. They read the depth buffer
+# (1 / z per pixel, see rr_depth_ptr) and rebuild the position of each pixel in the camera frame, so
+# they need no extra geometry pass. Work is split into bands of rows over the render threads. Every
+# pixel is written by one thread only, so the result does not depend on the thread count.
+#
+# Shadows. Two cascades of an orthographic shadow map hold the casters near the camera (the car, trees,
+# rocks, posts, houses): 30 m wide at 768 x 768 and 256 m wide at 1024 x 1024. A third term holds the
+# terrain: a ring of cells of 8 m where each cell marches the height function toward the light and keeps
+# a soft lit fraction. Receivers use a normal offset and a slope scaled depth bias, and a 3 x 3 PCF.
+#
+# Names carry an fx, fxc or fxs prefix.
+
+import "stdlib/concurrent.flow"
+import render.raster { rr_depth_ptr, rr_color_ptr, rr_fog_ptr, rr_fog_entries, rr_env_fx, rr_width, rr_height, rr_threads_used, rr_parallel_apply, rr_now_ms, rr_metal_haze, rr_metal_haze_ms }
+import world.terrain { wtHeight }
+import world.objects { woQuery }
+import world.road { wrNearest, wrHalfWidth, ROAD_ASPHALT }
+import world.weather { wwWetness, wwCloud }
+import world.interface { WorldSurface, world_surface_at }
+import world.surface { SURF_ASPHALT, SURF_GRAVEL, SURF_DIRT }
+
+extern {
+    function calloc(n: i64, size: i64) -> ptr<void>
+    function sqrtf(x: f32) -> f32
+    function floorf(x: f32) -> f32
+    function expf(x: f32) -> f32
+    function powf(x: f32, y: f32) -> f32
+    function flow_atomic_fetch_add_i32(ptr: ptr<i32>, val: i32, memorder: i32) -> i32
+}
+
+# ---- configuration and frame inputs -----------------------------------------------------------------
+
+export const FX_CAM_CHASE: i32 = 0
+export const FX_CAM_HOOD: i32 = 1
+export const FX_CAM_BUMPER: i32 = 2
+export const FX_CAM_COCKPIT: i32 = 3
+export const FX_CAM_ORBIT: i32 = 4
+
+export const FX_GRADE_NEUTRAL: i32 = 0
+export const FX_GRADE_WARM: i32 = 1
+export const FX_GRADE_COLD: i32 = 2
+
+export struct FxConfig {
+    master: i32,
+    shadows: i32,
+    particles: i32,
+    precip: i32,
+    wet: i32,
+    lights: i32,
+    headlights: i32,
+    auto_lights: i32,
+    fog_lights: i32,
+    indicator: i32,
+    mirrors: i32,
+    wipers: i32,
+    cam: i32,
+    shake: i32,
+    headbob: i32,
+    speed_fov: i32,
+    post: i32,
+    bloom: i32,
+    vignette: i32,
+    motion_blur: i32,
+    grain: i32,
+    flare: i32,
+    dirt_lens: i32,
+    auto_exposure: i32,
+    tone_map: i32,
+    grade: i32,
+    car_details: i32,
+    particle_cap: i32,
+    seed: i32,
+    fov_base: f64,
+    exposure_bias: f64,
+    bloom_strength: f64,
+    shadow_distance: f64
+}
+
+export function fx_config_default(c: ptr<FxConfig>) -> void {
+    c.master = 1
+    c.shadows = 1
+    c.particles = 1
+    c.precip = 1
+    c.wet = 1
+    c.lights = 1
+    c.headlights = 1
+    c.auto_lights = 1
+    c.fog_lights = 0
+    c.indicator = 0
+    c.mirrors = 1
+    c.wipers = 3
+    c.cam = FX_CAM_CHASE
+    c.shake = 1
+    c.headbob = 0
+    c.speed_fov = 1
+    c.post = 1
+    c.bloom = 1
+    c.vignette = 1
+    c.motion_blur = 0
+    c.grain = 0
+    c.flare = 1
+    c.dirt_lens = 1
+    c.auto_exposure = 1
+    c.tone_map = 1
+    c.grade = FX_GRADE_NEUTRAL
+    c.car_details = 61
+    c.particle_cap = 2600
+    c.seed = 12345
+    c.fov_base = 62.0
+    c.exposure_bias = 0.0
+    c.bloom_strength = 0.55
+    c.shadow_distance = 110.0
+}
+
+export function fx_config_new() -> ptr<FxConfig> {
+    let c: ptr<FxConfig> = calloc(1, sizeof<FxConfig>()) as ptr<FxConfig>
+    fx_config_default(c)
+    return c
+}
+
+# What the vehicle code gives the effects each frame. Positions are world metres, y up. The body axes
+# (f forward, r right, u up) are unit vectors in world coordinates. Wheel numbers are front left, front
+# right, rear left, rear right. hub is the wheel centre. slip is the slip power of the tyre in watts
+# (FricOut.slipPower or HvWheel.slipPower) and slipv the sliding speed in m/s.
+export struct FxIn {
+    dt: f64,
+    time: f64,
+    hours: f64,
+    px: f64, py: f64, pz: f64,
+    fx: f64, fy: f64, fz: f64,
+    rx: f64, ry: f64, rz: f64,
+    ux: f64, uy: f64, uz: f64,
+    vx: f64, vy: f64, vz: f64,
+    speed: f64,
+    steer: f64,
+    wheel_angle: f64,
+    throttle: f64,
+    brake: f64,
+    reverse: i32,
+    rpm: f64,
+    handbrake: f64,
+    surface: i32,
+    hub0x: f64, hub0y: f64, hub0z: f64,
+    hub1x: f64, hub1y: f64, hub1z: f64,
+    hub2x: f64, hub2y: f64, hub2z: f64,
+    hub3x: f64, hub3y: f64, hub3z: f64,
+    slip0: f64, slip1: f64, slip2: f64, slip3: f64,
+    slipv0: f64, slipv1: f64, slipv2: f64, slipv3: f64,
+    spin0: f64, spin1: f64, spin2: f64, spin3: f64,
+    travel0: f64, travel1: f64, travel2: f64, travel3: f64,
+    load0: f64, load1: f64, load2: f64, load3: f64,
+    disc0: f64, disc1: f64, disc2: f64, disc3: f64,
+    contact: i32,
+    cx: f64, cy: f64, cz: f64,
+    cnx: f64, cnz: f64,
+    impact_speed: f64,
+    roughness: f64,
+    wheel_radius: f64
+}
+
+export function fx_in_new() -> ptr<FxIn> {
+    let p: ptr<FxIn> = calloc(1, sizeof<FxIn>()) as ptr<FxIn>
+    p.dt = 0.0166667
+    p.hours = 12.0
+    p.fx = 1.0
+    p.uy = 1.0
+    p.rz = 1.0
+    p.wheel_radius = 0.31
+    return p
+}
+
+export function fx_in_slip(p: ptr<FxIn>, i: i32) -> f64 {
+    if i == 0 {
+        return p.slip0
+    }
+    if i == 1 {
+        return p.slip1
+    }
+    if i == 2 {
+        return p.slip2
+    }
+    return p.slip3
+}
+
+export function fx_in_slipv(p: ptr<FxIn>, i: i32) -> f64 {
+    if i == 0 {
+        return p.slipv0
+    }
+    if i == 1 {
+        return p.slipv1
+    }
+    if i == 2 {
+        return p.slipv2
+    }
+    return p.slipv3
+}
+
+export function fx_in_hub(p: ptr<FxIn>, i: i32, k: i32) -> f64 {
+    if i == 0 {
+        if k == 0 {
+            return p.hub0x
+        }
+        if k == 1 {
+            return p.hub0y
+        }
+        return p.hub0z
+    }
+    if i == 1 {
+        if k == 0 {
+            return p.hub1x
+        }
+        if k == 1 {
+            return p.hub1y
+        }
+        return p.hub1z
+    }
+    if i == 2 {
+        if k == 0 {
+            return p.hub2x
+        }
+        if k == 1 {
+            return p.hub2y
+        }
+        return p.hub2z
+    }
+    if k == 0 {
+        return p.hub3x
+    }
+    if k == 1 {
+        return p.hub3y
+    }
+    return p.hub3z
+}
+
+# ---- state ---------------------------------------------------------------------------------------------
+
+const SM0: i32 = 768
+const SM1: i32 = 1024
+const SM0_SPAN: f32 = 30.0
+const SM1_SPAN: f32 = 256.0
+# Near-map footprint around the camera: 10 m forward offset plus the 30 m square's half-diagonal.
+const SM0_CAM_RADIUS: f64 = 32.0
+# Caster tiles of the shadow maps: 4 x 4 texels each. fxs_tri marks the tiles it writes.
+const OCC_TEXELS: i32 = 4
+const OCC0_N: i32 = 192
+const OCC1_N: i32 = 256
+const TG_N: i32 = 128
+const TG_CELL: f64 = 8.0
+const LT_STRIDE: i32 = 16
+# Row arrays of the scene pass: 23 arrays of one image row per thread, and one set for direct callers.
+const ROW_ARRAYS: i32 = 23
+const ROW_SLOTS: i32 = 17
+const LT_MAX: i32 = 48
+
+let mut fxc_ready: bool = false
+let mut fxc_nth: i32 = 1
+let mut fxc_counter: ptr<i32> = null
+let mut fxc_env: ptr<f32> = null
+let mut fxc_snap: ptr<u32> = null
+let mut fxc_snapPx: i32 = 0
+# camera of the frame, in world coordinates
+let mut fxc_camx: f64 = 0.0
+let mut fxc_camy: f64 = 0.0
+let mut fxc_camz: f64 = 0.0
+let mut fxc_dirx: f64 = 1.0
+let mut fxc_diry: f64 = 0.0
+let mut fxc_dirz: f64 = 0.0
+# light
+let mut fxc_sunE: f64 = 0.8
+let mut fxc_sunx: f64 = 0.0
+let mut fxc_suny: f64 = 1.0
+let mut fxc_sunz: f64 = 0.0
+let mut fxc_lx: f32 = 0.0
+let mut fxc_ly: f32 = 1.0
+let mut fxc_lz: f32 = 0.0
+let mut fxc_isMoon: bool = false
+let mut fxc_moonK: f32 = 0.0
+let mut fxc_sunK: f32 = 1.0
+let mut fxc_override: bool = false
+let mut fxc_shadowsOn: bool = true
+let mut fxc_shadowFar: f32 = 110.0
+let mut fxc_lb: ptr<f32> = null
+# shadow maps
+let mut fxc_sm0: ptr<f32> = null
+let mut fxc_sm1: ptr<f32> = null
+let mut fxc_cas: ptr<f32> = null
+let mut fxc_casters: i32 = 0
+# Tiles a caster touched this frame, and the same grown by one tile for the receiver test.
+let mut fxc_occ0: ptr<u8> = null
+let mut fxc_occ1: ptr<u8> = null
+let mut fxc_occNear0: ptr<u8> = null
+let mut fxc_occNear1: ptr<u8> = null
+# Bounding box of the near tiles of each map in texels: u0, v0, u1, v1 for the near map, then the far map.
+# An empty map has u1 below u0.
+let mut fxc_occBox: ptr<f32> = null
+let mut fxc_objBuf: ptr<f32> = null
+# terrain shadow ring
+let mut fxc_tg: ptr<f32> = null
+let mut fxc_tgi: ptr<i32> = null
+let mut fxc_tgj: ptr<i32> = null
+let mut fxc_tgs: ptr<i32> = null
+let mut fxc_tgOrder: ptr<i32> = null
+let mut fxc_tgWork: ptr<i32> = null
+let mut fxc_tgN: i32 = 0
+let mut fxc_tgStamp: i32 = 1
+let mut fxc_tgAz: f64 = 0.0
+let mut fxc_tgEl: f64 = 0.0
+let mut fxc_tgBudget: i32 = 1800
+let mut fxc_tgDone: i32 = 0
+let mut fxc_terrainOn: bool = true
+# lights
+let mut fxc_lt: ptr<f32> = null
+let mut fxc_lr: ptr<i32> = null
+let mut fxc_lightRowCounts: ptr<u8> = null
+let mut fxc_lightRowList: ptr<u8> = null
+let mut fxc_lightRowListOn: bool = true
+let mut fxc_nlt: i32 = 0
+let mut fxc_nightK: f32 = 1.0
+# wet tiles
+let mut fxc_wetTiles: ptr<f32> = null
+# Per column tile indices and horizontal weight, so the pixel path has no division.
+let mut fxc_wetColI: ptr<i32> = null
+let mut fxc_wetColT: ptr<f32> = null
+let mut fxc_wetTW: i32 = 0
+let mut fxc_wetTH: i32 = 0
+let mut fxc_tile: i32 = 8
+let mut fxc_wetTileOverride: i32 = 0
+let mut fxc_wetOn: bool = false
+let mut fxc_puddleBias: f32 = 0.0
+# haze
+let mut fxc_haze: ptr<f32> = null
+let mut fxc_hazeActive: ptr<u8> = null
+let mut fxc_hazeCellRows: ptr<u8> = null
+let mut fxc_hazePixelRows: ptr<u8> = null
+let mut fxc_hazeRowSkipOn: bool = true
+let mut fxc_hazeW: i32 = 0
+let mut fxc_hazeH: i32 = 0
+let mut fxc_hazeOn: bool = false
+let mut fxc_hazeRho: f32 = 0.0
+let mut fxc_hazeGpuOn: bool = false
+let mut fxc_hazeGpuUsed: bool = false
+# toggles of the pass
+let mut fxc_doShadow: bool = true
+let mut fxc_doLights: bool = true
+let mut fxc_doWet: bool = true
+let mut fxc_ssrOn: bool = true
+let mut fxc_sceneNeeded: bool = true
+let mut fxc_snow: f32 = 0.0
+let mut fxc_ms: f64 = 0.0
+let mut fxc_msScenePrepare: f64 = 0.0
+let mut fxc_msSceneRun: f64 = 0.0
+let mut fxc_msWetTiles: f64 = 0.0
+let mut fxc_msHaze: f64 = 0.0
+let mut fxc_sceneBandH: i32 = 16
+let mut fxc_sunSpecOn: bool = true
+let mut fxc_rowBuf: ptr<f32> = null
+let mut fxc_rowStride: i32 = 0
+
+# ---- small helpers ----------------------------------------------------------------------------------
+
+function fxc_minf(a: f32, b: f32) -> f32 {
+    if a < b {
+        return a
+    }
+    return b
+}
+
+function fxc_maxf(a: f32, b: f32) -> f32 {
+    if a > b {
+        return a
+    }
+    return b
+}
+
+function fxc_clamp01(a: f32) -> f32 {
+    if a < 0.0 {
+        return 0.0
+    }
+    if a > 1.0 {
+        return 1.0
+    }
+    return a
+}
+
+function fxc_smooth(a: f32, b: f32, x: f32) -> f32 {
+    let mut t: f32 = (x - a) / (b - a)
+    if t < 0.0 {
+        t = 0.0
+    }
+    if t > 1.0 {
+        t = 1.0
+    }
+    return t * t * (3.0 - 2.0 * t)
+}
+
+function fxc_hash(i: i32, j: i32, s: i32) -> f32 {
+    let mut h: u32 = (i as u32) * 374761393 + (j as u32) * 668265263 + (s as u32) * 1274126177
+    h = (h ^ (h >> 13)) * 1103515245
+    h = h ^ (h >> 16)
+    h = h * 2246822519
+    h = h ^ (h >> 15)
+    return ((h & 16777215) as f32) / 16777216.0
+}
+
+# value noise in [0, 1)
+function fxc_vnoise(x: f32, z: f32, s: i32) -> f32 {
+    let fx: f32 = floorf(x)
+    let fz: f32 = floorf(z)
+    let ix: i32 = fx as i32
+    let iz: i32 = fz as i32
+    let tx: f32 = x - fx
+    let tz: f32 = z - fz
+    let u: f32 = tx * tx * (3.0 - 2.0 * tx)
+    let v: f32 = tz * tz * (3.0 - 2.0 * tz)
+    let a: f32 = fxc_hash(ix, iz, s)
+    let b: f32 = fxc_hash(ix + 1, iz, s)
+    let c: f32 = fxc_hash(ix, iz + 1, s)
+    let d: f32 = fxc_hash(ix + 1, iz + 1, s)
+    return (a + (b - a) * u) + ((c + (d - c) * u) - (a + (b - a) * u)) * v
+}
+
+export function fx_hash01(i: i32, j: i32, s: i32) -> f64 {
+    return fxc_hash(i, j, s) as f64
+}
+
+export function fx_ms_scene() -> f64 {
+    return fxc_ms
+}
+
+# ---- thread helpers -------------------------------------------------------------------------------------
+
+struct FxcWorker {
+    id: i32
+}
+
+let mut fxc_workers: ptr<FxcWorker> = null
+let mut fxc_threads: ptr<Thread> = null
+
+export function fx_threads() -> i32 {
+    return fxc_nth
+}
+
+# Runs f on every render thread. f(arg) takes its share of work from fx_next.
+export function fx_run(f: ptr<i8>) -> void {
+    let nt: i32 = rr_threads_used()
+    fxc_nth = nt
+    if rr_parallel_apply(f, &fxc_workers[0] as ptr<i8>, 4, nt) {
+        return
+    }
+    for t in 0 to nt {
+        fxc_threads[t] = thread_spawn(f, &fxc_workers[t] as ptr<i8>)
+    }
+    for t in 0 to nt {
+        let r: i32 = thread_join(&fxc_threads[t])
+    }
+}
+
+export function fx_counter_reset(k: i32) -> void {
+    fxc_counter[k] = 0
+}
+
+# The next work item of counter k (0 to 15).
+export function fx_next(k: i32) -> i32 {
+    return flow_atomic_fetch_add_i32(&fxc_counter[k], 1, 5)
+}
+
+# ---- init --------------------------------------------------------------------------------------------------
+
+export function fx_init(maxW: i32, maxH: i32) -> bool {
+    if fxc_ready {
+        return true
+    }
+    fxc_counter = calloc(64, 4) as ptr<i32>
+    fxc_env = calloc(64, 4) as ptr<f32>
+    fxc_lb = calloc(16, 4) as ptr<f32>
+    fxc_workers = calloc(16, 8) as ptr<FxcWorker>
+    fxc_threads = calloc(16, 16) as ptr<Thread>
+    for i in 0 to 16 {
+        fxc_workers[i] = FxcWorker { id: i }
+    }
+    fxc_sm0 = calloc((SM0 * SM0) as i64, 4) as ptr<f32>
+    fxc_sm1 = calloc((SM1 * SM1) as i64, 4) as ptr<f32>
+    fxc_cas = calloc(32, 4) as ptr<f32>
+    fxc_occ0 = calloc((OCC0_N * OCC0_N) as i64, 1) as ptr<u8>
+    fxc_occ1 = calloc((OCC1_N * OCC1_N) as i64, 1) as ptr<u8>
+    fxc_occNear0 = calloc((OCC0_N * OCC0_N) as i64, 1) as ptr<u8>
+    fxc_occNear1 = calloc((OCC1_N * OCC1_N) as i64, 1) as ptr<u8>
+    fxc_occBox = calloc(8, 4) as ptr<f32>
+    fxc_objBuf = calloc(2200 * 8, 4) as ptr<f32>
+    fxc_tg = calloc((TG_N * TG_N) as i64, 4) as ptr<f32>
+    fxc_tgi = calloc((TG_N * TG_N) as i64, 4) as ptr<i32>
+    fxc_tgj = calloc((TG_N * TG_N) as i64, 4) as ptr<i32>
+    fxc_tgs = calloc((TG_N * TG_N) as i64, 4) as ptr<i32>
+    fxc_tgOrder = calloc((TG_N * TG_N) as i64, 4) as ptr<i32>
+    fxc_tgWork = calloc(8192, 4) as ptr<i32>
+    fxc_lt = calloc((LT_MAX * LT_STRIDE) as i64, 4) as ptr<f32>
+    fxc_lr = calloc((LT_MAX * 4) as i64, 4) as ptr<i32>
+    fxc_rowStride = maxW + 8
+    fxc_rowBuf = calloc((ROW_SLOTS * ROW_ARRAYS) as i64 * (fxc_rowStride as i64), 4) as ptr<f32>
+    fxc_lightRowCounts = calloc(maxH as i64, 1) as ptr<u8>
+    fxc_lightRowList = calloc((maxH * LT_MAX) as i64, 1) as ptr<u8>
+    let px: i64 = (maxW as i64) * (maxH as i64)
+    fxc_snap = calloc(px, 4) as ptr<u32>
+    fxc_snapPx = maxW * maxH
+    fxc_wetTiles = calloc(((maxW / 4 + 4) * (maxH / 4 + 4) * 2) as i64, 4) as ptr<f32>
+    fxc_wetColI = calloc(((maxW + 4) * 2) as i64, 4) as ptr<i32>
+    fxc_wetColT = calloc((maxW + 4) as i64, 4) as ptr<f32>
+    fxc_haze = calloc(((maxW / 4 + 4) * (maxH / 4 + 4) * 3) as i64, 4) as ptr<f32>
+    fxc_hazeActive = calloc((maxW / 4 + 4) as i64 * (maxH / 4 + 4) as i64, 1) as ptr<u8>
+    fxc_hazeCellRows = calloc((maxH / 4 + 4) as i64, 1) as ptr<u8>
+    fxc_hazePixelRows = calloc(maxH as i64, 1) as ptr<u8>
+    for i in 0 to TG_N * TG_N {
+        fxc_tgi[i] = -999999
+        fxc_tgj[i] = -999999
+        fxc_tg[i] = 1.0
+    }
+    fxc_tgBuildOrder()
+    if fxc_rowBuf == null {
+        return false
+    }
+    if fxc_occ0 == null or fxc_occ1 == null or fxc_occNear0 == null or fxc_occNear1 == null {
+        return false
+    }
+    if fxc_sm0 == null or fxc_sm1 == null or fxc_tg == null or fxc_snap == null or fxc_haze == null or fxc_hazeActive == null or fxc_hazeCellRows == null or fxc_hazePixelRows == null or fxc_lightRowCounts == null or fxc_lightRowList == null or fxc_wetColI == null or fxc_wetColT == null {
+        return false
+    }
+    fxs_clear(fxc_sm0, SM0 * SM0)
+    fxs_clear(fxc_sm1, SM1 * SM1)
+    fxc_ready = true
+    return true
+}
+
+# Cell offsets from the camera cell, nearest rings first.
+function fxc_tgBuildOrder() -> void {
+    let h: i32 = TG_N / 2
+    let mut n: i32 = 0
+    for ring in 0 to h {
+        for dj in -ring to ring + 1 {
+            for di in -ring to ring + 1 {
+                let ai: i32 = if di < 0 { 0 - di } else { di }
+                let aj: i32 = if dj < 0 { 0 - dj } else { dj }
+                let m: i32 = if ai > aj { ai } else { aj }
+                if m == ring {
+                    fxc_tgOrder[n] = (dj + h) * TG_N + (di + h)
+                    n = n + 1
+                }
+            }
+        }
+    }
+    fxc_tgN = n
+}
+
+export function fx_ready() -> bool {
+    return fxc_ready
+}
+
+# ---- light of the frame ---------------------------------------------------------------------------------
+
+# Sun elevation sine for an hour, as world.scene computes it (latitude 52 degrees, declination 10).
+function fxc_elev(hours: f64) -> f64 {
+    let h: f64 = (hours - 12.0) * 0.2617993877991494
+    let lat: f64 = 0.9075712110370514
+    let dec: f64 = 0.17453292519943295
+    return sin(lat) * sin(dec) + cos(lat) * cos(dec) * cos(h)
+}
+
+# Sets the light of the frame from the hour of the day. By day the light is the sun. Below the horizon
+# it is a full moon opposite the sun, with a fifth of the sun's elevation scale and a faint blue colour.
+# The elevation is kept above 6 degrees for the shadow map so that shadows stay finite.
+export function fx_light_from_hours(hours: f64) -> void {
+    if fxc_override {
+        return
+    }
+    let e: f64 = fxc_elev(hours)
+    let h: f64 = (hours - 12.0) * 0.2617993877991494
+    let ce: f64 = sqrt(1.0 - e * e)
+    fxc_sunE = e
+    fxc_sunx = sin(h) * ce
+    fxc_suny = e
+    fxc_sunz = -cos(h) * ce
+    let cloud: f64 = wwCloud()
+    fxc_sunK = (fxc_clampd(e * 3.2 + 0.1, 0.0, 1.0) * (1.0 - 0.82 * cloud)) as f32
+    let mut lx: f64 = fxc_sunx
+    let mut ly: f64 = fxc_suny
+    let mut lz: f64 = fxc_sunz
+    fxc_isMoon = false
+    fxc_moonK = 0.0
+    if e < -0.01 {
+        fxc_isMoon = true
+        lx = -fxc_sunx
+        ly = -fxc_suny
+        lz = -fxc_sunz
+        fxc_moonK = (fxc_clampd((-e - 0.02) * 8.0, 0.0, 1.0) * (1.0 - 0.8 * cloud)) as f32
+    }
+    fxc_setLight(lx, ly, lz)
+}
+
+function fxc_clampd(a: f64, lo: f64, hi: f64) -> f64 {
+    if a < lo {
+        return lo
+    }
+    if a > hi {
+        return hi
+    }
+    return a
+}
+
+# Normalises and stores the light direction (pointing toward the light) and its shadow basis. The
+# direction is lifted to at least 6 degrees of elevation.
+function fxc_setLight(lx0: f64, ly0: f64, lz0: f64) -> void {
+    let mut lx: f64 = lx0
+    let mut ly: f64 = ly0
+    let mut lz: f64 = lz0
+    let hl: f64 = sqrt(lx * lx + lz * lz)
+    let minTan: f64 = 0.1051
+    if hl < 1.0e-6 {
+        lx = 1.0e-6
+        lz = 0.0
+    }
+    let hl2: f64 = sqrt(lx * lx + lz * lz)
+    if ly < minTan * hl2 {
+        ly = minTan * hl2
+    }
+    let l: f64 = sqrt(lx * lx + ly * ly + lz * lz)
+    lx = lx / l
+    ly = ly / l
+    lz = lz / l
+    fxc_lx = lx as f32
+    fxc_ly = ly as f32
+    fxc_lz = lz as f32
+    # right = normalize(up x L), up2 = L x right
+    let mut rx: f64 = ly * 0.0 - lz * 1.0
+    let mut rz: f64 = lx * 1.0 - ly * 0.0
+    let mut ry: f64 = lz * 0.0 - lx * 0.0
+    let rl: f64 = sqrt(rx * rx + ry * ry + rz * rz)
+    rx = rx / rl
+    ry = ry / rl
+    rz = rz / rl
+    let ux: f64 = ly * rz - lz * ry
+    let uy: f64 = lz * rx - lx * rz
+    let uz: f64 = lx * ry - ly * rx
+    fxc_lb[0] = rx as f32
+    fxc_lb[1] = ry as f32
+    fxc_lb[2] = rz as f32
+    fxc_lb[3] = ux as f32
+    fxc_lb[4] = uy as f32
+    fxc_lb[5] = uz as f32
+}
+
+# Test hook: fixes the light direction (toward the light) and strength, and switches the hour formula off.
+export function fx_light_override(on: bool, elevRad: f64, azRad: f64) -> void {
+    fxc_override = on
+    if on {
+        let ce: f64 = cos(elevRad)
+        fxc_sunE = sin(elevRad)
+        fxc_sunx = ce * cos(azRad)
+        fxc_suny = sin(elevRad)
+        fxc_sunz = ce * sin(azRad)
+        fxc_sunK = 1.0
+        fxc_isMoon = false
+        fxc_moonK = 0.0
+        fxc_setLight(fxc_sunx, fxc_suny, fxc_sunz)
+    }
+}
+
+export function fx_sun_elevation() -> f64 {
+    return fxc_sunE
+}
+
+export function fx_light_dir(k: i32) -> f64 {
+    if k == 0 {
+        return fxc_lx as f64
+    }
+    if k == 1 {
+        return fxc_ly as f64
+    }
+    return fxc_lz as f64
+}
+
+export function fx_light_is_moon() -> bool {
+    return fxc_isMoon
+}
+
+export function fx_sun_dir(k: i32) -> f64 {
+    if k == 0 {
+        return fxc_sunx
+    }
+    if k == 1 {
+        return fxc_suny
+    }
+    return fxc_sunz
+}
+
+# ---- shadow map rasteriser -------------------------------------------------------------------------------
+
+function fxs_clear(m: ptr<f32>, n: i32) -> void {
+    for i in 0 to n {
+        m[i] = -1.0e9
+    }
+}
+
+# Empties the tiles the last frame's casters touched and leaves the rest of the map alone. The map is
+# empty outside those tiles already, so this gives the same map as fxs_clear over all of it.
+# Most tiles are empty. Eight of them are one 64 bit word, and an empty word is passed in one test.
+# The tile counts per row are multiples of eight.
+function fxs_clearTouched(m: ptr<f32>, n: i32, occ: ptr<u8>, tn: i32) -> void {
+    let words: ptr<u64> = occ as ptr<u64>
+    for k in 0 to tn * tn / 8 {
+        if words[k] == 0 {
+            continue
+        }
+        for t in k * 8 to k * 8 + 8 {
+            if occ[t] != 0 {
+                occ[t] = 0
+                let tj: i32 = t / tn
+                let ti: i32 = t - tj * tn
+                for y in tj * OCC_TEXELS to tj * OCC_TEXELS + OCC_TEXELS {
+                    let row: i32 = y * n + ti * OCC_TEXELS
+                    for x in 0 to OCC_TEXELS {
+                        m[row + x] = -1.0e9
+                    }
+                }
+            }
+        }
+    }
+}
+
+# near[t] is 1 when tile t or one of its eight neighbours holds a caster. A receiver reads texels at most
+# two away from its own (the normal offset is 1.1 texels and the filter adds one), so a clear near tile
+# means the lookup would return lit.
+function fxs_growTiles(occ: ptr<u8>, near: ptr<u8>, tn: i32, box: ptr<f32>) -> void {
+    for i in 0 to tn * tn {
+        near[i] = 0
+    }
+    let mut bi0: i32 = tn
+    let mut bj0: i32 = tn
+    let mut bi1: i32 = -1
+    let mut bj1: i32 = -1
+    let words: ptr<u64> = occ as ptr<u64>
+    for k in 0 to tn * tn / 8 {
+        if words[k] == 0 {
+            continue
+        }
+        for t in k * 8 to k * 8 + 8 {
+            if occ[t] != 0 {
+                let tj: i32 = t / tn
+                let ti: i32 = t - tj * tn
+                let j0: i32 = if tj > 0 { tj - 1 } else { 0 }
+                let j1: i32 = if tj < tn - 1 { tj + 1 } else { tn - 1 }
+                let i0: i32 = if ti > 0 { ti - 1 } else { 0 }
+                let i1: i32 = if ti < tn - 1 { ti + 1 } else { tn - 1 }
+                for j in j0 to j1 + 1 {
+                    for i in i0 to i1 + 1 {
+                        near[j * tn + i] = 1
+                    }
+                }
+                if i0 < bi0 { bi0 = i0 }
+                if j0 < bj0 { bj0 = j0 }
+                if i1 > bi1 { bi1 = i1 }
+                if j1 > bj1 { bj1 = j1 }
+            }
+        }
+    }
+    box[0] = (bi0 * OCC_TEXELS) as f32
+    box[1] = (bj0 * OCC_TEXELS) as f32
+    box[2] = ((bi1 + 1) * OCC_TEXELS) as f32
+    box[3] = ((bj1 + 1) * OCC_TEXELS) as f32
+}
+
+# Fills the cascade parameters for the frame. The map is centred on the point cx, cz (world), snapped
+# to its texels in the light frame so that it does not shimmer when the camera moves.
+function fxs_place(c: i32, span: f32, n: i32, cx: f64, cy: f64, cz: f64) -> void {
+    let texel: f64 = (span as f64) / (n as f64)
+    let ur: f64 = cx * (fxc_lb[0] as f64) + cy * (fxc_lb[1] as f64) + cz * (fxc_lb[2] as f64)
+    let vr: f64 = cx * (fxc_lb[3] as f64) + cy * (fxc_lb[4] as f64) + cz * (fxc_lb[5] as f64)
+    let su: f64 = floor(ur / texel + 0.5) * texel
+    let sv: f64 = floor(vr / texel + 0.5) * texel
+    # u of an eye-relative point p is p . right + (cam . right - su)
+    let camu: f64 = fxc_camx * (fxc_lb[0] as f64) + fxc_camy * (fxc_lb[1] as f64) + fxc_camz * (fxc_lb[2] as f64)
+    let camv: f64 = fxc_camx * (fxc_lb[3] as f64) + fxc_camy * (fxc_lb[4] as f64) + fxc_camz * (fxc_lb[5] as f64)
+    let o: i32 = c * 8
+    fxc_cas[o] = span
+    fxc_cas[o + 1] = texel as f32
+    fxc_cas[o + 2] = (camu - su) as f32
+    fxc_cas[o + 3] = (camv - sv) as f32
+    fxc_cas[o + 4] = (1.0 / texel) as f32
+    fxc_cas[o + 5] = n as f32
+}
+
+# One triangle of eye-relative points into cascade c, keeping the largest light depth per texel.
+function fxs_tri(c: i32, ax: f32, ay: f32, az: f32, bx: f32, by: f32, bz: f32, cx: f32, cy: f32, cz: f32) -> void {
+    let o: i32 = c * 8
+    let n: i32 = fxc_cas[o + 5] as i32
+    let inv: f32 = fxc_cas[o + 4]
+    let ou: f32 = fxc_cas[o + 2]
+    let ov: f32 = fxc_cas[o + 3]
+    let half: f32 = (n as f32) * 0.5
+    let rx: f32 = fxc_lb[0]
+    let ry: f32 = fxc_lb[1]
+    let rz: f32 = fxc_lb[2]
+    let ux: f32 = fxc_lb[3]
+    let uy: f32 = fxc_lb[4]
+    let uz: f32 = fxc_lb[5]
+    let u0: f32 = (ax * rx + ay * ry + az * rz + ou) * inv + half
+    let v0: f32 = (ax * ux + ay * uy + az * uz + ov) * inv + half
+    let d0: f32 = ax * fxc_lx + ay * fxc_ly + az * fxc_lz
+    let u1: f32 = (bx * rx + by * ry + bz * rz + ou) * inv + half
+    let v1: f32 = (bx * ux + by * uy + bz * uz + ov) * inv + half
+    let d1: f32 = bx * fxc_lx + by * fxc_ly + bz * fxc_lz
+    let u2: f32 = (cx * rx + cy * ry + cz * rz + ou) * inv + half
+    let v2: f32 = (cx * ux + cy * uy + cz * uz + ov) * inv + half
+    let d2: f32 = cx * fxc_lx + cy * fxc_ly + cz * fxc_lz
+    let nf: f32 = n as f32
+    let mnu: f32 = fxc_minf(u0, fxc_minf(u1, u2))
+    let mxu: f32 = fxc_maxf(u0, fxc_maxf(u1, u2))
+    let mnv: f32 = fxc_minf(v0, fxc_minf(v1, v2))
+    let mxv: f32 = fxc_maxf(v0, fxc_maxf(v1, v2))
+    if mxu < 0.0 or mnu > nf or mxv < 0.0 or mnv > nf {
+        return
+    }
+    let area: f32 = (u1 - u0) * (v2 - v0) - (v1 - v0) * (u2 - u0)
+    if area > -1.0e-9 and area < 1.0e-9 {
+        return
+    }
+    let ia: f32 = 1.0 / area
+    let mut xs: i32 = floorf(mnu - 0.5) as i32
+    let mut xe: i32 = floorf(mxu + 0.5) as i32
+    let mut ys: i32 = floorf(mnv - 0.5) as i32
+    let mut ye: i32 = floorf(mxv + 0.5) as i32
+    if xs < 0 {
+        xs = 0
+    }
+    if ys < 0 {
+        ys = 0
+    }
+    if xe > n - 1 {
+        xe = n - 1
+    }
+    if ye > n - 1 {
+        ye = n - 1
+    }
+    if xs > xe or ys > ye {
+        return
+    }
+    let m: ptr<f32> = if c == 0 { fxc_sm0 } else { fxc_sm1 }
+    let occ: ptr<u8> = if c == 0 { fxc_occ0 } else { fxc_occ1 }
+    let tn: i32 = if c == 0 { OCC0_N } else { OCC1_N }
+    let mut y: i32 = ys
+    while y <= ye {
+        let pv: f32 = (y as f32) + 0.5
+        let tileRow: i32 = (y / OCC_TEXELS) * tn
+        let mut x: i32 = xs
+        while x <= xe {
+            let pu: f32 = (x as f32) + 0.5
+            let w0: f32 = ((u1 - pu) * (v2 - pv) - (v1 - pv) * (u2 - pu)) * ia
+            let w1: f32 = ((u2 - pu) * (v0 - pv) - (v2 - pv) * (u0 - pu)) * ia
+            let w2: f32 = 1.0 - w0 - w1
+            if w0 >= -0.02 and w1 >= -0.02 and w2 >= -0.02 {
+                let d: f32 = w0 * d0 + w1 * d1 + w2 * d2
+                let k: i32 = y * n + x
+                if d > m[k] {
+                    m[k] = d
+                    occ[tileRow + x / OCC_TEXELS] = 1
+                }
+            }
+            x = x + 1
+        }
+        y = y + 1
+    }
+}
+
+# A quad as two triangles.
+function fxs_quad(c: i32, p: ptr<f32>) -> void {
+    fxs_tri(c, p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8])
+    fxs_tri(c, p[0], p[1], p[2], p[6], p[7], p[8], p[9], p[10], p[11])
+}
+
+# A box of centre (x, y, z) world, axes a (3 floats each, unit), half sizes h, into overlapping cascades.
+# Half sizes are widened to the texel of the finest cascade so that thin objects still cast.
+function fxs_box(x: f64, y: f64, z: f64, ax: f64, ay: f64, az: f64, bx: f64, by: f64, bz: f64, cx: f64, cy: f64, cz: f64, ha: f32, hb: f32, hc: f32) -> void {
+    let ex: f32 = (x - fxc_camx) as f32
+    let ey: f32 = (y - fxc_camy) as f32
+    let ez: f32 = (z - fxc_camz) as f32
+    let mut hha: f32 = ha
+    let mut hhb: f32 = hb
+    let mut hhc: f32 = hc
+    let wmin: f32 = fxc_cas[1] * 0.7
+    if hha < wmin {
+        hha = wmin
+    }
+    if hhb < wmin {
+        hhb = wmin
+    }
+    if hhc < wmin {
+        hhc = wmin
+    }
+    let cdx: f64 = x - fxc_camx
+    let cdy: f64 = y - fxc_camy
+    let cdz: f64 = z - fxc_camz
+    let boxRadius: f64 = sqrt((hha as f64) * (hha as f64) + (hhb as f64) * (hhb as f64) + (hhc as f64) * (hhc as f64))
+    let nearLimit: f64 = SM0_CAM_RADIUS + boxRadius
+    let nearVisible: bool = cdx * cdx + cdy * cdy + cdz * cdz <= nearLimit * nearLimit
+    let mut q: array<f32, 24> = []
+    for k in 0 to 8 {
+        let sa: f32 = if (k & 1) != 0 { hha } else { -hha }
+        let sb: f32 = if (k & 2) != 0 { hhb } else { -hhb }
+        let sc: f32 = if (k & 4) != 0 { hhc } else { -hhc }
+        q[k * 3] = ex + (ax as f32) * sa + (bx as f32) * sb + (cx as f32) * sc
+        q[k * 3 + 1] = ey + (ay as f32) * sa + (by as f32) * sb + (cy as f32) * sc
+        q[k * 3 + 2] = ez + (az as f32) * sa + (bz as f32) * sb + (cz as f32) * sc
+    }
+    # Faces: -a, +a, -b, +b, -c, +c as vertex index quads.
+    for face in 0 to 6 {
+            let mut i0: i32 = 0
+            let mut i1: i32 = 0
+            let mut i2: i32 = 0
+            let mut i3: i32 = 0
+            if face == 0 {
+                i0 = 0
+                i1 = 2
+                i2 = 6
+                i3 = 4
+            } elif face == 1 {
+                i0 = 1
+                i1 = 3
+                i2 = 7
+                i3 = 5
+            } elif face == 2 {
+                i0 = 0
+                i1 = 1
+                i2 = 5
+                i3 = 4
+            } elif face == 3 {
+                i0 = 2
+                i1 = 3
+                i2 = 7
+                i3 = 6
+            } elif face == 4 {
+                i0 = 0
+                i1 = 1
+                i2 = 3
+                i3 = 2
+            } else {
+                i0 = 4
+                i1 = 5
+                i2 = 7
+                i3 = 6
+            }
+            if nearVisible {
+                fxs_tri(0, q[i0 * 3], q[i0 * 3 + 1], q[i0 * 3 + 2], q[i1 * 3], q[i1 * 3 + 1], q[i1 * 3 + 2], q[i2 * 3], q[i2 * 3 + 1], q[i2 * 3 + 2])
+                fxs_tri(0, q[i0 * 3], q[i0 * 3 + 1], q[i0 * 3 + 2], q[i2 * 3], q[i2 * 3 + 1], q[i2 * 3 + 2], q[i3 * 3], q[i3 * 3 + 1], q[i3 * 3 + 2])
+            }
+            fxs_tri(1, q[i0 * 3], q[i0 * 3 + 1], q[i0 * 3 + 2], q[i1 * 3], q[i1 * 3 + 1], q[i1 * 3 + 2], q[i2 * 3], q[i2 * 3 + 1], q[i2 * 3 + 2])
+            fxs_tri(1, q[i0 * 3], q[i0 * 3 + 1], q[i0 * 3 + 2], q[i2 * 3], q[i2 * 3 + 1], q[i2 * 3 + 2], q[i3 * 3], q[i3 * 3 + 1], q[i3 * 3 + 2])
+    }
+    fxc_casters = fxc_casters + 1
+}
+
+# A cone from a base ring at height h0 with radius r0 to a ring at h1 with radius r1 (r1 = 0 closes it),
+# about the vertical axis through (x, z), n sides.
+function fxs_cone(x: f64, y0: f64, z: f64, h0: f64, r0: f64, h1: f64, r1: f64, n: i32, rot: f64) -> void {
+    let bx: f32 = (x - fxc_camx) as f32
+    let bz: f32 = (z - fxc_camz) as f32
+    let ya: f32 = (y0 + h0 - fxc_camy) as f32
+    let yb: f32 = (y0 + h1 - fxc_camy) as f32
+    let maxRadius: f64 = if r0 > r1 { r0 } else { r1 }
+    let halfHeight: f64 = (h1 - h0) * 0.5
+    let centerY: f64 = y0 + (h0 + h1) * 0.5
+    let coneRadius: f64 = sqrt(maxRadius * maxRadius + halfHeight * halfHeight)
+    let cdx: f64 = x - fxc_camx
+    let cdy: f64 = centerY - fxc_camy
+    let cdz: f64 = z - fxc_camz
+    let nearLimit: f64 = SM0_CAM_RADIUS + coneRadius
+    let nearVisible: bool = cdx * cdx + cdy * cdy + cdz * cdz <= nearLimit * nearLimit
+    for k in 0 to n {
+            let a0: f64 = rot + 6.283185307179586 * (k as f64) / (n as f64)
+            let a1: f64 = rot + 6.283185307179586 * ((k + 1) as f64) / (n as f64)
+            let ax: f32 = bx + (r0 * cos(a0)) as f32
+            let az: f32 = bz + (r0 * sin(a0)) as f32
+            let cx: f32 = bx + (r0 * cos(a1)) as f32
+            let cz: f32 = bz + (r0 * sin(a1)) as f32
+            let dx: f32 = bx + (r1 * cos(a0)) as f32
+            let dz: f32 = bz + (r1 * sin(a0)) as f32
+            let ex: f32 = bx + (r1 * cos(a1)) as f32
+            let ez: f32 = bz + (r1 * sin(a1)) as f32
+            if nearVisible {
+                fxs_tri(0, ax, ya, az, cx, ya, cz, dx, yb, dz)
+            }
+            fxs_tri(1, ax, ya, az, cx, ya, cz, dx, yb, dz)
+            if r1 > 0.0 {
+                if nearVisible {
+                    fxs_tri(0, cx, ya, cz, ex, yb, ez, dx, yb, dz)
+                }
+                fxs_tri(1, cx, ya, cz, ex, yb, ez, dx, yb, dz)
+            }
+    }
+    fxc_casters = fxc_casters + 1
+}
+
+# ---- building the shadow maps ---------------------------------------------------------------------------
+
+# Starts the shadow maps for the frame around a camera at (camx, camy, camz) looking along (dx, dz) in the
+# horizontal plane. The caller then adds casters (fx_shadow_box, fx_shadow_cone, fx_shadow_world) and the
+# maps are ready for fx_shadow_query and the scene pass.
+# The camera of the frame in world coordinates and its viewing direction. The render passes need it before
+# the renderer state is read.
+export function fx_camera_set(x: f64, y: f64, z: f64, dx: f64, dy: f64, dz: f64) -> void {
+    fxc_camx = x
+    fxc_camy = y
+    fxc_camz = z
+    fxc_dirx = dx
+    fxc_diry = dy
+    fxc_dirz = dz
+}
+
+export function fx_shadow_begin(camx: f64, camy: f64, camz: f64, dx: f64, dz: f64) -> void {
+    fxc_camx = camx
+    fxc_camy = camy
+    fxc_camz = camz
+    fxc_dirx = dx
+    fxc_dirz = dz
+    let hl: f64 = sqrt(dx * dx + dz * dz)
+    let mut fx: f64 = 1.0
+    let mut fz: f64 = 0.0
+    if hl > 1.0e-6 {
+        fx = dx / hl
+        fz = dz / hl
+    }
+    fxs_place(0, SM0_SPAN, SM0, camx + fx * 10.0, camy, camz + fz * 10.0)
+    fxs_place(1, SM1_SPAN, SM1, camx + fx * 70.0, camy, camz + fz * 70.0)
+    fxs_clearTouched(fxc_sm0, SM0, fxc_occ0, OCC0_N)
+    fxs_clearTouched(fxc_sm1, SM1, fxc_occ1, OCC1_N)
+    fxc_casters = 0
+}
+
+export function fx_shadow_box(x: f64, y: f64, z: f64, ax: f64, ay: f64, az: f64, bx: f64, by: f64, bz: f64, cx: f64, cy: f64, cz: f64, ha: f64, hb: f64, hc: f64) -> void {
+    fxs_box(x, y, z, ax, ay, az, bx, by, bz, cx, cy, cz, ha as f32, hb as f32, hc as f32)
+}
+
+# A vertical cone or frustum: base at (x, y, z) with radius r0, top at height h with radius r1.
+export function fx_shadow_cone(x: f64, y: f64, z: f64, r0: f64, h: f64, r1: f64) -> void {
+    fxs_cone(x, y, z, 0.0, r0, h, r1, 8, 0.0)
+}
+
+export function fx_shadow_caster_count() -> i32 {
+    return fxc_casters
+}
+
+# Adds the trees, rocks, posts and houses within radius r of the camera, from world.objects.
+export function fx_shadow_world(r: f64, maxGen: i32) -> i32 {
+    let n: i32 = woQuery(fxc_camx, fxc_camz, r, fxc_objBuf, 2200, maxGen)
+    for i in 0 to n {
+        let o: i32 = i * 8
+        let kind: i32 = fxc_objBuf[o] as i32
+        let x: f64 = fxc_objBuf[o + 1] as f64
+        let y: f64 = fxc_objBuf[o + 2] as f64
+        let z: f64 = fxc_objBuf[o + 3] as f64
+        let yaw: f64 = fxc_objBuf[o + 4] as f64
+        let sx: f64 = fxc_objBuf[o + 5] as f64
+        let sy: f64 = fxc_objBuf[o + 6] as f64
+        let sz: f64 = fxc_objBuf[o + 7] as f64
+        if kind == 0 {
+            fxs_cone(x, y, z, 1.1 * sy, 1.9 * sx, 8.0 * sy, 0.0, 8, 0.0)
+        } elif kind == 1 {
+            fxs_cone(x, y, z, 2.4 * sy, 0.0, 4.3 * sy, 2.9 * sx, 8, 0.0)
+            fxs_cone(x, y, z, 4.3 * sy, 2.9 * sx, 6.0 * sy, 2.5 * sx, 8, 0.0)
+            fxs_cone(x, y, z, 6.0 * sy, 2.5 * sx, 7.5 * sy, 0.0, 8, 0.0)
+        } elif kind == 2 {
+            fxs_cone(x, y, z, 0.0, 1.05 * sx, 0.95 * sy, 0.3 * sx, 8, 0.0)
+        } elif kind == 3 {
+            fx_shadow_box(x, y + 0.55, z, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.06, 0.55, 0.06)
+        } else {
+            let c: f64 = cos(yaw)
+            let s: f64 = sin(yaw)
+            # walls to 0.6 of the height, a hip roof to the full height
+            fx_shadow_box(x, y + 0.3 * sy, z, c, 0.0, -s, 0.0, 1.0, 0.0, s, 0.0, c, 0.5 * sx, 0.3 * sy, 0.5 * sz)
+            fx_shadow_box(x, y + 0.7 * sy, z, c, 0.0, -s, 0.0, 1.0, 0.0, s, 0.0, c, 0.42 * sx, 0.1 * sy, 0.42 * sz)
+        }
+    }
+    return n
+}
+
+# ---- terrain shadow ring ---------------------------------------------------------------------------------
+
+# The lit fraction at a terrain cell centre: a march along the light direction over the height function,
+# with steps that grow by 22 percent. The excess of the terrain over the ray, scaled by a penumbra width
+# that grows with distance, gives the soft edge.
+function fxc_tgCell(cx: f64, cz: f64) -> f32 {
+    let lx: f64 = fxc_lx as f64
+    let ly: f64 = fxc_ly as f64
+    let lz: f64 = fxc_lz as f64
+    let hl: f64 = sqrt(lx * lx + lz * lz)
+    let dx: f64 = lx / hl
+    let dz: f64 = lz / hl
+    let tanE: f64 = ly / hl
+    let h0: f64 = wtHeight(cx, cz) + 0.6
+    let mut t: f64 = 5.0
+    let mut m: f64 = -1.0
+    while t < 1800.0 {
+        let hh: f64 = wtHeight(cx + dx * t, cz + dz * t)
+        let ex: f64 = hh - (h0 + t * tanE)
+        let q: f64 = ex / (0.03 * t + 1.5)
+        if q > m {
+            m = q
+        }
+        if h0 + t * tanE > 1500.0 {
+            break
+        }
+        t = t * 1.22
+    }
+    let mut s: f64 = 0.5 - m
+    if s < 0.0 {
+        s = 0.0
+    }
+    if s > 1.0 {
+        s = 1.0
+    }
+    return s as f32
+}
+
+function fxc_tgWorker(arg: ptr<i8>) -> void {
+    let n: i32 = fxc_counter[8]
+    let stamp: i32 = fxc_tgStamp
+    while true {
+        let k: i32 = fx_next(7)
+        if k >= n {
+            break
+        }
+        let slot: i32 = fxc_tgWork[k]
+        let ix: i32 = fxc_tgWork[4096 + k]
+        let iz: i32 = fxc_tgWork[6144 + k]
+        let v: f32 = fxc_tgCell(((ix as f64) + 0.5) * TG_CELL, ((iz as f64) + 0.5) * TG_CELL)
+        fxc_tg[slot] = v
+        fxc_tgi[slot] = ix
+        fxc_tgj[slot] = iz
+        fxc_tgs[slot] = stamp
+    }
+}
+
+# Brings the ring up to date: up to budget stale cells, nearest first. Returns the number computed. A light
+# that moved by more than a third of a degree makes every cell stale, and they are refreshed over the
+# next frames while the old values keep being used.
+export function fx_terrain_update(budget: i32) -> i32 {
+    if !fxc_terrainOn {
+        fxc_tgDone = 0
+        return 0
+    }
+    let az: f64 = atan2(fxc_lz as f64, fxc_lx as f64)
+    let el: f64 = atan2(fxc_ly as f64, sqrt((fxc_lx as f64) * (fxc_lx as f64) + (fxc_lz as f64) * (fxc_lz as f64)))
+    let mut daz: f64 = az - fxc_tgAz
+    if daz > 3.141592653589793 {
+        daz = daz - 6.283185307179586
+    }
+    if daz < -3.141592653589793 {
+        daz = daz + 6.283185307179586
+    }
+    let del: f64 = el - fxc_tgEl
+    let adz: f64 = if daz < 0.0 { 0.0 - daz } else { daz }
+    let ade: f64 = if del < 0.0 { 0.0 - del } else { del }
+    if adz > 0.006 or ade > 0.004 {
+        fxc_tgAz = az
+        fxc_tgEl = el
+        fxc_tgStamp = fxc_tgStamp + 1
+    }
+    let cix: i32 = floor(fxc_camx / TG_CELL) as i32
+    let ciz: i32 = floor(fxc_camz / TG_CELL) as i32
+    let h: i32 = TG_N / 2
+    let mut n: i32 = 0
+    let mut k: i32 = 0
+    let cap: i32 = if budget > 2000 { 2000 } else { budget }
+    while k < fxc_tgN and n < cap {
+        let o: i32 = fxc_tgOrder[k]
+        let oj: i32 = o / TG_N - h
+        let oi: i32 = o - (oj + h) * TG_N - h
+        let ix: i32 = cix + oi
+        let iz: i32 = ciz + oj
+        let mut ri: i32 = ix % TG_N
+        if ri < 0 {
+            ri = ri + TG_N
+        }
+        let mut rj: i32 = iz % TG_N
+        if rj < 0 {
+            rj = rj + TG_N
+        }
+        let slot: i32 = rj * TG_N + ri
+        if fxc_tgi[slot] != ix or fxc_tgj[slot] != iz or fxc_tgs[slot] != fxc_tgStamp {
+            fxc_tgWork[n] = slot
+            fxc_tgWork[4096 + n] = ix
+            fxc_tgWork[6144 + n] = iz
+            n = n + 1
+        }
+        k = k + 1
+    }
+    if n > 0 {
+        fxc_counter[8] = n
+        fx_counter_reset(7)
+        fx_run(fxc_tgWorker as ptr<i8>)
+    }
+    fxc_tgDone = n
+    return n
+}
+
+export function fx_terrain_enable(on: bool) -> void {
+    fxc_terrainOn = on
+}
+
+# Marks every cell stale and refreshes the nearest ones at once (used at start and after a jump).
+export function fx_terrain_warm(cells: i32) -> void {
+    fxc_tgStamp = fxc_tgStamp + 1
+    let mut left: i32 = cells
+    while left > 0 {
+        let b: i32 = if left > 2000 { 2000 } else { left }
+        let n: i32 = fx_terrain_update(b)
+        if n == 0 {
+            break
+        }
+        left = left - n
+    }
+}
+
+function fxc_tgLookup(wx: f32, wz: f32) -> f32 {
+    let gx: f32 = wx / (TG_CELL as f32) - 0.5
+    let gz: f32 = wz / (TG_CELL as f32) - 0.5
+    let fx0: f32 = floorf(gx)
+    let fz0: f32 = floorf(gz)
+    let tx: f32 = gx - fx0
+    let tz: f32 = gz - fz0
+    let i0: i32 = fx0 as i32
+    let j0: i32 = fz0 as i32
+    let mut acc: f32 = 0.0
+    let mut wsum: f32 = 0.0
+    for q in 0 to 4 {
+        let di: i32 = q & 1
+        let dj: i32 = q >> 1
+        let ix: i32 = i0 + di
+        let iz: i32 = j0 + dj
+        let mut ri: i32 = ix % TG_N
+        if ri < 0 {
+            ri = ri + TG_N
+        }
+        let mut rj: i32 = iz % TG_N
+        if rj < 0 {
+            rj = rj + TG_N
+        }
+        let slot: i32 = rj * TG_N + ri
+        let wt: f32 = (if di == 0 { 1.0 - tx } else { tx }) * (if dj == 0 { 1.0 - tz } else { tz })
+        if fxc_tgi[slot] == ix and fxc_tgj[slot] == iz {
+            acc = acc + wt * fxc_tg[slot]
+            wsum = wsum + wt
+        }
+    }
+    if wsum < 0.001 {
+        return 1.0
+    }
+    return acc / wsum + (1.0 - wsum) * 0.0
+}
+
+# ---- shadow lookup ------------------------------------------------------------------------------------------
+
+# The lit fraction of a point (eye-relative ex, ey, ez; surface normal nx, ny, nz; distance z from the camera
+# plane). 1 is fully lit.
+function fxc_shadowAt(ex: f32, ey: f32, ez: f32, nx: f32, ny: f32, nz: f32, z: f32) -> f32 {
+    let mut lit: f32 = 1.0
+    let ndl: f32 = nx * fxc_lx + ny * fxc_ly + nz * fxc_lz
+    if fxc_terrainOn {
+        let tf: f32 = fxc_smooth(0.62, 0.92, z / (0.5 * (TG_N as f32) * (TG_CELL as f32)))
+        if tf < 1.0 {
+            let t: f32 = fxc_tgLookup((ex as f64 + fxc_camx) as f32, (ez as f64 + fxc_camz) as f32)
+            lit = 1.0 - (1.0 - t) * (1.0 - tf)
+        }
+    }
+    if z >= fxc_shadowFar {
+        return lit
+    }
+    if ndl <= 0.0 {
+        return lit
+    }
+    let sinT: f32 = sqrtf(fxc_maxf(0.0, 1.0 - ndl * ndl))
+    let tanT: f32 = sinT / fxc_maxf(ndl, 0.15)
+    let mut best: f32 = 1.0
+    let mut wsel: f32 = 0.0
+    for c in 0 to 2 {
+        let o: i32 = c * 8
+        let texel: f32 = fxc_cas[o + 1]
+        let n: i32 = fxc_cas[o + 5] as i32
+        let half: f32 = (n as f32) * 0.5
+        let inv: f32 = fxc_cas[o + 4]
+        let off: f32 = texel * 1.1 * sinT
+        let px: f32 = ex + nx * off
+        let py: f32 = ey + ny * off
+        let pz: f32 = ez + nz * off
+        let u: f32 = (px * fxc_lb[0] + py * fxc_lb[1] + pz * fxc_lb[2] + fxc_cas[o + 2]) * inv + half
+        let v: f32 = (px * fxc_lb[3] + py * fxc_lb[4] + pz * fxc_lb[5] + fxc_cas[o + 3]) * inv + half
+        let d: f32 = px * fxc_lx + py * fxc_ly + pz * fxc_lz
+        if u < 3.0 or v < 3.0 or u > (n as f32) - 3.0 or v > (n as f32) - 3.0 {
+            continue
+        }
+        let m: ptr<f32> = if c == 0 { fxc_sm0 } else { fxc_sm1 }
+        let bias: f32 = texel * (0.5 + 1.0 * fxc_minf(tanT, 3.0)) + 0.01
+        let uu: f32 = u - 0.5
+        let vv: f32 = v - 0.5
+        let ui: i32 = floorf(uu) as i32
+        let vi: i32 = floorf(vv) as i32
+        let lim: f32 = d + bias
+        let mut occ: f32 = 0.0
+        # Bilinear four-tap PCF keeps a soft moving edge with a quarter of the depth reads.
+        let fu: f32 = uu - (ui as f32)
+        let fv: f32 = vv - (vi as f32)
+        let c00: f32 = if m[vi * n + ui] > lim { 1.0 } else { 0.0 }
+        let c10: f32 = if m[vi * n + ui + 1] > lim { 1.0 } else { 0.0 }
+        let c01: f32 = if m[(vi + 1) * n + ui] > lim { 1.0 } else { 0.0 }
+        let c11: f32 = if m[(vi + 1) * n + ui + 1] > lim { 1.0 } else { 0.0 }
+        occ = (c00 * (1.0 - fu) + c10 * fu) * (1.0 - fv) + (c01 * (1.0 - fu) + c11 * fu) * fv
+        let mut edge: f32 = fxc_minf(fxc_minf(u, (n as f32) - u), fxc_minf(v, (n as f32) - v))
+        edge = fxc_clamp01((edge - 3.0) / (0.08 * (n as f32)))
+        if c == 0 {
+            best = 1.0 - occ
+            wsel = edge
+            if edge >= 1.0 {
+                break
+            }
+        } else {
+            let o1: f32 = 1.0 - occ
+            if wsel > 0.0 {
+                best = o1 + (best - o1) * wsel
+            } else {
+                best = o1
+            }
+            wsel = 1.0
+        }
+    }
+    let df: f32 = fxc_smooth(0.62 * fxc_shadowFar, fxc_shadowFar, z)
+    let obj: f32 = 1.0 - (1.0 - best) * (1.0 - df)
+    return fxc_minf(lit, obj)
+}
+
+# The lit fraction at a world point with a surface normal, 1 for lit and 0 for shadow. Works after
+# fx_shadow_begin and the casters, with no scene drawn.
+export function fx_shadow_query(x: f64, y: f64, z: f64, nx: f64, ny: f64, nz: f64) -> f64 {
+    let ex: f32 = (x - fxc_camx) as f32
+    let ey: f32 = (y - fxc_camy) as f32
+    let ez: f32 = (z - fxc_camz) as f32
+    let zz: f32 = ex * (fxc_dirx as f32) + ez * (fxc_dirz as f32)
+    return fxc_shadowAt(ex, ey, ez, nx as f32, ny as f32, nz as f32, fxc_maxf(0.0, zz)) as f64
+}
+
+# ---- lights list ----------------------------------------------------------------------------------------------
+
+export function fx_light_clear() -> void {
+    fxc_nlt = 0
+}
+
+export function fx_light_count() -> i32 {
+    return fxc_nlt
+}
+
+# A light. kind 0 is a point light, 1 a spot light with its axis (dx, dy, dz) and the cosines of the outer and
+# inner cone angles. Position is in world metres. rgb is the intensity in candela like units: the light on
+# a surface facing it at distance d is I / (d^2 + core^2). range cuts the light off. spec 1 lets the light
+# make streaks on wet ground. dayk is the share of the light that stays on in daylight, 0 for a headlight
+# and 1 for a brake light. core is the distance in metres inside which the light stops growing.
+export function fx_light_add(kind: i32, x: f64, y: f64, z: f64, dx: f64, dy: f64, dz: f64, cosOuter: f64, cosInner: f64, r: f64, g: f64, b: f64, range: f64, spec: i32, dayk: f64, core: f64) -> void {
+    if fxc_nlt >= LT_MAX {
+        return
+    }
+    let o: i32 = fxc_nlt * LT_STRIDE
+    let l: f64 = sqrt(dx * dx + dy * dy + dz * dz) + 1.0e-12
+    fxc_lt[o] = kind as f32
+    fxc_lt[o + 1] = (x - fxc_camx) as f32
+    fxc_lt[o + 2] = (y - fxc_camy) as f32
+    fxc_lt[o + 3] = (z - fxc_camz) as f32
+    fxc_lt[o + 4] = (dx / l) as f32
+    fxc_lt[o + 5] = (dy / l) as f32
+    fxc_lt[o + 6] = (dz / l) as f32
+    fxc_lt[o + 7] = cosOuter as f32
+    fxc_lt[o + 8] = cosInner as f32
+    fxc_lt[o + 9] = r as f32
+    fxc_lt[o + 10] = g as f32
+    fxc_lt[o + 11] = b as f32
+    fxc_lt[o + 12] = range as f32
+    fxc_lt[o + 13] = spec as f32
+    fxc_lt[o + 14] = dayk as f32
+    fxc_lt[o + 15] = (core * core) as f32
+    fxc_nlt = fxc_nlt + 1
+}
+
+# Night factor 0 (day) to 1 (dark) from the sun elevation of the frame's hour and the cloud, used to scale lights that are
+# off in daylight.
+function fxc_nightFactor() -> f32 {
+    let e: f32 = (fxc_sunE * (1.0 - 0.45 * wwCloud())) as f32
+    return 1.0 - fxc_smooth(-0.07, 0.26, e)
+}
+
+export function fx_night_factor() -> f64 {
+    return fxc_nightFactor() as f64
+}
+
+# ---- wet ground ----------------------------------------------------------------------------------------------
+
+# Standing water in [0, 1] at a world point: a value noise that grows with the wetness, favoured where the
+# height function is lower than its surroundings. Zero on a dry day.
+export function fx_puddle(x: f64, z: f64) -> f64 {
+    let w: f64 = wwWetness()
+    if w < 0.05 {
+        return 0.0
+    }
+    let n: f32 = fxc_vnoise((x * 0.21) as f32, (z * 0.21) as f32, 5) * 0.65 + fxc_vnoise((x * 0.67) as f32, (z * 0.67) as f32, 9) * 0.35
+    let thr0: f64 = 0.80 - 0.34 * w
+    # The height term below lies in [-0.15, 0.3]. Where the noise is that far from the threshold the
+    # answer is 0 or 1 already, and the five terrain samples are not needed.
+    if (n as f64) + 0.3 <= thr0 {
+        return 0.0
+    }
+    if (n as f64) - 0.15 - thr0 > 0.1001 {
+        return 1.0
+    }
+    let h: f64 = wtHeight(x, z)
+    let hm: f64 = 0.25 * (wtHeight(x + 2.5, z) + wtHeight(x - 2.5, z) + wtHeight(x, z + 2.5) + wtHeight(x, z - 2.5))
+    let mut low: f64 = (hm - h) * 25.0
+    if low < -0.15 {
+        low = -0.15
+    }
+    if low > 0.3 {
+        low = 0.3
+    }
+    let p: f64 = (n as f64) + low
+    let thr: f64 = 0.80 - 0.34 * w
+    let mut t: f64 = (p - thr) / 0.10
+    if t < 0.0 {
+        t = 0.0
+    }
+    if t > 1.0 {
+        t = 1.0
+    }
+    return t * t * (3.0 - 2.0 * t)
+}
+
+# The grip scale at a world point: the world surface table with the standing water taken off. Puddles on a
+# wet road remove up to 30 percent of the grip of the asphalt (hydroplaning) and 15 percent on a loose road.
+export function fx_grip_at(x: f64, z: f64) -> f64 {
+    let s: WorldSurface = world_surface_at(x, z)
+    let p: f64 = fx_puddle(x, z)
+    if s.id == SURF_ASPHALT {
+        return s.frictionScale * (1.0 - 0.30 * p)
+    }
+    if s.id == SURF_GRAVEL or s.id == SURF_DIRT {
+        return s.frictionScale * (1.0 - 0.15 * p)
+    }
+    return s.frictionScale
+}
+
+# Road and puddle mask of the tiles of the image, two floats per tile: road coverage 0..1 (asphalt, with an
+# edge fade of 0.4 m) and puddle 0..1. Tiles whose centre is sky, steep or beyond 220 m get 0.
+function fxc_wetTilesBand(ty0: i32, ty1: i32) -> void {
+    let w: i32 = rr_width()
+    let h: i32 = rr_height()
+    let depth: ptr<f32> = rr_depth_ptr()
+    let tile: i32 = fxc_tile
+    let cx: f32 = (w as f32) * 0.5
+    let cy: f32 = (h as f32) * 0.5
+    let invx: f32 = 1.0 / fxc_env[11]
+    let invy: f32 = 1.0 / fxc_env[12]
+    let mut buf: array<f64, 8> = []
+    let rp: ptr<f64> = buf
+    for ty in ty0 to ty1 {
+        for tx in 0 to fxc_wetTW {
+            let px: i32 = tx * tile + tile / 2
+            let py: i32 = ty * tile + tile / 2
+            let o: i32 = (ty * fxc_wetTW + tx) * 2
+            fxc_wetTiles[o] = 0.0
+            fxc_wetTiles[o + 1] = 0.0
+            if px >= w or py >= h {
+                continue
+            }
+            let d: f32 = depth[py * w + px]
+            if d <= 0.0 {
+                continue
+            }
+            let z: f32 = 1.0 / d
+            if z > 220.0 {
+                continue
+            }
+            let vx: f32 = ((px as f32) + 0.5 - cx) * invx
+            let vy: f32 = -((py as f32) + 0.5 - cy) * invy
+            let ex: f32 = z * (fxc_env[6] + vx * fxc_env[0] + vy * fxc_env[3])
+            let ez: f32 = z * (fxc_env[8] + vx * fxc_env[2] + vy * fxc_env[5])
+            let wx: f64 = (ex as f64) + fxc_camx
+            let wz: f64 = (ez as f64) + fxc_camz
+            if wrNearest(wx, wz, 10.0, rp) {
+                let kind: i32 = rp[4] as i32
+                let hw: f64 = wrHalfWidth(kind)
+                let lat: f64 = if rp[0] < 0.0 { -rp[0] } else { rp[0] }
+                let mut cov: f64 = (hw + 0.2 - lat) / 0.4
+                if cov < 0.0 {
+                    cov = 0.0
+                }
+                if cov > 1.0 {
+                    cov = 1.0
+                }
+                if cov <= 0.0 {
+                    fxc_wetTiles[o] = 0.0
+                    fxc_wetTiles[o + 1] = 0.0
+                } elif kind == ROAD_ASPHALT {
+                    fxc_wetTiles[o] = cov as f32
+                    fxc_wetTiles[o + 1] = fx_puddle(wx, wz) as f32
+                } else {
+                    fxc_wetTiles[o] = (cov * 0.35) as f32
+                    fxc_wetTiles[o + 1] = (fx_puddle(wx, wz) * 0.5) as f32
+                }
+            }
+        }
+    }
+}
+
+function fxc_wetTilesWorker(arg: ptr<i8>) -> void {
+    while true {
+        let r: i32 = fx_next(6)
+        # One tile row per task: the road fills a few rows and the sky rows are empty, so wider tasks
+        # leave most threads idle.
+        if r >= fxc_wetTH {
+            break
+        }
+        fxc_wetTilesBand(r, r + 1)
+    }
+}
+
+# Bilinear sample of the wet tile maps at pixel (x, y): out[0] road, out[1] puddle.
+# Tile indices and weights of one column. The tile size is a run-time value, so working them out
+# per pixel would put two integer divisions and two moduli on the pixel path. The grid changes
+# with the frame, so the table is rebuilt with it.
+function fxc_wetColumns(w: i32) -> void {
+    let half: i32 = fxc_tile / 2
+    let tile: f32 = fxc_tile as f32
+    let tw: i32 = fxc_wetTW
+    for x in 0 to w {
+        let mut i0: i32 = if x < half { -1 } else { (x - half) / fxc_tile }
+        let mut i1: i32 = i0 + 1
+        if i0 < 0 {
+            i0 = 0
+        }
+        if i1 >= tw {
+            i1 = tw - 1
+        }
+        if i0 >= tw {
+            i0 = tw - 1
+        }
+        fxc_wetColI[x * 2] = i0
+        fxc_wetColI[x * 2 + 1] = i1
+        fxc_wetColT[x] = (((x + half) % fxc_tile) as f32 + 0.5) / tile
+    }
+}
+
+function fxc_wetRowPair(y: i32, out: ptr<i32>) -> void {
+    let half: i32 = fxc_tile / 2
+    let mut j0: i32 = if y < half { -1 } else { (y - half) / fxc_tile }
+    let mut j1: i32 = j0 + 1
+    if j0 < 0 {
+        j0 = 0
+    }
+    if j1 >= fxc_wetTH {
+        j1 = fxc_wetTH - 1
+    }
+    if j0 >= fxc_wetTH {
+        j0 = fxc_wetTH - 1
+    }
+    out[0] = j0
+    out[1] = j1
+}
+
+function fxc_wetRowT(y: i32) -> f32 {
+    let half: i32 = fxc_tile / 2
+    return (((y + half) % fxc_tile) as f32 + 0.5) / (fxc_tile as f32)
+}
+
+function fxc_wetSample(x: i32, j0: i32, j1: i32, ty: f32, out: ptr<f32>) -> void {
+    let tw: i32 = fxc_wetTW
+    let i0: i32 = fxc_wetColI[x * 2]
+    let i1: i32 = fxc_wetColI[x * 2 + 1]
+    let tx: f32 = fxc_wetColT[x]
+    let o00: i32 = (j0 * tw + i0) * 2
+    let o10: i32 = (j0 * tw + i1) * 2
+    let o01: i32 = (j1 * tw + i0) * 2
+    let o11: i32 = (j1 * tw + i1) * 2
+    let a: f32 = fxc_wetTiles[o00]
+    let b: f32 = fxc_wetTiles[o10]
+    let c: f32 = fxc_wetTiles[o01]
+    let d: f32 = fxc_wetTiles[o11]
+    # Dry neighborhoods need no puddle-channel reads or interpolation.
+    if a <= 0.0 and b <= 0.0 and c <= 0.0 and d <= 0.0 {
+        out[0] = 0.0
+        out[1] = 0.0
+        return
+    }
+    let topRoad: f32 = a + (b - a) * tx
+    let lowerRoad: f32 = c + (d - c) * tx
+    out[0] = topRoad + (lowerRoad - topRoad) * ty
+    let pa: f32 = fxc_wetTiles[o00 + 1]
+    let pb: f32 = fxc_wetTiles[o10 + 1]
+    let pc: f32 = fxc_wetTiles[o01 + 1]
+    let pd: f32 = fxc_wetTiles[o11 + 1]
+    let topPuddle: f32 = pa + (pb - pa) * tx
+    let lowerPuddle: f32 = pc + (pd - pc) * tx
+    out[1] = topPuddle + (lowerPuddle - topPuddle) * ty
+}
+
+# ---- haze cones ---------------------------------------------------------------------------------------------------
+
+# Quarter resolution inscatter of the spot lights through fog, rain or snow: eight samples along each view ray
+# inside every cone. out gets three floats per cell.
+function fxc_hazeBand(gy0: i32, gy1: i32) -> void {
+    let w: i32 = rr_width()
+    let h: i32 = rr_height()
+    let depth: ptr<f32> = rr_depth_ptr()
+    let cx: f32 = (w as f32) * 0.5
+    let cy: f32 = (h as f32) * 0.5
+    let invx: f32 = 1.0 / fxc_env[11]
+    let invy: f32 = 1.0 / fxc_env[12]
+    let rho: f32 = fxc_hazeRho
+    for gy in gy0 to gy1 {
+        let py: i32 = gy * 4 + 2
+        let mut rowHasHazeLight: bool = false
+        for li in 0 to fxc_nlt {
+            let lo: i32 = li * LT_STRIDE
+            let q: i32 = li * 4
+            if fxc_lt[lo] > 0.5 and py >= fxc_lr[q + 1] and py <= fxc_lr[q + 3] {
+                rowHasHazeLight = true
+            }
+        }
+        if !rowHasHazeLight {
+            for gx in 0 to fxc_hazeW {
+                let o: i32 = (gy * fxc_hazeW + gx) * 3
+                fxc_hazeActive[gy * fxc_hazeW + gx] = 0
+                fxc_haze[o] = 0.0
+                fxc_haze[o + 1] = 0.0
+                fxc_haze[o + 2] = 0.0
+            }
+            continue
+        }
+        for gx in 0 to fxc_hazeW {
+            let px: i32 = gx * 4 + 2
+            let o: i32 = (gy * fxc_hazeW + gx) * 3
+            fxc_hazeActive[gy * fxc_hazeW + gx] = 0
+            fxc_haze[o] = 0.0
+            fxc_haze[o + 1] = 0.0
+            fxc_haze[o + 2] = 0.0
+            if px >= w or py >= h {
+                continue
+            }
+            let mut cellHasHazeLight: bool = false
+            for li in 0 to fxc_nlt {
+                let q: i32 = li * 4
+                if fxc_lt[li * LT_STRIDE] > 0.5 and px >= fxc_lr[q] and px <= fxc_lr[q + 2] {
+                    cellHasHazeLight = true
+                }
+            }
+            if !cellHasHazeLight {
+                continue
+            }
+            let d: f32 = depth[py * w + px]
+            let mut zmax: f32 = 90.0
+            if d > 0.0 {
+                zmax = fxc_minf(1.0 / d, 90.0)
+            }
+            let vx: f32 = ((px as f32) + 0.5 - cx) * invx
+            let vy: f32 = -((py as f32) + 0.5 - cy) * invy
+            let dx: f32 = fxc_env[6] + vx * fxc_env[0] + vy * fxc_env[3]
+            let dy: f32 = fxc_env[7] + vx * fxc_env[1] + vy * fxc_env[4]
+            let dz: f32 = fxc_env[8] + vx * fxc_env[2] + vy * fxc_env[5]
+            let il: f32 = 1.0 / sqrtf(dx * dx + dy * dy + dz * dz)
+            let rx: f32 = dx * il
+            let ry: f32 = dy * il
+            let rz: f32 = dz * il
+            let tmax: f32 = fxc_minf(zmax / fxc_maxf(fxc_env[6] * rx + fxc_env[7] * ry + fxc_env[8] * rz, 0.2), 90.0)
+            let jit: f32 = (((px * 7 + py * 13) & 7) as f32) * 0.125
+            let mut ar: f32 = 0.0
+            let mut ag: f32 = 0.0
+            let mut ab: f32 = 0.0
+            for li in 0 to fxc_nlt {
+                let lo: i32 = li * LT_STRIDE
+                if fxc_lt[lo] < 0.5 {
+                    continue
+                }
+                let range: f32 = fxc_lt[lo + 12]
+                let range2: f32 = range * range
+                let ph: f32 = 0.55 + 0.45 * (rx * fxc_lt[lo + 4] + ry * fxc_lt[lo + 5] + rz * fxc_lt[lo + 6])
+                let mut s: i32 = 0
+                while s < 8 {
+                    let t: f32 = tmax * (((s as f32) + jit) * 0.125)
+                    let qx: f32 = rx * t - fxc_lt[lo + 1]
+                    let qy: f32 = ry * t - fxc_lt[lo + 2]
+                    let qz: f32 = rz * t - fxc_lt[lo + 3]
+                    let d2: f32 = qx * qx + qy * qy + qz * qz
+                    let along: f32 = qx * fxc_lt[lo + 4] + qy * fxc_lt[lo + 5] + qz * fxc_lt[lo + 6]
+                    let co: f32 = fxc_lt[lo + 7]
+                    # Outside the cone by a clear margin: no square root needed to tell.
+                    let outside: bool = co > 0.01 and (along <= 0.0 or along * along < co * co * d2 * 0.999)
+                    if d2 < range2 and !outside {
+                        let il2: f32 = 1.0 / sqrtf(d2 + 1.0e-6)
+                        let ca: f32 = along * il2
+                        if ca > co {
+                            let cone: f32 = fxc_smooth(fxc_lt[lo + 7], fxc_lt[lo + 8], ca)
+                            let e: f32 = cone * ph / (d2 + 30.0)
+                            ar = ar + e * fxc_lt[lo + 9]
+                            ag = ag + e * fxc_lt[lo + 10]
+                            ab = ab + e * fxc_lt[lo + 11]
+                        }
+                    }
+                    s = s + 1
+                }
+            }
+            let k: f32 = rho * tmax * 0.125 * 255.0 * 0.03
+            let hr: f32 = ar * k
+            let hg: f32 = ag * k
+            let hb: f32 = ab * k
+            fxc_haze[o] = hr / (1.0 + hr * 0.012)
+            fxc_haze[o + 1] = hg / (1.0 + hg * 0.012)
+            fxc_haze[o + 2] = hb / (1.0 + hb * 0.012)
+            if fxc_haze[o] > 0.0 or fxc_haze[o + 1] > 0.0 or fxc_haze[o + 2] > 0.0 {
+                fxc_hazeActive[gy * fxc_hazeW + gx] = 1
+            }
+        }
+    }
+}
+
+function fxc_hazeWorker(arg: ptr<i8>) -> void {
+    while true {
+        let r: i32 = fx_next(5)
+        let y0: i32 = r * 2
+        if y0 >= fxc_hazeH {
+            break
+        }
+        let mut y1: i32 = y0 + 2
+        if y1 > fxc_hazeH {
+            y1 = fxc_hazeH
+        }
+        fxc_hazeBand(y0, y1)
+    }
+}
+
+# Mark output rows whose bilinear haze samples can touch an active quarter-resolution cell.
+function fxc_hazeBuildRowMask(w: i32, h: i32) -> void {
+    for gy in 0 to fxc_hazeH {
+        let mut any: bool = false
+        for gx in 0 to fxc_hazeW {
+            if fxc_hazeActive[gy * fxc_hazeW + gx] != 0 {
+                any = true
+                break
+            }
+        }
+        fxc_hazeCellRows[gy] = if any { 1 } else { 0 }
+    }
+    for y in 0 to h {
+        let mut j0: i32 = if y < 2 { 0 } else { (y - 2) / 4 }
+        if j0 >= fxc_hazeH { j0 = fxc_hazeH - 1 }
+        let mut j1: i32 = j0 + 1
+        if j1 >= fxc_hazeH { j1 = fxc_hazeH - 1 }
+        fxc_hazePixelRows[y] = if fxc_hazeCellRows[j0] != 0 or fxc_hazeCellRows[j1] != 0 { 1 } else { 0 }
+    }
+}
+
+# ---- the scene pass -----------------------------------------------------------------------------------------------
+
+# Sky colour for a reflected direction, as the renderer paints it.
+function fxc_skyRefl(dx: f32, dy: f32, dz: f32, out: ptr<f32>) -> void {
+    let mut t: f32 = dy
+    if t < 0.0 {
+        t = 0.0
+    }
+    t = sqrtf(sqrtf(t))
+    let sd: f32 = dx * fxc_env[16] + dy * fxc_env[17] + dz * fxc_env[18]
+    let mut g: f32 = 0.0
+    if sd > 0.0 {
+        let s2: f32 = sd * sd
+        let s4: f32 = s2 * s2
+        let s8: f32 = s4 * s4
+        let s16: f32 = s8 * s8
+        g = (s16 * s16 * 0.35 + s8 * 0.12 * (1.0 - t)) * fxc_env[31]
+    }
+    out[0] = (fxc_env[28] + (fxc_env[25] - fxc_env[28]) * t + g * fxc_env[19]) * 255.0
+    out[1] = (fxc_env[29] + (fxc_env[26] - fxc_env[29]) * t + g * fxc_env[20]) * 255.0
+    out[2] = (fxc_env[30] + (fxc_env[27] - fxc_env[30]) * t + g * fxc_env[21]) * 255.0
+}
+
+# Bilinear sample of the quarter-resolution haze field, in display RGB units.
+function fxc_hazeSample(x: i32, y: i32, out: ptr<f32>) -> void {
+    # The quarter-resolution field repeats the same four x and y fractions.
+    # Integer indexing avoids two floorf calls and keeps the edge rules exact.
+    let mut i0: i32 = if x < 2 { -1 } else { (x - 2) / 4 }
+    let mut j0: i32 = if y < 2 { -1 } else { (y - 2) / 4 }
+    let tx: f32 = 0.125 + (((x + 2) & 3) as f32) * 0.25
+    let ty: f32 = 0.125 + (((y + 2) & 3) as f32) * 0.25
+    let mut i1: i32 = i0 + 1
+    let mut j1: i32 = j0 + 1
+    if i0 < 0 { i0 = 0 }
+    if j0 < 0 { j0 = 0 }
+    if i1 >= fxc_hazeW { i1 = fxc_hazeW - 1 }
+    if j1 >= fxc_hazeH { j1 = fxc_hazeH - 1 }
+    if i0 >= fxc_hazeW { i0 = fxc_hazeW - 1 }
+    if j0 >= fxc_hazeH { j0 = fxc_hazeH - 1 }
+    let o00: i32 = (j0 * fxc_hazeW + i0) * 3
+    let o10: i32 = (j0 * fxc_hazeW + i1) * 3
+    let o01: i32 = (j1 * fxc_hazeW + i0) * 3
+    let o11: i32 = (j1 * fxc_hazeW + i1) * 3
+    let m00: i32 = o00 / 3
+    let m10: i32 = o10 / 3
+    let m01: i32 = o01 / 3
+    let m11: i32 = o11 / 3
+    if fxc_hazeActive[m00] == 0 and fxc_hazeActive[m10] == 0 and fxc_hazeActive[m01] == 0 and fxc_hazeActive[m11] == 0 {
+        out[0] = 0.0
+        out[1] = 0.0
+        out[2] = 0.0
+        return
+    }
+    for k in 0 to 3 {
+        let upper: f32 = fxc_haze[o00 + k] + (fxc_haze[o10 + k] - fxc_haze[o00 + k]) * tx
+        let lower: f32 = fxc_haze[o01 + k] + (fxc_haze[o11 + k] - fxc_haze[o01 + k]) * tx
+        out[k] = upper + (lower - upper) * ty
+    }
+}
+
+# Rays a puddle reflection through the depth buffer: steps in view space along the reflected direction and
+# returns the colour of the first pixel whose depth is nearer than the ray. out gets the colour 0..255 and
+# out[3] the hit weight (1 hit, 0 sky).
+function fxc_ssr(ex: f32, ey: f32, ez: f32, rdx: f32, rdy: f32, rdz: f32, out: ptr<f32>) -> void {
+    let w: i32 = rr_width()
+    let h: i32 = rr_height()
+    let depth: ptr<f32> = rr_depth_ptr()
+    let cx: f32 = (w as f32) * 0.5
+    let cy: f32 = (h as f32) * 0.5
+    let mut t: f32 = 0.6
+    let mut i: i32 = 0
+    out[3] = 0.0
+    while i < 8 {
+        let qx: f32 = ex + rdx * t
+        let qy: f32 = ey + rdy * t
+        let qz: f32 = ez + rdz * t
+        let zc: f32 = qx * fxc_env[6] + qy * fxc_env[7] + qz * fxc_env[8]
+        if zc < 0.3 {
+            return
+        }
+        let xv: f32 = qx * fxc_env[0] + qy * fxc_env[1] + qz * fxc_env[2]
+        let yv: f32 = qx * fxc_env[3] + qy * fxc_env[4] + qz * fxc_env[5]
+        let sx: i32 = (cx + xv / zc * fxc_env[11]) as i32
+        let sy: i32 = (cy - yv / zc * fxc_env[12]) as i32
+        if sx < 0 or sy < 0 or sx >= w or sy >= h {
+            return
+        }
+        let ds: f32 = depth[sy * w + sx]
+        if ds > 0.0 {
+            let zs: f32 = 1.0 / ds
+            if zs < zc - 0.05 and zs > zc - 6.0 - t * 0.3 {
+                let c: u32 = fxc_snap[sy * w + sx]
+                out[0] = (c & 255) as f32
+                out[1] = ((c >> 8) & 255) as f32
+                out[2] = ((c >> 16) & 255) as f32
+                out[3] = 1.0
+                return
+            }
+        }
+        t = t * 1.45 + 0.4
+        i = i + 1
+    }
+}
+
+# One row of the scene pass on a clear day, when only cast shadows act. One loop finds the shadow map tile
+# of every pixel within the shadow range and keeps it only inside the bounding box of the caster tiles.
+# A row with no such pixel ends there. On the others, the pixels under a caster tile get a normal, a
+# lookup and, in shadow, less sun. Nothing else in the row is read or written.
+function fxc_shadowRow(y: i32, sc: ptr<f32>) -> void {
+    let w: i32 = rr_width()
+    let h: i32 = rr_height()
+    let depth: ptr<f32> = rr_depth_ptr()
+    let color: ptr<u32> = rr_color_ptr()
+    let fogT: ptr<f32> = rr_fog_ptr()
+    let fogN: i32 = rr_fog_entries()
+    let fogScale: f32 = ((fogN - 1) as f32) / fxc_env[34]
+    let cx: f32 = (w as f32) * 0.5
+    let cy: f32 = (h as f32) * 0.5
+    let invx: f32 = 1.0 / fxc_env[11]
+    let invy: f32 = 1.0 / fxc_env[12]
+    let rxx: f32 = fxc_env[0]
+    let rxy: f32 = fxc_env[1]
+    let rxz: f32 = fxc_env[2]
+    let uxx: f32 = fxc_env[3]
+    let uxy: f32 = fxc_env[4]
+    let uxz: f32 = fxc_env[5]
+    let fxx: f32 = fxc_env[6]
+    let fxy: f32 = fxc_env[7]
+    let fxz: f32 = fxc_env[8]
+    let sunR: f32 = fxc_env[19]
+    let sunG: f32 = fxc_env[20]
+    let sunB: f32 = fxc_env[21]
+    let ambR: f32 = fxc_env[22]
+    let ambG: f32 = fxc_env[23]
+    let ambB: f32 = fxc_env[24]
+    let sunSteady: f32 = if fxc_isMoon { 0.0 } else { 1.0 }
+    let shadowFar: f32 = fxc_shadowFar
+    let terrainOn: bool = fxc_terrainOn
+    let lgx: f32 = fxc_lx
+    let lgy: f32 = fxc_ly
+    let lgz: f32 = fxc_lz
+    let n: i32 = fxc_rowStride
+    let tile0: ptr<f32> = &sc[n * 21]
+    let tile1: ptr<f32> = &sc[n * 22]
+    let row: i32 = y * w
+    let vy: f32 = -((y as f32) + 0.5 - cy) * invy
+    let vy1: f32 = vy - invy
+    let zero: f32 = 0.0
+    let one: f32 = 1.0
+    let half: f32 = 0.5
+    let lb0: f32 = fxc_lb[0]
+    let lb1: f32 = fxc_lb[1]
+    let lb2: f32 = fxc_lb[2]
+    let lb3: f32 = fxc_lb[3]
+    let lb4: f32 = fxc_lb[4]
+    let lb5: f32 = fxc_lb[5]
+    let c0u: f32 = fxc_cas[2]
+    let c0v: f32 = fxc_cas[3]
+    let c0inv: f32 = fxc_cas[4]
+    let c0n: f32 = fxc_cas[5]
+    let c1u: f32 = fxc_cas[10]
+    let c1v: f32 = fxc_cas[11]
+    let c1inv: f32 = fxc_cas[12]
+    let c1n: f32 = fxc_cas[13]
+    let tileInv: f32 = 1.0 / (OCC_TEXELS as f32)
+    let c0lo: f32 = 5.0 + 0.08 * c0n
+    let c0hi: f32 = c0n - c0lo
+    let c0half: f32 = c0n * half
+    let c1half: f32 = c1n * half
+    let occ0n: f32 = OCC0_N as f32
+    let occ1n: f32 = OCC1_N as f32
+    # the caster boxes, with every texel a receiver in them can read
+    let a0: f32 = fxc_occBox[0]
+    let a1: f32 = fxc_occBox[1]
+    let a2: f32 = fxc_occBox[2]
+    let a3: f32 = fxc_occBox[3]
+    let b0: f32 = fxc_occBox[4]
+    let b1: f32 = fxc_occBox[5]
+    let b2: f32 = fxc_occBox[6]
+    let b3: f32 = fxc_occBox[7]
+    let ring: f32 = if terrainOn { one } else { -one }
+    let mut some: i32 = 0
+    for x in 0 to w {
+        let d: f32 = depth[row + x]
+        let z: f32 = if d > zero { one / d } else { zero }
+        let vx: f32 = ((x as f32) + half - cx) * invx
+        let ex: f32 = z * (fxx + vx * rxx + vy * uxx)
+        let ey: f32 = z * (fxy + vx * rxy + vy * uxy)
+        let ez: f32 = z * (fxz + vx * rxz + vy * uxz)
+        let pu: f32 = ex * lb0 + ey * lb1 + ez * lb2
+        let pv: f32 = ex * lb3 + ey * lb4 + ez * lb5
+        let u0: f32 = (pu + c0u) * c0inv + c0half
+        let v0: f32 = (pv + c0v) * c0inv + c0half
+        let u1: f32 = (pu + c1u) * c1inv + c1half
+        let v1: f32 = (pv + c1v) * c1inv + c1half
+        # each of these is positive (or not negative) when its condition holds
+        let live: f32 = fxc_minf(z, shadowFar - z)
+        let in0lo: f32 = fxc_minf(u0 - a0, v0 - a1)
+        let in0hi: f32 = fxc_minf(a2 - u0, a3 - v0)
+        let deep0: f32 = fxc_minf(fxc_minf(u0, v0) - c0lo, c0hi - fxc_maxf(u0, v0))
+        let in1lo: f32 = fxc_minf(u1 - b0, v1 - b1)
+        let in1hi: f32 = fxc_minf(b2 - u1, b3 - v1)
+        let i0: f32 = floorf(v0 * tileInv) * occ0n + floorf(u0 * tileInv)
+        let i1: f32 = floorf(v1 * tileInv) * occ1n + floorf(u1 * tileInv)
+        let ok0: f32 = fxc_minf(fxc_minf(live, in0hi), if in0lo >= zero { one } else { -one })
+        let ok1: f32 = fxc_minf(fxc_minf(live, in1hi), if in1lo >= zero { one } else { -one })
+        # inside the near map and far from its border, the lookup reads the near map alone
+        let far: f32 = if deep0 >= zero { -one } else { ok1 }
+        let t0: f32 = if ok0 > zero { i0 } else { -one }
+        let t1: f32 = if fxc_minf(ok1, far) > zero { i1 } else { -one }
+        tile0[x] = t0
+        tile1[x] = t1
+        some = some + (if fxc_maxf(fxc_maxf(t0, t1), fxc_minf(live, ring)) >= zero { 1 } else { 0 })
+    }
+    if some == 0 {
+        return
+    }
+    for x in 0 to w {
+        let t0: i32 = tile0[x] as i32
+        let t1: i32 = tile1[x] as i32
+        let mut casterNear: bool = false
+        if t0 >= 0 {
+            casterNear = fxc_occNear0[t0] != 0
+        }
+        if !casterNear and t1 >= 0 {
+            casterNear = fxc_occNear1[t1] != 0
+        }
+        if !casterNear and !terrainOn {
+            continue
+        }
+        let di: i32 = row + x
+        let d: f32 = depth[di]
+        if d <= 0.0 {
+            continue
+        }
+        let z: f32 = 1.0 / d
+        if z >= shadowFar {
+            continue
+        }
+        let vx: f32 = ((x as f32) + 0.5 - cx) * invx
+        let ex: f32 = z * (fxx + vx * rxx + vy * uxx)
+        let ey: f32 = z * (fxy + vx * rxy + vy * uxy)
+        let ez: f32 = z * (fxz + vx * rxz + vy * uxz)
+        if !casterNear {
+            casterNear = fxc_tgLookup((ex as f64 + fxc_camx) as f32, (ez as f64 + fxc_camz) as f32) < 1.0
+        }
+        if !casterNear {
+            continue
+        }
+        # this pixel alone gets a normal, a lookup and, in shadow, less sun
+        let mut nx: f32 = 0.0
+        let mut ny: f32 = 1.0
+        let mut nz: f32 = 0.0
+        if x + 1 < w and y + 1 < h {
+            let d1: f32 = depth[di + 1]
+            let d2: f32 = depth[di + w]
+            if d1 > 0.0 and d2 > 0.0 {
+                let z1: f32 = 1.0 / d1
+                let z2: f32 = 1.0 / d2
+                let dzr: f32 = z1 - z
+                let dzd: f32 = z2 - z
+                if dzr < 0.25 * z and dzr > -0.25 * z and dzd < 0.25 * z and dzd > -0.25 * z {
+                    let vx1: f32 = vx + invx
+                    let ax: f32 = z1 * (fxx + vx1 * rxx + vy * uxx) - ex
+                    let ay: f32 = z1 * (fxy + vx1 * rxy + vy * uxy) - ey
+                    let az: f32 = z1 * (fxz + vx1 * rxz + vy * uxz) - ez
+                    let bx: f32 = z2 * (fxx + vx * rxx + vy1 * uxx) - ex
+                    let by: f32 = z2 * (fxy + vx * rxy + vy1 * uxy) - ey
+                    let bz: f32 = z2 * (fxz + vx * rxz + vy1 * uxz) - ez
+                    let mut cxn: f32 = by * az - bz * ay
+                    let mut cyn: f32 = bz * ax - bx * az
+                    let mut czn: f32 = bx * ay - by * ax
+                    let ln: f32 = cxn * cxn + cyn * cyn + czn * czn
+                    if ln > 1.0e-14 {
+                        let il: f32 = 1.0 / sqrtf(ln)
+                        cxn = cxn * il
+                        cyn = cyn * il
+                        czn = czn * il
+                        if cxn * ex + cyn * ey + czn * ez > 0.0 {
+                            cxn = -cxn
+                            cyn = -cyn
+                            czn = -czn
+                        }
+                        nx = cxn
+                        ny = cyn
+                        nz = czn
+                    }
+                }
+            }
+        }
+        let s: f32 = fxc_shadowAt(ex, ey, ez, nx, ny, nz, z)
+        if s >= 1.0 or sunSteady <= 0.0 {
+            continue
+        }
+        let ndl: f32 = fxc_maxf(0.0, nx * lgx + ny * lgy + nz * lgz)
+        let c: u32 = color[di]
+        let mut r: f32 = (c & 255) as f32
+        let mut g: f32 = ((c >> 8) & 255) as f32
+        let mut b: f32 = ((c >> 16) & 255) as f32
+        let mut fi: i32 = (z * fogScale) as i32
+        if fi > fogN - 1 {
+            fi = fogN - 1
+        }
+        let vis: f32 = 1.0 - fogT[fi]
+        let l0r: f32 = ambR + sunR * ndl
+        let l0g: f32 = ambG + sunG * ndl
+        let l0b: f32 = ambB + sunB * ndl
+        let fr: f32 = (ambR + sunR * ndl * s) / fxc_maxf(l0r, 0.001)
+        let fg: f32 = (ambG + sunG * ndl * s) / fxc_maxf(l0g, 0.001)
+        let fb: f32 = (ambB + sunB * ndl * s) / fxc_maxf(l0b, 0.001)
+        r = r * (1.0 - vis * (1.0 - fr))
+        g = g * (1.0 - vis * (1.0 - fg))
+        b = b * (1.0 - vis * (1.0 - fb))
+        if r < 0.0 {
+            r = 0.0
+        }
+        if g < 0.0 {
+            g = 0.0
+        }
+        if b < 0.0 {
+            b = 0.0
+        }
+        if r > 255.0 {
+            r = 255.0
+        }
+        if g > 255.0 {
+            g = 255.0
+        }
+        if b > 255.0 {
+            b = 255.0
+        }
+        color[di] = (r as u32) | ((g as u32) << 8) | ((b as u32) << 16) | 4278190080
+    }
+}
+
+# One row of the scene pass: shadows, lights, wet ground and snow cover. Everything is multiplicative or
+# additive on the colour the renderer wrote, with the fog taken out and put back.
+#
+# The work is done a row at a time over plain arrays, in loops with no branches, which the C compiler
+# turns into four pixels per step. Stages: depth and position, shadow tiles, then either the shadowed
+# pixels alone (a clear day) or normals, moon, lights, wet ground, snow and colour for the whole row.
+# sc is the calling thread's set of row arrays.
+function fxc_sceneRow(y: i32, snowOn: bool, sc: ptr<f32>) -> void {
+    let w: i32 = rr_width()
+    let h: i32 = rr_height()
+    let depth: ptr<f32> = rr_depth_ptr()
+    let color: ptr<u32> = rr_color_ptr()
+    let fogT: ptr<f32> = rr_fog_ptr()
+    let fogN: i32 = rr_fog_entries()
+    let fogScale: f32 = ((fogN - 1) as f32) / fxc_env[34]
+    let cx: f32 = (w as f32) * 0.5
+    let cy: f32 = (h as f32) * 0.5
+    let invx: f32 = 1.0 / fxc_env[11]
+    let invy: f32 = 1.0 / fxc_env[12]
+    let rxx: f32 = fxc_env[0]
+    let rxy: f32 = fxc_env[1]
+    let rxz: f32 = fxc_env[2]
+    let uxx: f32 = fxc_env[3]
+    let uxy: f32 = fxc_env[4]
+    let uxz: f32 = fxc_env[5]
+    let fxx: f32 = fxc_env[6]
+    let fxy: f32 = fxc_env[7]
+    let fxz: f32 = fxc_env[8]
+    let sunR: f32 = fxc_env[19]
+    let sunG: f32 = fxc_env[20]
+    let sunB: f32 = fxc_env[21]
+    let ambR: f32 = fxc_env[22]
+    let ambG: f32 = fxc_env[23]
+    let ambB: f32 = fxc_env[24]
+    let horR: f32 = fxc_env[28] * 255.0
+    let horG: f32 = fxc_env[29] * 255.0
+    let horB: f32 = fxc_env[30] * 255.0
+    let wet: f32 = fxc_env[32]
+    let doShadow: bool = fxc_doShadow and fxc_shadowsOn
+    let useLights: bool = fxc_doLights and fxc_nlt > 0
+    let doWet: bool = fxc_doWet and wet > 0.05 and fxc_wetOn
+    let night: f32 = fxc_nightK
+    let moonOn: bool = fxc_isMoon and fxc_moonK > 0.0
+    let moonR: f32 = 0.06 * fxc_moonK
+    let moonG: f32 = 0.075 * fxc_moonK
+    let moonB: f32 = 0.125 * fxc_moonK
+    let moonK: f32 = if moonOn { 1.0 } else { 0.0 }
+    let sunSteady: f32 = if fxc_isMoon { 0.0 } else { 1.0 }
+    let snowCover: f32 = fxc_snow
+    let snowActive: bool = snowOn and snowCover > 0.01
+    let shadowFar: f32 = fxc_shadowFar
+    let hazeOn: bool = fxc_hazeOn
+    let shadowOnly: bool = doShadow and !useLights and !doWet and !moonOn and !hazeOn and !snowOn
+    let passDist: f32 = if shadowOnly { shadowFar } else { 260.0 }
+    let dSkip: f32 = 0.999 / passDist
+    let terrainOn: bool = fxc_terrainOn
+    let rowListOn: bool = fxc_lightRowListOn
+    let lgx: f32 = fxc_lx
+    let lgy: f32 = fxc_ly
+    let lgz: f32 = fxc_lz
+    let nightInvR: f32 = 1.0 / fxc_maxf(ambR, 0.04)
+    let nightInvG: f32 = 1.0 / fxc_maxf(ambG, 0.04)
+    let nightInvB: f32 = 1.0 / fxc_maxf(ambB, 0.04)
+    let n: i32 = fxc_rowStride
+    let zr: ptr<f32> = sc
+    let zb: ptr<f32> = &sc[n]
+    let zm: ptr<f32> = &sc[n * 2]
+    let exs: ptr<f32> = &sc[n * 3]
+    let eys: ptr<f32> = &sc[n * 4]
+    let ezs: ptr<f32> = &sc[n * 5]
+    let nxs: ptr<f32> = &sc[n * 6]
+    let nys: ptr<f32> = &sc[n * 7]
+    let nzs: ptr<f32> = &sc[n * 8]
+    let ss: ptr<f32> = &sc[n * 9]
+    let ndls: ptr<f32> = &sc[n * 10]
+    let lrs: ptr<f32> = &sc[n * 11]
+    let lgs: ptr<f32> = &sc[n * 12]
+    let lbs: ptr<f32> = &sc[n * 13]
+    let rs: ptr<f32> = &sc[n * 14]
+    let gs: ptr<f32> = &sc[n * 15]
+    let bs: ptr<f32> = &sc[n * 16]
+    let fogs: ptr<f32> = &sc[n * 17]
+    let alrs: ptr<f32> = &sc[n * 18]
+    let algs: ptr<f32> = &sc[n * 19]
+    let albs: ptr<f32> = &sc[n * 20]
+    let tile0: ptr<f32> = &sc[n * 21]
+    let tile1: ptr<f32> = &sc[n * 22]
+    let row: i32 = y * w
+    let vy: f32 = -((y as f32) + 0.5 - cy) * invy
+    let vy1: f32 = vy - invy
+    let lightCount: i32 = if useLights { if rowListOn { fxc_lightRowCounts[y] as i32 } else { fxc_nlt } } else { 0 }
+    let lightBase: i32 = y * LT_MAX
+    # On a clear day only cast shadows act, on few pixels. Anything else acts on most of the row.
+    let full: bool = moonOn or lightCount > 0 or snowActive or doWet
+    if !full {
+        if doShadow {
+            fxc_shadowRow(y, sc)
+        }
+        return
+    }
+    # Single precision constants. A bare literal is a double in the C that comes out, and one double in
+    # a loop halves the pixels per step.
+    let zero: f32 = 0.0
+    let one: f32 = 1.0
+    let half: f32 = 0.5
+    let quarter: f32 = 0.25
+    let tiny: f32 = 1.0e-14
+    let eps: f32 = 1.0e-6
+    let two: f32 = 2.0
+    let three: f32 = 3.0
+    let diffLo: f32 = 0.3
+    let diffHi: f32 = 0.7
+    let litFloor: f32 = 0.04
+    let softK: f32 = 0.22
+    let top: f32 = 255.0
+
+    # depth, the pixels in range, and the position of each in the camera frame
+    for x in 0 to w {
+        let d: f32 = depth[row + x]
+        let z: f32 = if d > zero { one / d } else { zero }
+        let vx: f32 = ((x as f32) + half - cx) * invx
+        zr[x] = z
+        zm[x] = if d < dSkip or z > passDist { zero } else { z }
+        exs[x] = z * (fxx + vx * rxx + vy * uxx)
+        eys[x] = z * (fxy + vx * rxy + vy * uxy)
+        ezs[x] = z * (fxz + vx * rxz + vy * uxz)
+        nxs[x] = zero
+        nys[x] = one
+        nzs[x] = zero
+        ss[x] = one
+    }
+
+    # normal from the depth of the right and lower neighbours
+    if y + 1 < h {
+        let below: i32 = row + w
+        for x in 0 to w {
+            let d: f32 = depth[below + x]
+            zb[x] = if d > zero { one / d } else { zero }
+        }
+        for x in 0 to w - 1 {
+            let z: f32 = zr[x]
+            let z1: f32 = zr[x + 1]
+            let z2: f32 = zb[x]
+            let ex: f32 = exs[x]
+            let ey: f32 = eys[x]
+            let ez: f32 = ezs[x]
+            let vx: f32 = ((x as f32) + half - cx) * invx
+            let dzr: f32 = z1 - z
+            let dzd: f32 = z2 - z
+            # the two neighbours lie on the same surface: both have depth, and neither is a step away
+            let lim: f32 = quarter * z
+            let stepR: f32 = fxc_maxf(dzr, -dzr)
+            let stepD: f32 = fxc_maxf(dzd, -dzd)
+            let near: f32 = fxc_minf(lim - stepR, lim - stepD)
+            let have: f32 = fxc_minf(z1, z2)
+            let vx1: f32 = vx + invx
+            let ax: f32 = z1 * (fxx + vx1 * rxx + vy * uxx) - ex
+            let ay: f32 = z1 * (fxy + vx1 * rxy + vy * uxy) - ey
+            let az: f32 = z1 * (fxz + vx1 * rxz + vy * uxz) - ez
+            let bx: f32 = z2 * (fxx + vx * rxx + vy1 * uxx) - ex
+            let by: f32 = z2 * (fxy + vx * rxy + vy1 * uxy) - ey
+            let bz: f32 = z2 * (fxz + vx * rxz + vy1 * uxz) - ez
+            let cxn0: f32 = by * az - bz * ay
+            let cyn0: f32 = bz * ax - bx * az
+            let czn0: f32 = bx * ay - by * ax
+            let ln: f32 = cxn0 * cxn0 + cyn0 * cyn0 + czn0 * czn0
+            let il: f32 = one / sqrtf(ln)
+            let cxn: f32 = cxn0 * il
+            let cyn: f32 = cyn0 * il
+            let czn: f32 = czn0 * il
+            # the normal faces the camera
+            let flip: f32 = if cxn * ex + cyn * ey + czn * ez > zero { -one } else { one }
+            # one test for all the conditions: every term is positive when its condition holds
+            let ok: f32 = fxc_minf(fxc_minf(near, have), ln - tiny)
+            nxs[x] = if ok > zero { cxn * flip } else { zero }
+            nys[x] = if ok > zero { cyn * flip } else { one }
+            nzs[x] = if ok > zero { czn * flip } else { zero }
+        }
+    }
+
+    # Shadow lookups, only under the caster tiles. The tile of each pixel in each map comes first, as
+    # an index or -1, so the loop that follows reads two bytes for most pixels.
+    if doShadow {
+        let lb0: f32 = fxc_lb[0]
+        let lb1: f32 = fxc_lb[1]
+        let lb2: f32 = fxc_lb[2]
+        let lb3: f32 = fxc_lb[3]
+        let lb4: f32 = fxc_lb[4]
+        let lb5: f32 = fxc_lb[5]
+        let c0u: f32 = fxc_cas[2]
+        let c0v: f32 = fxc_cas[3]
+        let c0inv: f32 = fxc_cas[4]
+        let c0n: f32 = fxc_cas[5]
+        let c1u: f32 = fxc_cas[10]
+        let c1v: f32 = fxc_cas[11]
+        let c1inv: f32 = fxc_cas[12]
+        let c1n: f32 = fxc_cas[13]
+        let tileInv: f32 = 1.0 / (OCC_TEXELS as f32)
+        # fxc_shadowAt reads the near map alone where the receiver is this far inside it: its blend to the
+        # far map starts 3 + 0.08 n texels from the border, and the normal offset moves a receiver by 1.1.
+        let c0lo: f32 = 5.0 + 0.08 * c0n
+        let c0hi: f32 = c0n - c0lo
+        let c0half: f32 = c0n * half
+        let c1half: f32 = c1n * half
+        let occ0n: f32 = OCC0_N as f32
+        let occ1n: f32 = OCC1_N as f32
+        for x in 0 to w {
+            let z: f32 = zm[x]
+            let ex: f32 = exs[x]
+            let ey: f32 = eys[x]
+            let ez: f32 = ezs[x]
+            let pu: f32 = ex * lb0 + ey * lb1 + ez * lb2
+            let pv: f32 = ex * lb3 + ey * lb4 + ez * lb5
+            let u0: f32 = (pu + c0u) * c0inv + c0half
+            let v0: f32 = (pv + c0v) * c0inv + c0half
+            let u1: f32 = (pu + c1u) * c1inv + c1half
+            let v1: f32 = (pv + c1v) * c1inv + c1half
+            # each of these is positive (or not negative) when the point is inside
+            let live: f32 = fxc_minf(z, shadowFar - z)
+            let in0lo: f32 = fxc_minf(u0, v0)
+            let in0hi: f32 = fxc_minf(c0n - u0, c0n - v0)
+            let deep0: f32 = fxc_minf(fxc_minf(u0, v0) - c0lo, c0hi - fxc_maxf(u0, v0))
+            let in1lo: f32 = fxc_minf(u1, v1)
+            let in1hi: f32 = fxc_minf(c1n - u1, c1n - v1)
+            # Tile numbers are whole and below 65536, so a float holds them exactly.
+            let i0: f32 = floorf(v0 * tileInv) * occ0n + floorf(u0 * tileInv)
+            let i1: f32 = floorf(v1 * tileInv) * occ1n + floorf(u1 * tileInv)
+            # in a map: alive, not below its low edge, below its high edge
+            let ok0: f32 = fxc_minf(fxc_minf(live, in0hi), if in0lo >= zero { one } else { -one })
+            let ok1: f32 = fxc_minf(fxc_minf(live, in1hi), if in1lo >= zero { one } else { -one })
+            let far: f32 = if deep0 >= zero { -one } else { ok1 }
+            tile0[x] = if ok0 > zero { i0 } else { -one }
+            tile1[x] = if fxc_minf(ok1, if ok0 > zero { far } else { one }) > zero { i1 } else { -one }
+        }
+        for x in 0 to w {
+            let t0: i32 = tile0[x] as i32
+            let t1: i32 = tile1[x] as i32
+            let mut casterNear: bool = false
+            if t0 >= 0 {
+                casterNear = fxc_occNear0[t0] != 0
+            }
+            if !casterNear and t1 >= 0 {
+                casterNear = fxc_occNear1[t1] != 0
+            }
+            let z: f32 = zm[x]
+            if !casterNear and terrainOn and z > 0.0 and z < shadowFar {
+                casterNear = fxc_tgLookup((exs[x] as f64 + fxc_camx) as f32, (ezs[x] as f64 + fxc_camz) as f32) < 1.0
+            }
+            if !casterNear {
+                continue
+            }
+            let ex: f32 = exs[x]
+            let ey: f32 = eys[x]
+            let ez: f32 = ezs[x]
+            ss[x] = fxc_shadowAt(ex, ey, ez, nxs[x], nys[x], nzs[x], z)
+        }
+    }
+
+    # the light of the frame on each surface, and the moon
+    for x in 0 to w {
+        let nd: f32 = fxc_maxf(zero, nxs[x] * lgx + nys[x] * lgy + nzs[x] * lgz)
+        let mk: f32 = nd * ss[x] * moonK
+        ndls[x] = nd
+        lrs[x] = moonR * mk
+        lgs[x] = moonG * mk
+        lbs[x] = moonB * mk
+    }
+
+    # point and spot lights, each over the columns it can reach
+    for slot in 0 to lightCount {
+        let li: i32 = if rowListOn { fxc_lightRowList[lightBase + slot] as i32 } else { slot }
+        let q: i32 = li * 4
+        if !rowListOn and (y < fxc_lr[q + 1] or y > fxc_lr[q + 3]) {
+            continue
+        }
+        let mut x0: i32 = fxc_lr[q]
+        let mut x1: i32 = fxc_lr[q + 2] + 1
+        if x0 < 0 {
+            x0 = 0
+        }
+        if x1 > w {
+            x1 = w
+        }
+        if x0 >= x1 {
+            continue
+        }
+        let lo: i32 = li * LT_STRIDE
+        let px: f32 = fxc_lt[lo + 1]
+        let py: f32 = fxc_lt[lo + 2]
+        let pz: f32 = fxc_lt[lo + 3]
+        let dax: f32 = fxc_lt[lo + 4]
+        let day: f32 = fxc_lt[lo + 5]
+        let daz: f32 = fxc_lt[lo + 6]
+        let cr: f32 = fxc_lt[lo + 9]
+        let cg: f32 = fxc_lt[lo + 10]
+        let cb: f32 = fxc_lt[lo + 11]
+        let range: f32 = fxc_lt[lo + 12]
+        let range2: f32 = range * range
+        let invRange2: f32 = one / range2
+        let core: f32 = fxc_lt[lo + 15]
+        # the share of the light that is on at this hour
+        let hourK: f32 = night + (one - night) * fxc_lt[lo + 14]
+        # A point light is a spot with a cone that is open everywhere: any cosine passes and the
+        # smooth step saturates at 1.
+        let spot: bool = fxc_lt[lo] > 0.5
+        let co: f32 = if spot { fxc_lt[lo + 7] } else { -4.0 }
+        let invCone: f32 = if spot { one / (fxc_lt[lo + 8] - fxc_lt[lo + 7]) } else { one }
+        for x in x0 to x1 {
+            let dxl: f32 = exs[x] - px
+            let dyl: f32 = eys[x] - py
+            let dzl: f32 = ezs[x] - pz
+            let d2: f32 = dxl * dxl + dyl * dyl + dzl * dzl
+            # 1 / distance and 1 / (d2 + core) from one division
+            let dist: f32 = sqrtf(d2 + eps)
+            let den: f32 = d2 + core
+            let inv: f32 = one / (dist * den)
+            let il: f32 = inv * den
+            let ldx: f32 = dxl * il
+            let ldy: f32 = dyl * il
+            let ldz: f32 = dzl * il
+            let ca: f32 = ldx * dax + ldy * day + ldz * daz
+            let t: f32 = fxc_minf(one, fxc_maxf(zero, (ca - co) * invCone))
+            let cone: f32 = t * t * (three - two * t)
+            let ndlL: f32 = -(nxs[x] * ldx + nys[x] * ldy + nzs[x] * ldz)
+            let win: f32 = one - d2 * invRange2
+            let fall: f32 = win * win * (inv * dist) * hourK
+            let e: f32 = cone * (diffLo + diffHi * sqrtf(fxc_maxf(ndlL, zero))) * fall
+            let lit: bool = d2 < range2 and ca > co and ndlL > zero
+            let add: f32 = if lit { e } else { zero }
+            lrs[x] = lrs[x] + add * cr
+            lgs[x] = lgs[x] + add * cg
+            lbs[x] = lbs[x] + add * cb
+        }
+    }
+
+    # the colour the renderer wrote, and the fog over it
+    for x in 0 to w {
+        let c: u32 = color[row + x]
+        rs[x] = (c & 255) as f32
+        gs[x] = ((c >> 8) & 255) as f32
+        bs[x] = ((c >> 16) & 255) as f32
+    }
+    for x in 0 to w {
+        let mut fi: i32 = (zm[x] * fogScale) as i32
+        if fi > fogN - 1 {
+            fi = fogN - 1
+        }
+        fogs[x] = fogT[fi]
+    }
+
+    # cast shadows by day: take the sun out of the shadowed pixels
+    if doShadow and sunSteady > 0.0 {
+        for x in 0 to w {
+            let s: f32 = ss[x]
+            if s >= 1.0 or zm[x] <= 0.0 {
+                continue
+            }
+            let ndl: f32 = ndls[x]
+            let vis: f32 = 1.0 - fogs[x]
+            let l0r: f32 = ambR + sunR * ndl
+            let l0g: f32 = ambG + sunG * ndl
+            let l0b: f32 = ambB + sunB * ndl
+            let fr: f32 = (ambR + sunR * ndl * s) / fxc_maxf(l0r, 0.001)
+            let fg: f32 = (ambG + sunG * ndl * s) / fxc_maxf(l0g, 0.001)
+            let fb: f32 = (ambB + sunB * ndl * s) / fxc_maxf(l0b, 0.001)
+            rs[x] = rs[x] * (1.0 - vis * (1.0 - fr))
+            gs[x] = gs[x] * (1.0 - vis * (1.0 - fg))
+            bs[x] = bs[x] * (1.0 - vis * (1.0 - fb))
+        }
+    }
+
+    # albedo: the colour with the fog taken out, over the light the renderer used for the pixel
+    if sunSteady > 0.0 {
+        for x in 0 to w {
+            let fog: f32 = fogs[x]
+            let sunk: f32 = ndls[x] * ss[x]
+            alrs[x] = fxc_maxf(rs[x] - horR * fog, zero) * (one / fxc_maxf(ambR + sunR * sunk, litFloor))
+            algs[x] = fxc_maxf(gs[x] - horG * fog, zero) * (one / fxc_maxf(ambG + sunG * sunk, litFloor))
+            albs[x] = fxc_maxf(bs[x] - horB * fog, zero) * (one / fxc_maxf(ambB + sunB * sunk, litFloor))
+        }
+    } else {
+        # by moonlight the sun term is zero and the three divisors are the ambient light alone
+        for x in 0 to w {
+            let fog: f32 = fogs[x]
+            alrs[x] = fxc_maxf(rs[x] - horR * fog, zero) * nightInvR
+            algs[x] = fxc_maxf(gs[x] - horG * fog, zero) * nightInvG
+            albs[x] = fxc_maxf(bs[x] - horB * fog, zero) * nightInvB
+        }
+    }
+
+    # wet ground: sky and scene reflections, and the streak of each light
+    if doWet {
+        let mut wt: array<f32, 2> = []
+        let wp: ptr<f32> = wt
+        let mut sr: array<f32, 4> = []
+        let sp: ptr<f32> = sr
+        let mut wpair: array<i32, 2> = []
+        fxc_wetRowPair(y, &wpair[0])
+        let wj0: i32 = wpair[0]
+        let wj1: i32 = wpair[1]
+        let wty: f32 = fxc_wetRowT(y)
+        for x in 0 to w {
+            let z: f32 = zm[x]
+            if z <= 0.0 or z >= 220.0 or nys[x] <= 0.9 {
+                continue
+            }
+            fxc_wetSample(x, wj0, wj1, wty, wp)
+            if wp[0] <= 0.0 {
+                continue
+            }
+            let mut r: f32 = rs[x]
+            let mut g: f32 = gs[x]
+            let mut b: f32 = bs[x]
+            let mx: f32 = fxc_maxf(r, fxc_maxf(g, b))
+            let mn: f32 = fxc_minf(r, fxc_minf(g, b))
+            let grayish: f32 = fxc_clamp01(1.0 - (mx - mn) / (0.35 * mx + 14.0))
+            let wroad: f32 = wp[0] * grayish * wet
+            let wpud: f32 = wp[1] * wp[0] * grayish
+            if wroad <= 0.01 {
+                continue
+            }
+            let ex: f32 = exs[x]
+            let ey: f32 = eys[x]
+            let ez: f32 = ezs[x]
+            let nx: f32 = nxs[x]
+            let ny: f32 = nys[x]
+            let nz: f32 = nzs[x]
+            let vis: f32 = 1.0 - fogs[x]
+            let ilv: f32 = 1.0 / sqrtf(ex * ex + ey * ey + ez * ez)
+            let vdx: f32 = ex * ilv
+            let vdy: f32 = ey * ilv
+            let vdz: f32 = ez * ilv
+            let vn: f32 = vdx * nx + vdy * ny + vdz * nz
+            let rdx: f32 = vdx - 2.0 * vn * nx
+            let rdy: f32 = vdy - 2.0 * vn * ny
+            let rdz: f32 = vdz - 2.0 * vn * nz
+            let mut cosT: f32 = -vn
+            if cosT < 0.0 {
+                cosT = 0.0
+            }
+            let om: f32 = 1.0 - cosT
+            let om2: f32 = om * om
+            let fres: f32 = 0.02 + 0.98 * om2 * om2 * om
+            let refl: f32 = fres * (0.24 + 0.76 * wpud) * wroad * vis
+            fxc_skyRefl(rdx, rdy, rdz, sp)
+            let mut sr0: f32 = sp[0]
+            let mut sg0: f32 = sp[1]
+            let mut sb0: f32 = sp[2]
+            if wpud > 0.25 and fxc_ssrOn {
+                fxc_ssr(ex, ey, ez, rdx, rdy, rdz, sp)
+                if sp[3] > 0.5 {
+                    sr0 = sp[0]
+                    sg0 = sp[1]
+                    sb0 = sp[2]
+                }
+            }
+            r = r + (sr0 - r) * refl
+            g = g + (sg0 - g) * refl
+            b = b + (sb0 - b) * refl
+            let wetSpec: f32 = 14.0 + 300.0 * wpud
+            # a puddle is darker where it is deep
+            let dk: f32 = 1.0 - 0.28 * wpud * wroad
+            rs[x] = r * dk
+            gs[x] = g * dk
+            bs[x] = b * dk
+            # reflection streaks: the mirrored view direction pointing at a light
+            for slot in 0 to lightCount {
+                let li: i32 = if rowListOn { fxc_lightRowList[lightBase + slot] as i32 } else { slot }
+                let q: i32 = li * 4
+                if x < fxc_lr[q] or x > fxc_lr[q + 2] or (!rowListOn and (y < fxc_lr[q + 1] or y > fxc_lr[q + 3])) {
+                    continue
+                }
+                let lo: i32 = li * LT_STRIDE
+                if fxc_lt[lo + 13] <= 0.5 {
+                    continue
+                }
+                let dxl: f32 = ex - fxc_lt[lo + 1]
+                let dyl: f32 = ey - fxc_lt[lo + 2]
+                let dzl: f32 = ez - fxc_lt[lo + 3]
+                let d2: f32 = dxl * dxl + dyl * dyl + dzl * dzl
+                let range: f32 = fxc_lt[lo + 12]
+                let range2: f32 = range * range
+                if d2 >= range2 {
+                    continue
+                }
+                # The streak needs a cosine above 0.85. Test it on the squares first, with a margin,
+                # so that most lights cost no square root.
+                let toward: f32 = -(rdx * dxl + rdy * dyl + rdz * dzl)
+                if toward <= 0.0 or toward * toward < 0.72 * d2 {
+                    continue
+                }
+                let il: f32 = 1.0 / sqrtf(d2 + 1.0e-6)
+                let crf: f32 = toward * il
+                if crf <= 0.85 {
+                    continue
+                }
+                let mut cone: f32 = 1.0
+                if fxc_lt[lo] > 0.5 {
+                    let ca: f32 = (dxl * fxc_lt[lo + 4] + dyl * fxc_lt[lo + 5] + dzl * fxc_lt[lo + 6]) * il
+                    if ca <= fxc_lt[lo + 7] {
+                        continue
+                    }
+                    cone = fxc_smooth(fxc_lt[lo + 7], fxc_lt[lo + 8], ca)
+                }
+                let win: f32 = 1.0 - d2 / range2
+                let fall: f32 = win * win / (d2 + fxc_lt[lo + 15]) * (night + (1.0 - night) * fxc_lt[lo + 14])
+                let hl: f32 = powf(crf, wetSpec)
+                let sv: f32 = hl * cone * fall * 9.0 * wroad
+                lrs[x] = lrs[x] + sv * fxc_lt[lo + 9] * 0.5
+                lgs[x] = lgs[x] + sv * fxc_lt[lo + 10] * 0.5
+                lbs[x] = lbs[x] + sv * fxc_lt[lo + 11] * 0.5
+            }
+        }
+    }
+
+    # add the lights: albedo times light, compressed where it is strong, through the fog
+    for x in 0 to w {
+        let lr: f32 = lrs[x]
+        let lg: f32 = lgs[x]
+        let lb: f32 = lbs[x]
+        let lmax: f32 = fxc_maxf(lr, fxc_maxf(lg, lb))
+        let k: f32 = (one / (one + softK * lmax)) * (one - fogs[x])
+        rs[x] = rs[x] + alrs[x] * lr * k
+        gs[x] = gs[x] + algs[x] * lg * k
+        bs[x] = bs[x] + albs[x] * lb * k
+    }
+
+    # snow cover on faces that look up
+    if snowActive {
+        for x in 0 to w {
+            let ny: f32 = nys[x]
+            if zm[x] <= 0.0 or ny <= 0.55 {
+                continue
+            }
+            let fog: f32 = fogs[x]
+            let vis: f32 = 1.0 - fog
+            let ndl: f32 = ndls[x]
+            let s: f32 = ss[x]
+            let up: f32 = fxc_clamp01((ny - 0.55) * 2.5)
+            let nz2: f32 = fxc_vnoise((exs[x] + (fxc_camx as f32)) * 0.9, (ezs[x] + (fxc_camz as f32)) * 0.9, 21)
+            let k: f32 = fxc_clamp01(snowCover * up * (0.55 + 0.7 * nz2) - 0.1)
+            let sr1: f32 = 238.0 * (ambR + sunR * ndl * s * sunSteady + lrs[x]) * vis
+            let sg1: f32 = 242.0 * (ambG + sunG * ndl * s * sunSteady + lgs[x]) * vis
+            let sb1: f32 = 250.0 * (ambB + sunB * ndl * s * sunSteady + lbs[x]) * vis
+            rs[x] = rs[x] + (sr1 + horR * fog - rs[x]) * k
+            gs[x] = gs[x] + (sg1 + horG * fog - gs[x]) * k
+            bs[x] = bs[x] + (sb1 + horB * fog - bs[x]) * k
+        }
+    }
+
+    # back to bytes, for the pixels in range
+    for x in 0 to w {
+        let r: f32 = fxc_minf(fxc_maxf(rs[x], zero), top)
+        let g: f32 = fxc_minf(fxc_maxf(gs[x], zero), top)
+        let b: f32 = fxc_minf(fxc_maxf(bs[x], zero), top)
+        let packed: u32 = (r as u32) | ((g as u32) << 8) | ((b as u32) << 16) | 4278190080
+        let old: u32 = color[row + x]
+        color[row + x] = if zm[x] > zero { packed } else { old }
+    }
+}
+
+# Rows y0 to y1 of the scene pass. Call it from one thread at a time: it uses the last set of row
+# arrays. The worker threads of fx_scene_run each take their own set.
+export function fx_scene_band(y0: i32, y1: i32, snowOn: bool) -> void {
+    let sc: ptr<f32> = &fxc_rowBuf[(ROW_SLOTS - 1) * ROW_ARRAYS * fxc_rowStride]
+    for y in y0 to y1 {
+        fxc_sceneRow(y, snowOn, sc)
+    }
+}
+
+# Haze is nonzero only near projected lights. Composite it by 4x4 output blocks, using the
+# quarter-resolution active mask plus a one-cell halo to skip blocks whose bilinear footprint is
+# empty. This preserves the pixel shader's interpolation while avoiding a haze lookup at every
+# visible pixel in the scene pass.
+function fxc_hazeCompositeBand(y0: i32, y1: i32) -> void {
+    if !fxc_hazeOn {
+        return
+    }
+    let w: i32 = rr_width()
+    let h: i32 = rr_height()
+    let depth: ptr<f32> = rr_depth_ptr()
+    let color: ptr<u32> = rr_color_ptr()
+    let mut gy: i32 = y0 / 4
+    let gyEnd: i32 = (y1 + 3) / 4
+    let mut values: array<f32, 4> = []
+    let haze: ptr<f32> = values
+    while gy < gyEnd {
+        let ty: i32 = gy * 4
+        let mut gx: i32 = 0
+        while gx < fxc_hazeW {
+            let mut supported: bool = false
+            let mut sy: i32 = gy - 1
+            while sy <= gy + 1 and !supported {
+                if sy >= 0 and sy < fxc_hazeH {
+                    let mut sx: i32 = gx - 1
+                    while sx <= gx + 1 and !supported {
+                        if sx >= 0 and sx < fxc_hazeW and fxc_hazeActive[sy * fxc_hazeW + sx] != 0 {
+                            supported = true
+                        }
+                        sx = sx + 1
+                    }
+                }
+                sy = sy + 1
+            }
+            if supported {
+                let x0: i32 = gx * 4
+                let mut y: i32 = ty
+                if y < y0 { y = y0 }
+                let mut yEnd: i32 = ty + 4
+                if yEnd > y1 { yEnd = y1 }
+                while y < yEnd and y < h {
+                    if !fxc_hazeRowSkipOn or fxc_hazePixelRows[y] != 0 {
+                        let row: i32 = y * w
+                        let mut x: i32 = x0
+                        let mut xEnd: i32 = x0 + 4
+                        if xEnd > w { xEnd = w }
+                        while x < xEnd {
+                            let di: i32 = row + x
+                            let d: f32 = depth[di]
+                            if d > 0.0 and 1.0 / d <= 260.0 {
+                                fxc_hazeSample(x, y, haze)
+                                if haze[0] != 0.0 or haze[1] != 0.0 or haze[2] != 0.0 {
+                                    let c: u32 = color[di]
+                                    let mut r: f32 = (c & 255) as f32 + haze[0]
+                                    let mut g: f32 = ((c >> 8) & 255) as f32 + haze[1]
+                                    let mut b: f32 = ((c >> 16) & 255) as f32 + haze[2]
+                                    if r > 255.0 { r = 255.0 }
+                                    if g > 255.0 { g = 255.0 }
+                                    if b > 255.0 { b = 255.0 }
+                                    color[di] = (r as u32) | ((g as u32) << 8) | ((b as u32) << 16) | 4278190080
+                                }
+                            }
+                            x = x + 1
+                        }
+                    }
+                    y = y + 1
+                }
+            }
+            gx = gx + 1
+        }
+        gy = gy + 1
+    }
+}
+
+# Haze for the sky pixels too: the cone in front of the car shows against the sky only through fog, which
+# the sky pixels do not have, so the sky is left alone.
+
+# ---- frame preparation (after the camera is set, before the pass) ---------------------------------------
+
+# Projects every light into a pixel rectangle (conservative) so the pass visits only the lights that can
+# reach a pixel. Called by fx_scene_prepare.
+function fxc_lightRects(w: i32, h: i32) -> void {
+    let cx: f32 = (w as f32) * 0.5
+    let cy: f32 = (h as f32) * 0.5
+    for i in 0 to fxc_nlt {
+        let lo: i32 = i * LT_STRIDE
+        let q: i32 = i * 4
+        let lx: f32 = fxc_lt[lo + 1]
+        let ly: f32 = fxc_lt[lo + 2]
+        let lz: f32 = fxc_lt[lo + 3]
+        let r: f32 = fxc_lt[lo + 12]
+        let zc: f32 = lx * fxc_env[6] + ly * fxc_env[7] + lz * fxc_env[8]
+        if zc + r < 0.2 {
+            fxc_lr[q] = 1
+            fxc_lr[q + 1] = 1
+            fxc_lr[q + 2] = 0
+            fxc_lr[q + 3] = 0
+            continue
+        }
+        if zc - r < 0.5 {
+            fxc_lr[q] = 0
+            fxc_lr[q + 1] = 0
+            fxc_lr[q + 2] = w - 1
+            fxc_lr[q + 3] = h - 1
+            continue
+        }
+        let xv: f32 = lx * fxc_env[0] + ly * fxc_env[1] + lz * fxc_env[2]
+        let yv: f32 = lx * fxc_env[3] + ly * fxc_env[4] + lz * fxc_env[5]
+        let pr: f32 = r / (zc - r) * fxc_env[11] + 2.0
+        let pry: f32 = r / (zc - r) * fxc_env[12] + 2.0
+        let sx: f32 = cx + xv / zc * fxc_env[11]
+        let sy: f32 = cy - yv / zc * fxc_env[12]
+        let mut x0: f32 = sx - pr
+        let mut x1: f32 = sx + pr
+        let mut y0: f32 = sy - pry
+        let mut y1: f32 = sy + pry
+        if x0 < 0.0 {
+            x0 = 0.0
+        }
+        if y0 < 0.0 {
+            y0 = 0.0
+        }
+        if x1 > (w as f32) - 1.0 {
+            x1 = (w as f32) - 1.0
+        }
+        if y1 > (h as f32) - 1.0 {
+            y1 = (h as f32) - 1.0
+        }
+        fxc_lr[q] = x0 as i32
+        fxc_lr[q + 1] = y0 as i32
+        fxc_lr[q + 2] = x1 as i32
+        fxc_lr[q + 3] = y1 as i32
+    }
+    for y in 0 to h {
+        fxc_lightRowCounts[y] = 0
+    }
+    if !fxc_lightRowListOn {
+        return
+    }
+    for li in 0 to fxc_nlt {
+        let q: i32 = li * 4
+        if fxc_lr[q] > fxc_lr[q + 2] or fxc_lr[q + 1] > fxc_lr[q + 3] {
+            continue
+        }
+        for y in fxc_lr[q + 1] to fxc_lr[q + 3] + 1 {
+            let slot: i32 = y * LT_MAX + (fxc_lightRowCounts[y] as i32)
+            fxc_lightRowList[slot] = li as u8
+            fxc_lightRowCounts[y] = (fxc_lightRowCounts[y] as i32 + 1) as u8
+        }
+    }
+}
+
+# Reads the renderer state and prepares the tile maps and the haze buffer. Call after rr_render and
+# before fx_scene_band. snapshot copies the colour buffer for reflections.
+export function fx_scene_prepare(wetOn: bool, hazeRho: f64, doShadow: bool, doLights: bool) -> void {
+    let t0: f64 = rr_now_ms()
+    rr_env_fx(fxc_env)
+    let w: i32 = rr_width()
+    let h: i32 = rr_height()
+    fxc_doShadow = doShadow
+    fxc_doLights = doLights
+    fxc_wetOn = wetOn
+    fxc_nightK = fxc_nightFactor()
+    fxc_tile = if fxc_wetTileOverride > 0 { fxc_wetTileOverride } else { if w > 640 { 16 } else { 8 } }
+    fxc_wetTW = (w + fxc_tile - 1) / fxc_tile
+    fxc_wetTH = (h + fxc_tile - 1) / fxc_tile
+    fxc_lightRects(w, h)
+    if doShadow and fxc_shadowsOn {
+        fxs_growTiles(fxc_occ0, fxc_occNear0, OCC0_N, fxc_occBox)
+        fxs_growTiles(fxc_occ1, fxc_occNear1, OCC1_N, &fxc_occBox[4])
+    }
+    let color: ptr<u32> = rr_color_ptr()
+    let tWet0: f64 = rr_now_ms()
+    if wetOn and fxc_doWet and fxc_env[32] > 0.05 {
+        if fxc_ssrOn {
+            for i in 0 to w * h {
+                fxc_snap[i] = color[i]
+            }
+        }
+        fxc_wetColumns(w)
+        fx_counter_reset(6)
+        fx_run(fxc_wetTilesWorker as ptr<i8>)
+    }
+    fxc_msWetTiles = rr_now_ms() - tWet0
+    fxc_hazeOn = hazeRho > 0.10 and fxc_nlt > 0 and doLights
+    fxc_hazeRho = hazeRho as f32
+    fxc_hazeGpuUsed = false
+    fxc_sceneNeeded = (doShadow and fxc_shadowsOn) or (wetOn and fxc_doWet and fxc_env[32] > 0.05) or (doLights and fxc_nlt > 0) or fxc_hazeOn or (fxc_isMoon and fxc_moonK > 0.0) or fxc_snow > 0.01
+    let tHaze0: f64 = rr_now_ms()
+    if fxc_hazeOn {
+        fxc_hazeW = (w + 3) / 4
+        fxc_hazeH = (h + 3) / 4
+        if fxc_hazeGpuOn {
+            fxc_hazeGpuUsed = rr_metal_haze(w, h, fxc_hazeW, fxc_hazeH, fxc_nlt, fxc_hazeRho, rr_depth_ptr(), fxc_env, fxc_lt, fxc_lr, fxc_haze, fxc_hazeActive)
+        }
+        if !fxc_hazeGpuUsed {
+            fx_counter_reset(5)
+            fx_run(fxc_hazeWorker as ptr<i8>)
+        }
+        fxc_hazeBuildRowMask(w, h)
+    }
+    fxc_msHaze = rr_now_ms() - tHaze0
+    fxc_msScenePrepare = rr_now_ms() - t0
+}
+
+export function fx_scene_prepare_ms() -> f64 {
+    return fxc_msScenePrepare
+}
+
+export function fx_wet_tiles_ms() -> f64 {
+    return fxc_msWetTiles
+}
+
+export function fx_haze_ms() -> f64 {
+    return fxc_msHaze
+}
+
+export function fx_set_haze_gpu_enabled(on: bool) -> void {
+    fxc_hazeGpuOn = on
+}
+
+export function fx_set_haze_row_skip_enabled(on: bool) -> void {
+    fxc_hazeRowSkipOn = on
+}
+
+export function fx_set_light_row_list_enabled(on: bool) -> void {
+    fxc_lightRowListOn = on
+}
+
+export function fx_haze_gpu_used() -> bool {
+    return fxc_hazeGpuUsed
+}
+
+export function fx_haze_gpu_ms() -> f64 {
+    return if fxc_hazeGpuUsed { rr_metal_haze_ms(0) } else { 0.0 }
+}
+
+export function fx_haze_gpu_total_ms() -> f64 {
+    return if fxc_hazeGpuUsed { rr_metal_haze_ms(1) } else { 0.0 }
+}
+
+export function fx_haze_ptr() -> ptr<f32> {
+    return fxc_haze
+}
+
+export function fx_env(k: i32) -> f64 {
+    return fxc_env[k] as f64
+}
+
+export function fx_env_ptr() -> ptr<f32> {
+    return fxc_env
+}
+
+export function fx_snapshot_ptr() -> ptr<u32> {
+    return fxc_snap
+}
+
+export function fx_set_shadows(on: bool, far: f64) -> void {
+    fxc_shadowsOn = on
+    fxc_shadowFar = far as f32
+}
+
+# Disables screen-space puddle reflections for the emergency quality tier. Wet sky reflection remains.
+export function fx_set_ssr_enabled(on: bool) -> void {
+    fxc_ssrOn = on
+}
+
+# Tile size for the wet road mask. Zero selects the resolution-based default.
+export function fx_set_wet_tile_size(tile: i32) -> void {
+    fxc_wetTileOverride = if tile == 8 or tile == 12 or tile == 16 { tile } else { 0 }
+}
+
+export function fx_set_snow_cover(c: f64) -> void {
+    fxc_snow = c as f32
+}
+
+export function fx_camera_world(k: i32) -> f64 {
+    if k == 0 {
+        return fxc_camx
+    }
+    if k == 1 {
+        return fxc_camy
+    }
+    return fxc_camz
+}
+
+function fxc_sceneWorker(arg: ptr<i8>) -> void {
+    let h: i32 = rr_height()
+    let bandH: i32 = fxc_sceneBandH
+    let snow: bool = fxc_snow > 0.01
+    # each worker takes its own set of row arrays
+    let slot: i32 = fx_next(20)
+    if slot < 0 or slot >= ROW_SLOTS - 1 {
+        return
+    }
+    let sc: ptr<f32> = &fxc_rowBuf[slot * ROW_ARRAYS * fxc_rowStride]
+    while true {
+        let b: i32 = fx_next(4)
+        let y0: i32 = b * bandH
+        if y0 >= h {
+            break
+        }
+        let mut y1: i32 = y0 + bandH
+        if y1 > h {
+            y1 = h
+        }
+        for y in y0 to y1 {
+            fxc_sceneRow(y, snow, sc)
+        }
+        fxc_hazeCompositeBand(y0, y1)
+    }
+}
+
+# Runs the scene pass over the whole image on the render threads.
+export function fx_scene_run() -> void {
+    let t0: f64 = rr_now_ms()
+    if !fxc_sceneNeeded {
+        fxc_msSceneRun = 0.0
+        return
+    }
+    fx_counter_reset(4)
+    fx_counter_reset(20)
+    fx_run(fxc_sceneWorker as ptr<i8>)
+    fxc_msSceneRun = rr_now_ms() - t0
+}
+
+export function fx_scene_run_ms() -> f64 {
+    return fxc_msSceneRun
+}
+
+# Scene pass row chunk height. Larger chunks reduce scheduling overhead; smaller chunks
+# improve load balance when effects occupy only part of the image.
+export function fx_set_scene_band_height(rows: i32) -> void {
+    if rows == 8 or rows == 16 or rows == 32 {
+        fxc_sceneBandH = rows
+    }
+}
+
+# Number of tiles of the last wet map whose road coverage is above 0.5 (for tests).
+export function fx_wet_tile_count() -> i32 {
+    let mut n: i32 = 0
+    for i in 0 to fxc_wetTW * fxc_wetTH {
+        if fxc_wetTiles[i * 2] > 0.5 {
+            n = n + 1
+        }
+    }
+    return n
+}

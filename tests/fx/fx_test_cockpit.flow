@@ -1,0 +1,277 @@
+# Cockpit and mirrors. The steering wheel of the interior turns with the wheel angle (the 12 o'clock mark moves to
+# the left for a left turn). The rear view mirror shows the scene behind the car mirrored: an object behind and to the
+# left of the car shows on the left of the mirror. The mirror count follows the toggle and the cost cap. The camera
+# modes give different eyes and a field of view that opens with speed.
+import world.terrain { wtHeight }
+import world.scene { wscInit, wscSetDetail, wscBegin }
+import world.weather { wwSet }
+import render.raster { rr_set_size, rr_set_post, rr_add_soup, rr_color_ptr, rr_resolve, rr_write_ppm, rr_out_ptr }
+import fx.fxcore { FxConfig, FxIn, fx_config_new, fx_in_new, fx_terrain_warm }
+import fx.fxframe { fx_open, fx_frame_begin, fx_frame_end, fx_draw_car, fx_draw_world, fx_set_chase, fx_cam, fx_fov, fx_mirror_count, fx_mirror_id, fx_mirror_begin, fx_mirror_cam, fx_mirror_fov, fx_mirror_end, fx_mirror_pixel, fx_mirror_size, fx_mirror_cap, fx_mirror_skip }
+
+extern {
+    function calloc(n: i64, size: i64) -> ptr<void>
+    function printf(fmt: string, ...) -> i32
+}
+
+let mut g_pos: ptr<f32> = null
+let mut g_col: ptr<u32> = null
+let mut g_idx: ptr<i32> = null
+
+# A red wall piece in the world, at (x, z), 2 m wide and 2 m high, facing along x.
+function red_quad(camx: f64, camz: f64, x: f64, y: f64, z: f64) -> void {
+    if g_pos == null {
+        g_pos = calloc(12, 4) as ptr<f32>
+        g_col = calloc(4, 4) as ptr<u32>
+        g_idx = calloc(6, 4) as ptr<i32>
+    }
+    for k in 0 to 4 {
+        let dz: f64 = if k == 0 or k == 3 { -1.0 } else { 1.0 }
+        let dy: f64 = if k >= 2 { 2.0 } else { 0.0 }
+        g_pos[k * 3] = (x - camx) as f32
+        g_pos[k * 3 + 1] = (y + dy) as f32
+        g_pos[k * 3 + 2] = (z + dz - camz) as f32
+        g_col[k] = 255 | 4278190080
+    }
+    g_idx[0] = 0
+    g_idx[1] = 1
+    g_idx[2] = 2
+    g_idx[3] = 0
+    g_idx[4] = 2
+    g_idx[5] = 3
+    rr_add_soup(g_pos, g_col, g_idx, 4, 2, true, 0)
+}
+
+function place(fi: ptr<FxIn>, x: f64) -> void {
+    let y: f64 = wtHeight(x, 0.0) + 0.55
+    fi.px = x
+    fi.py = y
+    fi.pz = 0.0
+    fi.fx = 1.0
+    fi.uy = 1.0
+    fi.rz = 1.0
+    fi.speed = 25.0
+    fi.vx = 25.0
+    fi.rpm = 3000.0
+    fi.dt = 1.0 / 30.0
+    fi.hours = 11.0
+}
+
+function frame(c: ptr<FxConfig>, fi: ptr<FxIn>, w: i32, h: i32, withRed: bool) -> void {
+    fx_set_chase(fi.px - 7.0, wtHeight(fi.px - 7.0, 0.0) + 2.6, 0.0, 7.0, -2.0, 0.0)
+    fx_frame_begin(c, fi)
+    let nm: i32 = fx_mirror_count(c)
+    for k in 0 to nm {
+        let id: i32 = fx_mirror_id(k)
+        fx_mirror_begin(id, fi, w)
+        wscSetDetail(0.7, 3000.0, 60.0, 600.0)
+        wscBegin(fx_mirror_cam(id, 0), fx_mirror_cam(id, 1), fx_mirror_cam(id, 2), fx_mirror_cam(id, 3), fx_mirror_cam(id, 4), fx_mirror_cam(id, 5), fx_mirror_fov(id), fi.hours, 6, 2)
+        if withRed {
+            red_quad(fx_mirror_cam(id, 0), fx_mirror_cam(id, 2), fi.px - 14.0, wtHeight(fi.px - 14.0, -3.5), -3.5)
+        }
+        fx_mirror_end(id)
+    }
+    rr_set_size(w, h)
+    rr_set_post(1, 0.12)
+    wscSetDetail(3.0, 6000.0, 130.0, 1100.0)
+    wscBegin(fx_cam(0), fx_cam(1), fx_cam(2), fx_cam(3), fx_cam(4), fx_cam(5), fx_fov(), fi.hours, 24, 10)
+    fx_draw_world(c, fi)
+    fx_frame_end(c, fi, w, h)
+    fi.time = fi.time + fi.dt
+}
+
+# Centroid x and count of bright pixels of the wheel mark: light grey, in the rim band of the lower middle.
+function mark_centroid(w: i32, h: i32) -> f64 {
+    let col: ptr<u32> = rr_color_ptr()
+    let mut sx: f64 = 0.0
+    let mut n: f64 = 0.0
+    for y in (h * 76) / 100 to h - 2 {
+        for x in w / 4 to (w * 3) / 4 {
+            let c: u32 = col[y * w + x]
+            let r: u32 = c & 255
+            let g: u32 = (c >> 8) & 255
+            let b: u32 = (c >> 16) & 255
+            if r > 190 and g > 190 and b > 190 and y < h - 2 {
+                sx = sx + (x as f64)
+                n = n + 1.0
+            }
+        }
+    }
+    if n < 1.0 {
+        return -1.0
+    }
+    return sx / n
+}
+
+function main() -> i32 {
+    if !wscInit() or !fx_open(5120, 2880) {
+        println("FAIL init")
+        return 1
+    }
+    wwSet(0, true)
+    let c: ptr<FxConfig> = fx_config_new()
+    let fi: ptr<FxIn> = fx_in_new()
+    let mut fails: i32 = 0
+    let w: i32 = 960
+    let h: i32 = 600
+    c.cam = 3
+    c.post = 0
+    c.shadows = 0
+    c.particles = 0
+    c.precip = 0
+    place(fi, 100.0)
+    fx_mirror_cap(1000.0)
+    fx_terrain_warm(2000)
+    # wheel marker
+    fi.wheel_angle = 0.0
+    for f in 0 to 4 {
+        frame(c, fi, w, h, false)
+    }
+    let m0: f64 = mark_centroid(w, h)
+    rr_write_ppm("scratch/fx_cockpit0.ppm", w, h)
+    fi.wheel_angle = 0.9
+    for f in 0 to 4 {
+        frame(c, fi, w, h, false)
+    }
+    let m1: f64 = mark_centroid(w, h)
+    rr_write_ppm("scratch/fx_cockpit1.ppm", w, h)
+    fi.wheel_angle = -0.9
+    for f in 0 to 4 {
+        frame(c, fi, w, h, false)
+    }
+    let m2: f64 = mark_centroid(w, h)
+    printf("wheel mark centroid x at angle 0, +0.9 rad (left), -0.9 rad: %.1f %.1f %.1f (image width %d)\n", m0, m1, m2, w)
+    if m0 < 0.0 or m1 < 0.0 or m2 < 0.0 or !(m1 < m0 - 20.0 and m2 > m0 + 20.0) {
+        println("FAIL the wheel mark does not follow the wheel angle")
+        fails = fails + 1
+    }
+    # mirror: a red wall behind and to the left shows on the left of the rear view mirror
+    fi.wheel_angle = 0.0
+    frame(c, fi, w, h, true)
+    let mw: i32 = fx_mirror_size(0, 0)
+    let mh: i32 = fx_mirror_size(0, 1)
+    let mut rx: f64 = 0.0
+    let mut rn: f64 = 0.0
+    for y in 0 to mh {
+        for x in 0 to mw {
+            let p: u32 = fx_mirror_pixel(0, x, y)
+            let r: u32 = p & 255
+            let g: u32 = (p >> 8) & 255
+            let b: u32 = (p >> 16) & 255
+            if r > 200 and g < 60 and b < 60 {
+                rx = rx + (x as f64)
+                rn = rn + 1.0
+            }
+        }
+    }
+    printf("rear view mirror %d x %d: red pixels %.0f, mean x %.1f\n", mw, mh, rn, if rn > 0.0 { rx / rn } else { -1.0 })
+    if rn < 20.0 or rx / rn > (mw as f64) * 0.5 {
+        println("FAIL the mirror does not show the left-rear object on the left")
+        fails = fails + 1
+    }
+    # toggle and cost cap
+    c.mirrors = 0
+    let n0: i32 = fx_mirror_count(c)
+    c.mirrors = 1
+    let n1: i32 = fx_mirror_count(c)
+    println("mirror renders with the toggle off and on:")
+    println(n0)
+    println(n1)
+    if n0 != 0 or n1 != 3 {
+        println("FAIL mirror toggle")
+        fails = fails + 1
+    }
+    fx_mirror_cap(0.0001)
+    let mut total: i32 = 0
+    for f in 0 to 24 {
+        frame(c, fi, w, h, false)
+        total = total + 0
+    }
+    println("mirror update skip after the cap was set to 0.1 us:")
+    println(fx_mirror_skip())
+    if fx_mirror_skip() < 2 {
+        println("FAIL the cost cap does not lower the mirror rate")
+        fails = fails + 1
+    }
+    fx_mirror_cap(1000.0)
+    # cameras
+    let mut eyes: array<f64, 4> = [0.0, 0.0, 0.0, 0.0]
+    let mut fovs: array<f64, 4> = [0.0, 0.0, 0.0, 0.0]
+    for cam in 0 to 4 {
+        c.cam = cam
+        c.mirrors = 0
+        fi.speed = 2.0
+        for f in 0 to 40 {
+            frame(c, fi, 320, 200, false)
+        }
+        eyes[cam] = fx_cam(0) - fi.px
+        fovs[cam] = fx_fov()
+    }
+    println("eye offset along x and field of view at 2 m/s for chase, hood, bumper, cockpit:")
+    println(eyes[0])
+    println(eyes[1])
+    println(eyes[2])
+    println(eyes[3])
+    println(fovs[0])
+    println(fovs[1])
+    println(fovs[2])
+    println(fovs[3])
+    if !(eyes[0] < -3.0 and eyes[1] > 0.7 and eyes[2] > eyes[1] and eyes[3] < 0.5 and eyes[3] > -0.5) {
+        println("FAIL camera eyes")
+        fails = fails + 1
+    }
+    c.cam = 0
+    fi.speed = 27.7777777778
+    for f in 0 to 90 {
+        frame(c, fi, 320, 200, false)
+    }
+    printf("field of view at 100 km/h, chase: %.1f degrees (base %.1f)\n", fx_fov(), fovs[0])
+    if fx_fov() < fovs[0] + 4.0 {
+        println("FAIL road-speed motion cue")
+        fails = fails + 1
+    }
+    # shake: small, present when on, absent when off
+    c.cam = 1
+    fi.speed = 30.0
+    fi.roughness = 0.8
+    let mut spread: array<f64, 2> = [0.0, 0.0]
+    for on in 0 to 2 {
+        c.shake = on
+        let mut lo: f64 = 1.0e9
+        let mut hi: f64 = -1.0e9
+        for f in 0 to 60 {
+            frame(c, fi, 160, 100, false)
+            let y: f64 = fx_cam(1) - fi.py
+            if y < lo {
+                lo = y
+            }
+            if y > hi {
+                hi = y
+            }
+        }
+        spread[on] = hi - lo
+    }
+    printf("eye height spread over 2 s on a rough road at 30 m/s, shake off and on: %.5f %.5f m\n", spread[0], spread[1])
+    if spread[0] > 0.0001 or spread[1] < 0.002 or spread[1] > 0.05 {
+        println("FAIL camera shake")
+        fails = fails + 1
+    }
+    c.shake = 1
+    fi.roughness = 0.0
+    c.cam = 0
+    fi.speed = 55.0
+    for f in 0 to 90 {
+        frame(c, fi, 320, 200, false)
+    }
+    println("field of view at 55 m/s, chase (base 62):")
+    println(fx_fov())
+    if fx_fov() < fovs[0] + 5.5 or fx_fov() > fovs[0] + 6.1 {
+        println("FAIL high-speed motion cue")
+        fails = fails + 1
+    }
+    if fails == 0 {
+        println("PASS fx_test_cockpit")
+        return 0
+    }
+    return 1
+}

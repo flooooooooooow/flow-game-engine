@@ -1,0 +1,176 @@
+# Fixed 720x450 render scale with a 2880x1800 output, approximating the emergency app tier.
+# Full scene shadows are off. Wet night lighting, particles and post remain on.
+
+import world.terrain { wtHeight }
+import world.scene { wscInit, wscSetDetail, wscBegin }
+import world.weather { wwSet, wwUpdate }
+import render.raster { rr_now_ms, rr_set_size, rr_set_post, rr_set_threads, rr_stage_ms, rr_sky_ms, rr_gpu_ms }
+import fx.fxcore { FxConfig, FxIn, fx_config_new, fx_in_new, fx_config_default, fx_set_ssr_enabled, fx_set_wet_tile_size, fx_set_scene_band_height, fx_light_count, fx_scene_prepare_ms, fx_scene_run_ms, fx_set_haze_gpu_enabled, fx_set_haze_row_skip_enabled, fx_set_light_row_list_enabled, fx_haze_gpu_ms, fx_haze_gpu_total_ms }
+import fx.fxframe { fx_open, fx_frame_begin, fx_frame_end, fx_draw_car, fx_draw_world, fx_set_chase, fx_cam, fx_fov, fx_ms }
+import fx.fxpost { fx_post_set_quality }
+
+extern {
+    function printf(fmt: string, ...) -> i32
+    function getenv(name: string) -> ptr<u8>
+    function atoi(value: ptr<u8>) -> i32
+}
+
+function place(fi: ptr<FxIn>, x: f64) -> void {
+    let y: f64 = wtHeight(x, 0.0) + 0.55
+    fi.px = x
+    fi.py = y
+    fi.pz = 0.0
+    fi.speed = 24.0
+    fi.vx = 24.0
+    fi.rpm = 3800.0
+    fi.throttle = 0.6
+    fi.surface = 1
+}
+
+function main() -> i32 {
+    if !wscInit() or !fx_open(5120, 2880) {
+        return 1
+    }
+    let requestedWidth: ptr<u8> = getenv("FLOW_BENCH_WIDTH")
+    let requestedHeight: ptr<u8> = getenv("FLOW_BENCH_HEIGHT")
+    let mut width: i32 = if requestedWidth != null { atoi(requestedWidth) } else { 720 }
+    let mut height: i32 = if requestedHeight != null { atoi(requestedHeight) } else { 450 }
+    if width < 320 or width > 1440 or height < 200 or height > 900 {
+        width = 720
+        height = 450
+    }
+    let requested: ptr<u8> = getenv("FLOW_BENCH_WORKERS")
+    let mut workers: i32 = if requested != null { atoi(requested) } else { 12 }
+    if workers < 1 or workers > 14 {
+        workers = 12
+    }
+    let requestedBand: ptr<u8> = getenv("FLOW_BENCH_SCENE_BAND")
+    let mut sceneBand: i32 = if requestedBand != null { atoi(requestedBand) } else { 16 }
+    if sceneBand != 8 and sceneBand != 16 and sceneBand != 32 {
+        sceneBand = 16
+    }
+    let bandSweepRequest: ptr<u8> = getenv("FLOW_BENCH_BAND_SWEEP")
+    let bandSweep: bool = bandSweepRequest != null and bandSweepRequest[0] == 49 and bandSweepRequest[1] == 0
+    let c: ptr<FxConfig> = fx_config_new()
+    let fi: ptr<FxIn> = fx_in_new()
+    fx_config_default(c)
+    c.cam = 0
+    c.shadows = 0
+    c.shadow_distance = 24.0
+    c.particles = 1
+    c.particle_cap = 250
+    c.precip = 1
+    c.wet = 1
+    c.lights = 1
+    c.post = 1
+    c.mirrors = 0
+    c.car_details = 0
+    c.master = 1
+    c.auto_lights = 1
+    c.headlights = 1
+    fx_set_ssr_enabled(false)
+    let hazeGpuRequest: ptr<u8> = getenv("FLOW_BENCH_HAZE_GPU")
+    fx_set_haze_gpu_enabled(hazeGpuRequest == null or hazeGpuRequest[0] != 48)
+    fx_set_wet_tile_size(16)
+    fx_set_scene_band_height(sceneBand)
+    wwSet(2, true)
+    rr_set_threads(workers)
+    rr_set_size(width, height)
+    rr_set_post(0, 0.12)
+    wscSetDetail(1.65, 750.0, 110.0, 1000.0)
+    fx_post_set_quality(3)
+    let sweepRequest: ptr<u8> = getenv("FLOW_BENCH_SWEEP")
+    let sweep: bool = sweepRequest != null and sweepRequest[0] == 49 and sweepRequest[1] == 0
+    let rowSweepRequest: ptr<u8> = getenv("FLOW_BENCH_HAZE_ROW_SWEEP")
+    let rowSweep: bool = rowSweepRequest != null and rowSweepRequest[0] == 49 and rowSweepRequest[1] == 0
+    let lightSweepRequest: ptr<u8> = getenv("FLOW_BENCH_LIGHT_ROW_SWEEP")
+    let lightSweep: bool = lightSweepRequest != null and lightSweepRequest[0] == 49 and lightSweepRequest[1] == 0
+    let wetSweepRequest: ptr<u8> = getenv("FLOW_BENCH_WET_SWEEP")
+    let wetSweep: bool = wetSweepRequest != null and wetSweepRequest[0] == 49 and wetSweepRequest[1] == 0
+    let wetRequest: ptr<u8> = getenv("FLOW_BENCH_WET")
+    let wetEnabled: bool = wetRequest == null or wetRequest[0] != 48
+    let mut totals: array<f64, 3> = [0.0, 0.0, 0.0]
+    let mut worldBuilds: array<f64, 3> = [0.0, 0.0, 0.0]
+    let mut transforms: array<f64, 3> = [0.0, 0.0, 0.0]
+    let mut rasters: array<f64, 3> = [0.0, 0.0, 0.0]
+    let mut skies: array<f64, 3> = [0.0, 0.0, 0.0]
+    let mut resolves: array<f64, 3> = [0.0, 0.0, 0.0]
+    let mut begins: array<f64, 3> = [0.0, 0.0, 0.0]
+    let mut fxEnds: array<f64, 3> = [0.0, 0.0, 0.0]
+    let mut scenePasses: array<f64, 3> = [0.0, 0.0, 0.0]
+    let mut scenePrepares: array<f64, 3> = [0.0, 0.0, 0.0]
+    let mut hazeGpuTimes: array<f64, 3> = [0.0, 0.0, 0.0]
+    let mut hazeGpuTotalTimes: array<f64, 3> = [0.0, 0.0, 0.0]
+    let mut scenePixels: array<f64, 3> = [0.0, 0.0, 0.0]
+    let mut particleTimes: array<f64, 3> = [0.0, 0.0, 0.0]
+    let mut postTimes: array<f64, 3> = [0.0, 0.0, 0.0]
+    let mut gpuTimes: array<f64, 3> = [0.0, 0.0, 0.0]
+    let mut waitTimes: array<f64, 3> = [0.0, 0.0, 0.0]
+    let mut readbackTimes: array<f64, 3> = [0.0, 0.0, 0.0]
+    let mut scaleTimes: array<f64, 3> = [0.0, 0.0, 0.0]
+    let mut measuredFrames: array<i32, 3> = [0, 0, 0]
+    let frames: i32 = if sweep { 150 } else { if rowSweep or lightSweep or wetSweep or bandSweep { 100 } else { 50 } }
+    let warmup: i32 = if sweep { 30 } else { if rowSweep or lightSweep or wetSweep or bandSweep { 20 } else { 10 } }
+    for f in 0 to frames {
+        let group: i32 = if sweep { f % 3 } else { if rowSweep or lightSweep or wetSweep or bandSweep { f % 2 } else { 0 } }
+        if bandSweep {
+            sceneBand = if group == 0 { 16 } else { 32 }
+            fx_set_scene_band_height(sceneBand)
+        }
+        if rowSweep {
+            fx_set_haze_row_skip_enabled(group == 0)
+        }
+        if lightSweep {
+            fx_set_light_row_list_enabled(group == 0)
+        }
+        c.wet = if wetSweep { if group == 0 { 1 } else { 0 } } else { if wetEnabled { 1 } else { 0 } }
+        if sweep {
+            rr_set_threads(if group == 0 { 8 } else { if group == 1 { 12 } else { 14 } })
+        }
+        fi.time = (f as f64) / 30.0
+        fi.dt = 1.0 / 30.0
+        fi.hours = 23.0
+        place(fi, 40.0 + 0.18 * (f as f64))
+        fx_set_chase(fi.px - 7.0, wtHeight(fi.px - 7.0, 0.0) + 2.6, 0.0, 7.0, -2.0, 0.0)
+        let t0: f64 = rr_now_ms()
+        fx_frame_begin(c, fi)
+        let tw0: f64 = rr_now_ms()
+        wscBegin(fx_cam(0), fx_cam(1), fx_cam(2), fx_cam(3), fx_cam(4), fx_cam(5), fx_fov(), 23.0, 24, 10)
+        let tw1: f64 = rr_now_ms()
+        fx_draw_car(c, fi)
+        fx_draw_world(c, fi)
+        fx_frame_end(c, fi, 2880, 1800)
+        wwUpdate(1.0 / 30.0)
+        let elapsed: f64 = rr_now_ms() - t0
+        if f >= warmup {
+            totals[group] = totals[group] + elapsed
+            worldBuilds[group] = worldBuilds[group] + (tw1 - tw0)
+            transforms[group] = transforms[group] + rr_stage_ms(0)
+            rasters[group] = rasters[group] + rr_stage_ms(1)
+            skies[group] = skies[group] + rr_sky_ms()
+            resolves[group] = resolves[group] + rr_stage_ms(2)
+            begins[group] = begins[group] + fx_ms(0)
+            fxEnds[group] = fxEnds[group] + fx_ms(1)
+            scenePasses[group] = scenePasses[group] + fx_ms(4)
+            scenePrepares[group] = scenePrepares[group] + fx_scene_prepare_ms()
+            hazeGpuTimes[group] = hazeGpuTimes[group] + fx_haze_gpu_ms()
+            hazeGpuTotalTimes[group] = hazeGpuTotalTimes[group] + fx_haze_gpu_total_ms()
+            scenePixels[group] = scenePixels[group] + fx_scene_run_ms()
+            particleTimes[group] = particleTimes[group] + fx_ms(5)
+            postTimes[group] = postTimes[group] + fx_ms(3)
+            gpuTimes[group] = gpuTimes[group] + rr_gpu_ms(2)
+            waitTimes[group] = waitTimes[group] + rr_gpu_ms(3)
+            readbackTimes[group] = readbackTimes[group] + rr_gpu_ms(4)
+            scaleTimes[group] = scaleTimes[group] + rr_gpu_ms(6)
+            measuredFrames[group] = measuredFrames[group] + 1
+        }
+    }
+    let groups: i32 = if sweep { 3 } else { if rowSweep or lightSweep or wetSweep or bandSweep { 2 } else { 1 } }
+    for g in 0 to groups {
+        let measured: f64 = measuredFrames[g] as f64
+        let reportWorkers: i32 = if sweep { if g == 0 { 8 } else { if g == 1 { 12 } else { 14 } } } else { workers }
+        let reportBand: i32 = if bandSweep { if g == 0 { 16 } else { 32 } } else { sceneBand }
+        printf("ADAPTIVE_FX backend=%s internal=%dx%d output=2880x1800 workers=%d scene_band=%d samples=%d haze_row_skip=%s light_row_list=%s wet=%s wet_tile=16 lights=%d frame=%.3f world_build=%.3f transform=%.3f raster_effects=%.3f sky=%.3f resolve=%.3f fx_begin=%.3f fx_end=%.3f scene_pass=%.3f scene_prepare=%.3f haze_gpu=%.3f haze_gpu_total=%.3f scene_pixels=%.3f particles=%.3f post=%.3f gpu=%.3f wait=%.3f readback=%.3f upscale=%.3f\n", if rr_gpu_ms(2)>0.0 { "metal" } else { "cpu" }, width, height, reportWorkers, reportBand, measuredFrames[g], if rowSweep { if g == 0 { "on" } else { "off" } } else { "on" }, if lightSweep { if g == 0 { "on" } else { "off" } } else { "on" }, if wetSweep { if g == 0 { "on" } else { "off" } } else { if wetEnabled { "on" } else { "off" } }, fx_light_count(), totals[g]/measured, worldBuilds[g]/measured, transforms[g]/measured, rasters[g]/measured, skies[g]/measured, resolves[g]/measured, begins[g]/measured, fxEnds[g]/measured, scenePasses[g]/measured, scenePrepares[g]/measured, hazeGpuTimes[g]/measured, hazeGpuTotalTimes[g]/measured, scenePixels[g]/measured, particleTimes[g]/measured, postTimes[g]/measured, gpuTimes[g]/measured, waitTimes[g]/measured, readbackTimes[g]/measured, scaleTimes[g]/measured)
+    }
+    return 0
+}

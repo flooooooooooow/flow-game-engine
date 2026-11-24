@@ -1,0 +1,18 @@
+# The ground of the 16 km world along a line, the road network, and the road wetness in rain.
+#   flow run examples/world/hello_world.flow
+
+import world.terrain { wtInit, wtHeight }
+import world.road { wrRoadCount }
+import world.weather { wwSet, wwWetness, WW_RAIN }
+
+function main() -> i32 {
+    wtInit()
+    println("roads:", wrRoadCount())
+    for k in 0 to 5 {
+        let x: f64 = 500.0 * (k as f64)
+        println("ground height at x =", x, "m:", wtHeight(x, 0.0), "m")
+    }
+    wwSet(WW_RAIN, true)
+    println("road wetness in rain:", wwWetness())
+    return 0
+}

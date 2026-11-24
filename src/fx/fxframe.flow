@@ -1,0 +1,2084 @@
+# @module fx.fxframe
+# Realism effects, part 4: the frame sequence the live example calls, the cameras, the cockpit, the mirrors,
+# the windscreen and the details on the car.
+#
+#   fx_open(maxW, maxH)                      once
+#   per frame
+#     fx_frame_begin(cfg, fi)                light, shadows, particles, lights, camera, wipers
+#     mirrors: fx_mirror_count(cfg), then for each one fx_mirror_begin(m), wscBegin(...), fx_mirror_end(m)
+#     wscBegin(fx_cam(0) .. fx_cam(5), fx_fov(), hours, ...)   the world's scene call, with the camera of the effects
+#     fx_draw_car(cfg, fi)                   extra triangles on the car: lamps, plate, brake discs, driver
+#     fx_draw_world(cfg, fi)                 street lamps and lit windows
+#     fx_frame_end(cfg, fi, ow, oh)          render, effects, interior, post, resolve (use it instead of wscFinish)
+#     the HUD, then gfx_blit_rgb
+#
+# The interior is a list of 2D commands (polygons, rings, lines, mirror images) drawn on the image in bands over
+# the render threads, so a view from the cockpit costs a fraction of a millisecond. The rear view and side mirrors
+# are renders of the scene behind the car at about 60 percent of their size on screen, copied into small buffers and
+# flipped. A cost cap lowers their update rate when they take too long.
+#
+# Names carry an fxf prefix.
+
+import "stdlib/concurrent.flow"
+import render.raster { rr_add_soup, rr_pack_rgb, rr_render, rr_resolve, rr_set_size, rr_width, rr_height, rr_color_ptr, rr_now_ms }
+import world.terrain { wtHeight, wtTownAt }
+import world.atmosphere { waWindXNow, waWindZNow }
+import world.road { wrNodeCount, wrNodeX, wrNodeZ, wrNodeKind, wrNodeHeading }
+import world.objects { woQuery }
+import world.weather { wwRain, wwWetness, wwFogDensity, wwPreset, wwTempOffset, wwWindSpeed, wwGustAmount, WW_SNOW }
+import fx.fxcore { FxConfig, FxIn, fx_config_default, fx_init, fx_camera_set, fx_light_from_hours, fx_light_clear, fx_light_add, fx_light_count, fx_shadow_begin, fx_shadow_box, fx_shadow_world, fx_terrain_update, fx_scene_prepare, fx_scene_run, fx_set_shadows, fx_set_snow_cover, fx_night_factor, fx_env_ptr, fx_snapshot_ptr, fx_next, fx_run, fx_counter_reset, fx_in_hub, fx_in_slip, fx_in_slipv, fx_puddle, fx_hash01, fx_sun_elevation }
+import fx.fxparts { fx_slip_intensity, fx_particles_init, fx_particles_reset, fx_particles_emit, fx_particles_update, fx_particles_prepare, fx_particles_run, fx_precip_prepare, fx_particles_spawn, fx_particles_set_cap }
+import fx.fxpost { fx_post_init, fx_post_run }
+
+extern {
+    function calloc(n: i64, size: i64) -> ptr<void>
+    function sqrtf(x: f32) -> f32
+    function floorf(x: f32) -> f32
+    function expf(x: f32) -> f32
+    function sinf(x: f32) -> f32
+    function cosf(x: f32) -> f32
+}
+
+# ---- state ------------------------------------------------------------------------------------------------------
+
+const MIR_MAXW: i32 = 512
+const MIR_MAXH: i32 = 200
+const CMD_STRIDE: i32 = 32
+const CMD_MAX: i32 = 96
+const DROPS: i32 = 170
+
+let mut ff_ready: bool = false
+let mut ff_frame: i32 = 0
+# car geometry in body metres from the centre of mass
+let mut ff_front: f64 = 1.9
+let mut ff_rear: f64 = -2.22
+let mut ff_halfW: f64 = 0.58
+let mut ff_lampH: f64 = 0.06
+let mut ff_tailH: f64 = 0.13
+let mut ff_plateH: f64 = 0.0
+let mut ff_plateRear: f64 = -2.4
+let mut ff_plateFront: f64 = 2.2
+# camera
+let mut ff_eye: ptr<f64> = null
+let mut ff_dir: ptr<f64> = null
+let mut ff_fov: f64 = 62.0
+let mut ff_fovInit: bool = false
+
+# Camera-only speed cue. World positions and vehicle velocity stay in SI units.
+# Keep the high-speed cue modest. A wide FOV makes road features look smaller and
+# reduces their screen-space travel, which makes the SI-correct world feel slow.
+const FF_SPEED_FOV_DELTA: f64 = 6.0
+const FF_SPEED_FOV_START: f64 = 4.0
+const FF_SPEED_FOV_FULL: f64 = 30.0
+let mut ff_ext: ptr<f64> = null
+let mut ff_extSet: bool = false
+let mut ff_look: f64 = 0.0
+let mut ff_bob: f64 = 0.0
+let mut ff_orbit: f64 = 0.0
+let mut ff_shakeScale: f64 = 1.0
+# lights
+let mut ff_headOn: bool = false
+let mut ff_hazeRho: f64 = 0.0
+let mut ff_night: f64 = 0.0
+let mut ff_lamps: ptr<f32> = null
+let mut ff_nLamps: i32 = 0
+let mut ff_objBuf: ptr<f32> = null
+let mut ff_nBuild: i32 = 0
+let mut ff_build: ptr<f32> = null
+# soups
+let mut fs_pos: ptr<f32> = null
+let mut fs_col: ptr<u32> = null
+let mut fs_idx: ptr<i32> = null
+let mut fs_nv: i32 = 0
+let mut fs_nt: i32 = 0
+let mut fw_pos: ptr<f32> = null
+let mut fw_col: ptr<u32> = null
+let mut fw_idx: ptr<i32> = null
+let mut fw_nv: i32 = 0
+let mut fw_nt: i32 = 0
+# mirrors
+let mut fm_buf: ptr<u32> = null
+let mut fm_w: ptr<i32> = null
+let mut fm_h: ptr<i32> = null
+let mut fm_valid: ptr<i32> = null
+let mut fm_cam: ptr<f64> = null
+let mut fm_cost: f64 = 0.0
+let mut fm_skip: i32 = 0
+let mut fm_capMs: f64 = 3.0
+let mut fm_active: i32 = 0
+let mut fm_which: ptr<i32> = null
+let mut fm_nAct: i32 = 0
+let mut ms_mirror: f64 = 0.0
+# cockpit commands
+let mut fc_cmd: ptr<f32> = null
+let mut fc_n: i32 = 0
+let mut fc_tint: f32 = 1.0
+let mut fc_snapNeeded: bool = false
+# windscreen
+let mut fd_x: ptr<f32> = null
+let mut fd_y: ptr<f32> = null
+let mut fd_r: ptr<f32> = null
+let mut fd_nd: i32 = 0
+let mut fd_phase: f64 = 0.0
+let mut fd_angle: f64 = 0.0
+let mut fd_prevAngle: f64 = 0.0
+let mut fd_active: bool = false
+let mut fd_rng: u32 = 987654321
+let mut fd_acc: f64 = 0.0
+# car visuals
+let mut fv_dirt: f64 = 0.0
+let mut fv_dirtR: f64 = 0.55
+let mut fv_dirtG: f64 = 0.46
+let mut fv_dirtB: f64 = 0.34
+let mut fv_prevSpin: ptr<f64> = null
+let mut fv_blink: bool = false
+let mut fv_prevThrottle: f64 = 0.0
+let mut fv_snow: f64 = 0.0
+let mut fv_engineT: f64 = 0.0
+# timers
+let mut ms_begin: f64 = 0.0
+let mut ms_end: f64 = 0.0
+let mut ms_post: f64 = 0.0
+let mut ms_cockpit: f64 = 0.0
+let mut ms_scenePass: f64 = 0.0
+let mut ms_particlePass: f64 = 0.0
+let mut ms_beginCameraLights: f64 = 0.0
+let mut ms_shadowClear: f64 = 0.0
+let mut ms_terrainShadow: f64 = 0.0
+let mut ms_shadowCasters: f64 = 0.0
+
+function ff_rnd() -> f32 {
+    let mut x: u32 = fd_rng
+    x = x ^ (x << 13)
+    x = x ^ (x >> 17)
+    x = x ^ (x << 5)
+    fd_rng = x
+    return ((x >> 8) as f32) * (1.0 / 16777216.0)
+}
+
+function ff_clamp(a: f64, lo: f64, hi: f64) -> f64 {
+    if a < lo {
+        return lo
+    }
+    if a > hi {
+        return hi
+    }
+    return a
+}
+
+function ff_smooth(a: f64, b: f64, x: f64) -> f64 {
+    let t: f64 = ff_clamp((x - a) / (b - a), 0.0, 1.0)
+    return t * t * (3.0 - 2.0 * t)
+}
+
+function ff_sel(w: i32, a: f64, b: f64, c: f64, d: f64) -> f64 {
+    if w == 0 {
+        return a
+    }
+    if w == 1 {
+        return b
+    }
+    if w == 2 {
+        return c
+    }
+    return d
+}
+
+function ff_abs(a: f64) -> f64 {
+    if a < 0.0 {
+        return 0.0 - a
+    }
+    return a
+}
+
+# ---- open ---------------------------------------------------------------------------------------------------------
+
+export function fx_open(maxW: i32, maxH: i32) -> bool {
+    if ff_ready {
+        return true
+    }
+    if !fx_init(maxW, maxH) {
+        return false
+    }
+    if !fx_particles_init(2600) or !fx_post_init(maxW, maxH) {
+        return false
+    }
+    ff_eye = calloc(4, 8) as ptr<f64>
+    ff_dir = calloc(4, 8) as ptr<f64>
+    ff_ext = calloc(8, 8) as ptr<f64>
+    ff_lamps = calloc(64 * 4, 4) as ptr<f32>
+    ff_objBuf = calloc(4200 * 8, 4) as ptr<f32>
+    ff_build = calloc(160 * 4, 4) as ptr<f32>
+    fs_pos = calloc(2400 * 3, 4) as ptr<f32>
+    fs_col = calloc(2400, 4) as ptr<u32>
+    fs_idx = calloc(2400 * 3, 4) as ptr<i32>
+    fw_pos = calloc(6000 * 3, 4) as ptr<f32>
+    fw_col = calloc(6000, 4) as ptr<u32>
+    fw_idx = calloc(6000 * 3, 4) as ptr<i32>
+    fm_buf = calloc((3 * MIR_MAXW * MIR_MAXH) as i64, 4) as ptr<u32>
+    fm_w = calloc(4, 4) as ptr<i32>
+    fm_h = calloc(4, 4) as ptr<i32>
+    fm_valid = calloc(4, 4) as ptr<i32>
+    fm_cam = calloc(32, 8) as ptr<f64>
+    fm_which = calloc(4, 4) as ptr<i32>
+    fc_cmd = calloc((CMD_MAX * CMD_STRIDE) as i64, 4) as ptr<f32>
+    fd_x = calloc(DROPS as i64, 4) as ptr<f32>
+    fd_y = calloc(DROPS as i64, 4) as ptr<f32>
+    fd_r = calloc(DROPS as i64, 4) as ptr<f32>
+    fv_prevSpin = calloc(8, 8) as ptr<f64>
+    if ff_lamps == null or fm_buf == null or fc_cmd == null or fd_x == null {
+        return false
+    }
+    fx_particles_reset(12345)
+    ff_ready = true
+    return true
+}
+
+# The car's body geometry for lamps and plates, in metres from the centre of mass: the front and rear of the body,
+# the half spacing of the lamps and the heights of the head lamps, tail lamps and plates above the centre of mass.
+export function fx_car_set_geometry(front: f64, rear: f64, halfW: f64, lampH: f64, tailH: f64, plateH: f64) -> void {
+    ff_front = front
+    ff_rear = rear
+    ff_halfW = halfW
+    ff_lampH = lampH
+    ff_tailH = tailH
+    ff_plateH = plateH
+}
+
+# Where the number plates sit: the x of the rear and the front plate in body metres and their height.
+export function fx_car_set_plates(rearX: f64, frontX: f64, h: f64) -> void {
+    ff_plateRear = rearX
+    ff_plateFront = frontX
+    ff_plateH = h
+}
+
+# ---- toggle keys ---------------------------------------------------------------------------------------------------
+
+# The key map. Codes are the key numbers of gfx_key_down on macOS (the ones drive_pro uses). Call it once per key
+# press edge. It returns 1 when the key was one of ours.
+#   H high beam    J head lamps off or low    U fog lamps     I, O wipers    K shadows    L mirrors    P particles
+#   B post pass    F all effects              , . / indicators left, right, hazard
+#   1 chase  2 hood  3 bumper  4 cockpit  5 orbit    6 grade    7 motion blur    8 grain    9 glare and dirt    0 head bob
+export function fx_key(c: ptr<FxConfig>, key: i32) -> i32 {
+    if key == 4 {
+        c.headlights = if c.headlights == 2 { 1 } else { 2 }
+        return 1
+    }
+    if key == 38 {
+        c.headlights = if c.headlights == 0 { 1 } else { 0 }
+        return 1
+    }
+    if key == 32 {
+        c.fog_lights = 1 - c.fog_lights
+        return 1
+    }
+    if key == 34 or key == 31 {
+        c.wipers = (c.wipers + 1) % 4
+        return 1
+    }
+    if key == 40 {
+        c.shadows = 1 - c.shadows
+        return 1
+    }
+    if key == 37 {
+        c.mirrors = 1 - c.mirrors
+        return 1
+    }
+    if key == 35 {
+        c.particles = 1 - c.particles
+        return 1
+    }
+    if key == 11 {
+        c.post = 1 - c.post
+        return 1
+    }
+    if key == 3 {
+        c.master = 1 - c.master
+        return 1
+    }
+    if key == 43 {
+        c.indicator = if c.indicator == 1 { 0 } else { 1 }
+        return 1
+    }
+    if key == 47 {
+        c.indicator = if c.indicator == 2 { 0 } else { 2 }
+        return 1
+    }
+    if key == 44 {
+        c.indicator = if c.indicator == 3 { 0 } else { 3 }
+        return 1
+    }
+    if key == 18 {
+        c.cam = 0
+        return 1
+    }
+    if key == 19 {
+        c.cam = 1
+        return 1
+    }
+    if key == 20 {
+        c.cam = 2
+        return 1
+    }
+    if key == 21 {
+        c.cam = 3
+        return 1
+    }
+    if key == 23 {
+        c.cam = 4
+        return 1
+    }
+    if key == 22 {
+        c.grade = (c.grade + 1) % 3
+        return 1
+    }
+    if key == 26 {
+        c.motion_blur = 1 - c.motion_blur
+        return 1
+    }
+    if key == 28 {
+        c.grain = 1 - c.grain
+        return 1
+    }
+    if key == 25 {
+        c.flare = 1 - c.flare
+        c.dirt_lens = c.flare
+        return 1
+    }
+    if key == 29 {
+        c.headbob = 1 - c.headbob
+        return 1
+    }
+    return 0
+}
+
+# ---- camera ---------------------------------------------------------------------------------------------------------
+
+# The camera of the world's chase camera (drive.chasecam), passed in before fx_frame_begin when cfg.cam is the chase
+# view. The effects then add the field of view and the shake on top. With no call the chase camera is placed from the
+# car pose, 7 m behind and 2.6 m above.
+export function fx_set_chase(ex: f64, ey: f64, ez: f64, dx: f64, dy: f64, dz: f64) -> void {
+    ff_ext[0] = ex
+    ff_ext[1] = ey
+    ff_ext[2] = ez
+    ff_ext[3] = dx
+    ff_ext[4] = dy
+    ff_ext[5] = dz
+    ff_extSet = true
+}
+
+export function fx_cam(k: i32) -> f64 {
+    if k < 3 {
+        return ff_eye[k]
+    }
+    return ff_dir[k - 3]
+}
+
+export function fx_fov() -> f64 {
+    return ff_fov
+}
+
+function ff_noise(t: f64, seed: f64) -> f64 {
+    return 0.5 * sin(t * 7.13 + seed) + 0.3 * sin(t * 13.7 + seed * 1.7) + 0.2 * sin(t * 23.9 + seed * 2.3)
+}
+
+# Body point to world.
+function ff_bx(fi: ptr<FxIn>, x: f64, y: f64, z: f64) -> f64 {
+    return fi.px + fi.fx * x + fi.ux * y + fi.rx * z
+}
+
+function ff_by(fi: ptr<FxIn>, x: f64, y: f64, z: f64) -> f64 {
+    return fi.py + fi.fy * x + fi.uy * y + fi.ry * z
+}
+
+function ff_bz(fi: ptr<FxIn>, x: f64, y: f64, z: f64) -> f64 {
+    return fi.pz + fi.fz * x + fi.uz * y + fi.rz * z
+}
+
+# The eye of the driver in body metres.
+function ff_eyeX(cam: i32) -> f64 {
+    if cam == 1 {
+        return 1.05
+    }
+    if cam == 2 {
+        return 2.2
+    }
+    return 0.02
+}
+
+function ff_eyeY(cam: i32) -> f64 {
+    if cam == 1 {
+        return 0.58
+    }
+    if cam == 2 {
+        return -0.12
+    }
+    return 0.62
+}
+
+function ff_baseFov(c: ptr<FxConfig>) -> f64 {
+    if c.cam == 1 {
+        return c.fov_base + 4.0
+    }
+    if c.cam == 2 {
+        return c.fov_base + 12.0
+    }
+    if c.cam == 3 {
+        return c.fov_base + 10.0
+    }
+    if c.cam == 4 {
+        return c.fov_base - 6.0
+    }
+    return c.fov_base
+}
+
+function ff_camera(c: ptr<FxConfig>, fi: ptr<FxIn>) -> void {
+    let dt: f64 = fi.dt
+    let sp: f64 = ff_abs(fi.speed)
+    let mut ex: f64 = 0.0
+    let mut ey: f64 = 0.0
+    let mut ez: f64 = 0.0
+    let mut dx: f64 = 0.0
+    let mut dy: f64 = 0.0
+    let mut dz: f64 = 0.0
+    let mut shake: f64 = 0.0
+    if c.cam == 0 {
+        if ff_extSet {
+            ex = ff_ext[0]
+            ey = ff_ext[1]
+            ez = ff_ext[2]
+            dx = ff_ext[3]
+            dy = ff_ext[4]
+            dz = ff_ext[5]
+        } else {
+            let hl: f64 = sqrt(fi.fx * fi.fx + fi.fz * fi.fz) + 1.0e-9
+            ex = fi.px - fi.fx / hl * 7.0
+            ez = fi.pz - fi.fz / hl * 7.0
+            ey = fi.py + 2.6
+            let gh: f64 = wtHeight(ex, ez) + 1.0
+            if ey < gh {
+                ey = gh
+            }
+            dx = fi.px - ex
+            dy = fi.py + 0.4 - ey
+            dz = fi.pz - ez
+        }
+        shake = 0.35
+    } elif c.cam == 4 {
+        ff_orbit = ff_orbit + 0.35 * dt
+        let ox: f64 = fi.px + 9.0 * cos(ff_orbit)
+        let oz: f64 = fi.pz + 9.0 * sin(ff_orbit)
+        let mut oy: f64 = fi.py + 3.2
+        let gh2: f64 = wtHeight(ox, oz) + 1.0
+        if oy < gh2 {
+            oy = gh2
+        }
+        ex = ox
+        ey = oy
+        ez = oz
+        dx = fi.px - ox
+        dy = fi.py + 0.4 - oy
+        dz = fi.pz - oz
+    } else {
+        let lx: f64 = ff_eyeX(c.cam)
+        let ly: f64 = ff_eyeY(c.cam)
+        ex = ff_bx(fi, lx, ly, 0.0)
+        ey = ff_by(fi, lx, ly, 0.0)
+        ez = ff_bz(fi, lx, ly, 0.0)
+        # the head turns a little into the bend
+        let want: f64 = ff_clamp(-0.55 * fi.steer, -0.14, 0.14)
+        ff_look = ff_look + (want - ff_look) * (1.0 - exp(-dt / 0.35))
+        let cl: f64 = cos(ff_look)
+        let sl: f64 = sin(ff_look)
+        dx = fi.fx * cl + fi.rx * sl
+        dy = fi.fy * cl + fi.ry * sl
+        dz = fi.fz * cl + fi.rz * sl
+        shake = 1.0
+    }
+    if c.shake != 0 and c.cam != 4 {
+        let rough: f64 = ff_clamp(fi.roughness, 0.0, 1.0)
+        let vib: f64 = ff_clamp(fi.rpm / 6500.0, 0.0, 1.0)
+        let t: f64 = fi.time
+        let sk: f64 = ff_smooth(1.0, 25.0, sp)
+        let ampPos: f64 = shake * (0.0006 + 0.010 * rough * sk + 0.0007 * vib)
+        let ampRot: f64 = shake * (0.0003 + 0.0035 * rough * sk + 0.0003 * vib)
+        let engHz: f64 = fi.rpm / 60.0 * 2.0
+        let ev: f64 = sin(6.283185307179586 * engHz * t) * 0.00045 * vib * shake
+        ey = ey + ampPos * ff_noise(t, 1.0) + ev
+        ex = ex + ampPos * 0.6 * ff_noise(t, 2.0) * fi.rx
+        ez = ez + ampPos * 0.6 * ff_noise(t, 2.0) * fi.rz
+        dy = dy + ampRot * ff_noise(t, 3.0)
+        dx = dx + ampRot * ff_noise(t, 4.0) * fi.rx
+        dz = dz + ampRot * ff_noise(t, 4.0) * fi.rz
+    }
+    if c.headbob != 0 and c.cam != 0 and c.cam != 4 {
+        ff_bob = ff_bob + dt * (1.6 + 0.35 * sp)
+        ey = ey + 0.012 * ff_smooth(0.5, 8.0, sp) * sin(ff_bob)
+    }
+    ff_eye[0] = ex
+    ff_eye[1] = ey
+    ff_eye[2] = ez
+    ff_dir[0] = dx
+    ff_dir[1] = dy
+    ff_dir[2] = dz
+    # Widen the camera slightly at speed so peripheral road motion remains readable. World
+    # positions and vehicle dimensions stay in metres.
+    let mut want_fov: f64 = ff_baseFov(c)
+    if c.speed_fov != 0 {
+        want_fov = want_fov + FF_SPEED_FOV_DELTA * ff_smooth(FF_SPEED_FOV_START, FF_SPEED_FOV_FULL, sp)
+    }
+    if !ff_fovInit {
+        ff_fov = want_fov
+        ff_fovInit = true
+    } else {
+        ff_fov = ff_fov + (want_fov - ff_fov) * (1.0 - exp(-dt / 0.3))
+    }
+}
+
+# ---- lights ---------------------------------------------------------------------------------------------------------
+
+function ff_lampList(camx: f64, camz: f64) -> void {
+    ff_nLamps = 0
+    let n: i32 = wrNodeCount()
+    let mut i: i32 = 0
+    while i < n {
+        if wrNodeKind(i) == 0 and i % 6 == 0 {
+            let x: f64 = wrNodeX(i)
+            let z: f64 = wrNodeZ(i)
+            let dx: f64 = x - camx
+            let dz: f64 = z - camz
+            if dx * dx + dz * dz < 160.0 * 160.0 and wtTownAt(x, z, 40.0) >= 0 and ff_nLamps < 60 {
+                let hd: f64 = wrNodeHeading(i)
+                let side: f64 = if (i / 6) % 2 == 0 { 1.0 } else { -1.0 }
+                let lx: f64 = x - sin(hd) * 5.7 * side
+                let lz: f64 = z + cos(hd) * 5.7 * side
+                ff_lamps[ff_nLamps * 4] = lx as f32
+                ff_lamps[ff_nLamps * 4 + 1] = wtHeight(lx, lz) as f32
+                ff_lamps[ff_nLamps * 4 + 2] = lz as f32
+                ff_lamps[ff_nLamps * 4 + 3] = (hd + 0.0) as f32
+                ff_nLamps = ff_nLamps + 1
+            }
+        }
+        i = i + 1
+    }
+}
+
+function ff_buildLights(c: ptr<FxConfig>, fi: ptr<FxIn>, night: f64) -> void {
+    fx_light_clear()
+    let poor: f64 = ff_clamp(wwFogDensity() * 700.0 + wwRain() * 0.7, 0.0, 1.0)
+    let dark: bool = night > 0.35 or poor > 0.55
+    let mut on: bool = c.headlights > 0
+    if c.auto_lights != 0 and c.headlights == 1 and !dark {
+        on = false
+    }
+    ff_headOn = on
+    ff_hazeRho = ff_clamp(wwFogDensity() * 420.0 - 0.06 + wwRain() * 0.26, 0.0, 1.0)
+    if wwPreset() == WW_SNOW {
+        ff_hazeRho = ff_clamp(ff_hazeRho + 0.25, 0.0, 1.0)
+    }
+    let fh: f64 = ff_front - 0.1
+    let lamp: f64 = ff_lampH
+    if on {
+        let high: bool = c.headlights == 2
+        let pitch: f64 = if high { -0.004 } else { -0.038 }
+        let i0: f64 = if high { 520.0 } else { 230.0 }
+        let co: f64 = if high { 0.95 } else { 0.91 }
+        let ci: f64 = if high { 0.995 } else { 0.985 }
+        for s in 0 to 2 {
+            let sg: f64 = (s as f64) * 2.0 - 1.0
+            let hx: f64 = ff_bx(fi, fh, lamp, sg * ff_halfW)
+            let hy: f64 = ff_by(fi, fh, lamp, sg * ff_halfW)
+            let hz: f64 = ff_bz(fi, fh, lamp, sg * ff_halfW)
+            fx_light_add(1, hx, hy, hz, fi.fx + fi.ux * pitch, fi.fy + fi.uy * pitch, fi.fz + fi.uz * pitch, co, ci, i0, i0 * 0.95, i0 * 0.79, if high { 140.0 } else { 90.0 }, 1, 0.0, 6.0)
+        }
+        # tail lamps
+        for s in 0 to 2 {
+            let sg: f64 = (s as f64) * 2.0 - 1.0
+            fx_light_add(0, ff_bx(fi, ff_rear + 0.1, ff_tailH, sg * ff_halfW), ff_by(fi, ff_rear + 0.1, ff_tailH, sg * ff_halfW), ff_bz(fi, ff_rear + 0.1, ff_tailH, sg * ff_halfW), 0.0, 0.0, 0.0, 0.0, 0.0, 0.5, 0.03, 0.02, 7.0, 0, 0.3, 1.2)
+        }
+    }
+    if c.fog_lights != 0 {
+        for s in 0 to 2 {
+            let sg: f64 = (s as f64) * 2.0 - 1.0
+            fx_light_add(1, ff_bx(fi, fh, lamp - 0.12, sg * 0.7), ff_by(fi, fh, lamp - 0.12, sg * 0.7), ff_bz(fi, fh, lamp - 0.12, sg * 0.7),
+                fi.fx - fi.ux * 0.1, fi.fy - fi.uy * 0.1, fi.fz - fi.uz * 0.1, 0.78, 0.94, 260.0, 235.0, 150.0, 40.0, 1, 0.0, 3.5)
+        }
+    }
+    if fi.brake > 0.05 {
+        let k: f64 = 0.5 + 0.9 * ff_clamp(fi.brake, 0.0, 1.0)
+        for s in 0 to 2 {
+            let sg: f64 = (s as f64) * 2.0 - 1.0
+            fx_light_add(0, ff_bx(fi, ff_rear + 0.1, ff_tailH, sg * ff_halfW), ff_by(fi, ff_rear + 0.1, ff_tailH, sg * ff_halfW), ff_bz(fi, ff_rear + 0.1, ff_tailH, sg * ff_halfW), 0.0, 0.0, 0.0, 0.0, 0.0, k, 0.5, 0.3, 16.0, 1, 1.0, 1.0)
+        }
+    }
+    if fi.reverse != 0 {
+        for s in 0 to 2 {
+            let sg: f64 = (s as f64) * 2.0 - 1.0
+            fx_light_add(0, ff_bx(fi, ff_rear + 0.1, ff_tailH - 0.1, sg * 0.3), ff_by(fi, ff_rear + 0.1, ff_tailH - 0.1, sg * 0.3), ff_bz(fi, ff_rear + 0.1, ff_tailH - 0.1, sg * 0.3), 0.0, 0.0, 0.0, 0.0, 0.0, 4.0, 4.0, 3.6, 9.0, 1, 0.8, 1.0)
+        }
+    }
+    # indicators blink at 1.5 Hz
+    fv_blink = (fi.time * 1.5 - floor(fi.time * 1.5)) < 0.5
+    if c.indicator != 0 and fv_blink {
+        for s in 0 to 2 {
+            let sg: f64 = (s as f64) * 2.0 - 1.0
+            let left: bool = s == 0
+            let want: bool = c.indicator == 3 or (c.indicator == 1 and left) or (c.indicator == 2 and !left)
+            if want {
+                fx_light_add(0, ff_bx(fi, ff_rear + 0.1, ff_tailH + 0.08, sg * 0.7), ff_by(fi, ff_rear + 0.1, ff_tailH + 0.08, sg * 0.7), ff_bz(fi, ff_rear + 0.1, ff_tailH + 0.08, sg * 0.7), 0.0, 0.0, 0.0, 0.0, 0.0, 3.6, 1.8, 0.0, 7.0, 0, 0.9, 1.0)
+                fx_light_add(0, ff_bx(fi, fh, lamp + 0.05, sg * 0.78), ff_by(fi, fh, lamp + 0.05, sg * 0.78), ff_bz(fi, fh, lamp + 0.05, sg * 0.78), 0.0, 0.0, 0.0, 0.0, 0.0, 3.6, 1.8, 0.0, 7.0, 0, 0.9, 1.0)
+            }
+        }
+    }
+    # street lamps near the camera
+    if night > 0.15 {
+        let cx: f64 = ff_eye[0]
+        let cz: f64 = ff_eye[2]
+        let mut added: i32 = 0
+        for q in 0 to ff_nLamps {
+            if added >= 12 {
+                break
+            }
+            let lx: f64 = ff_lamps[q * 4] as f64
+            let lz: f64 = ff_lamps[q * 4 + 2] as f64
+            let dx: f64 = lx - cx
+            let dz: f64 = lz - cz
+            if dx * dx + dz * dz < 75.0 * 75.0 {
+                fx_light_add(0, lx, (ff_lamps[q * 4 + 1] as f64) + 7.0, lz, 0.0, 0.0, 0.0, 0.0, 0.0, 150.0 * night, 112.0 * night, 58.0 * night, 24.0, 1, 0.0, 5.0)
+                added = added + 1
+            }
+        }
+    }
+}
+
+# ---- soups ------------------------------------------------------------------------------------------------------------
+
+function fs_v(x: f64, y: f64, z: f64, col: u32, cx: f64, cz: f64) -> i32 {
+    if fs_nv >= 2399 {
+        return 2398
+    }
+    fs_pos[fs_nv * 3] = (x - cx) as f32
+    fs_pos[fs_nv * 3 + 1] = y as f32
+    fs_pos[fs_nv * 3 + 2] = (z - cz) as f32
+    fs_col[fs_nv] = col
+    fs_nv = fs_nv + 1
+    return fs_nv - 1
+}
+
+function fs_quad(cx0: f64, cy0: f64, cz0: f64, ax: f64, ay: f64, az: f64, bx: f64, by: f64, bz: f64, col: u32) -> void {
+    if fs_nt >= 2390 {
+        return
+    }
+    let camx: f64 = ff_eye[0]
+    let camz: f64 = ff_eye[2]
+    let a: i32 = fs_v(cx0 - ax - bx, cy0 - ay - by, cz0 - az - bz, col, camx, camz)
+    let b: i32 = fs_v(cx0 + ax - bx, cy0 + ay - by, cz0 + az - bz, col, camx, camz)
+    let c: i32 = fs_v(cx0 + ax + bx, cy0 + ay + by, cz0 + az + bz, col, camx, camz)
+    let d: i32 = fs_v(cx0 - ax + bx, cy0 - ay + by, cz0 - az + bz, col, camx, camz)
+    fs_idx[fs_nt * 3] = a
+    fs_idx[fs_nt * 3 + 1] = b
+    fs_idx[fs_nt * 3 + 2] = c
+    fs_idx[fs_nt * 3 + 3] = a
+    fs_idx[fs_nt * 3 + 4] = c
+    fs_idx[fs_nt * 3 + 5] = d
+    fs_nt = fs_nt + 2
+}
+
+function ff_col(r: f64, g: f64, b: f64) -> u32 {
+    return rr_pack_rgb(r as f32, g as f32, b as f32)
+}
+
+# Black body like ramp of a brake disc: nothing below 350 C, dull red at 500, orange at 700, yellow at 900.
+export function fx_disc_glow(tempC: f64, out: ptr<f64>) -> void {
+    let k: f64 = ff_clamp((tempC - 350.0) / 550.0, 0.0, 1.0)
+    out[0] = ff_clamp(k * 2.2, 0.0, 1.0)
+    out[1] = ff_clamp((k - 0.25) * 1.7, 0.0, 1.0) * 0.8
+    out[2] = ff_clamp((k - 0.7) * 2.5, 0.0, 1.0) * 0.5
+    out[3] = k
+}
+
+# Extra triangles on the car: head lamp lenses, tail, brake, reverse and indicator units, the number plates, a glow
+# on each brake disc and a dark driver. They are emissive and need no light. Call after the scene begin of the frame.
+export function fx_draw_car(c: ptr<FxConfig>, fi: ptr<FxIn>) -> void {
+    fs_nv = 0
+    fs_nt = 0
+    if c.master == 0 or c.car_details == 0 {
+        return
+    }
+    let mut tint: f64 = 1.0
+    let e: ptr<f32> = fx_env_ptr()
+    tint = ff_clamp((e[23] + 0.5 * e[20]) as f64, 0.25, 1.0)
+    let detail: i32 = c.car_details
+    if (detail & 1) != 0 {
+        let hy: f64 = ff_lampH
+        let fo: f64 = ff_front + 0.02
+        for s in 0 to 2 {
+            let sg: f64 = (s as f64) * 2.0 - 1.0
+            let lit: bool = ff_headOn
+            let hc: u32 = if lit { ff_col(1.0, 0.97, 0.85) } else { ff_col(0.55 * tint, 0.58 * tint, 0.6 * tint) }
+            fs_quad(ff_bx(fi, fo, hy, sg * ff_halfW), ff_by(fi, fo, hy, sg * ff_halfW), ff_bz(fi, fo, hy, sg * ff_halfW),
+                fi.rx * 0.0, fi.ux * 0.05, fi.rz * 0.0, fi.rx * 0.18, fi.ry * 0.18, fi.rz * 0.18, hc)
+            # tail unit
+            let ro: f64 = ff_rear - 0.02
+            let braking: bool = fi.brake > 0.05
+            let mut tc: u32 = ff_col(0.30 * tint, 0.03 * tint, 0.03 * tint)
+            if braking {
+                tc = ff_col(1.0, 0.12, 0.08)
+            } elif ff_headOn {
+                tc = ff_col(0.6, 0.04, 0.04)
+            }
+            fs_quad(ff_bx(fi, ro, ff_tailH, sg * ff_halfW), ff_by(fi, ro, ff_tailH, sg * ff_halfW), ff_bz(fi, ro, ff_tailH, sg * ff_halfW),
+                fi.ux * 0.045, fi.uy * 0.045, fi.uz * 0.045, fi.rx * 0.2, fi.ry * 0.2, fi.rz * 0.2, tc)
+            if fi.reverse != 0 {
+                fs_quad(ff_bx(fi, ro, ff_tailH - 0.1, sg * 0.3), ff_by(fi, ro, ff_tailH - 0.1, sg * 0.3), ff_bz(fi, ro, ff_tailH - 0.1, sg * 0.3),
+                    fi.ux * 0.03, fi.uy * 0.03, fi.uz * 0.03, fi.rx * 0.08, fi.ry * 0.08, fi.rz * 0.08, ff_col(1.0, 1.0, 0.95))
+            }
+            let left: bool = s == 0
+            let want: bool = c.indicator == 3 or (c.indicator == 1 and left) or (c.indicator == 2 and !left)
+            if want and fv_blink {
+                fs_quad(ff_bx(fi, ro, ff_tailH + 0.08, sg * 0.7), ff_by(fi, ro, ff_tailH + 0.08, sg * 0.7), ff_bz(fi, ro, ff_tailH + 0.08, sg * 0.7),
+                    fi.ux * 0.03, fi.uy * 0.03, fi.uz * 0.03, fi.rx * 0.1, fi.ry * 0.1, fi.rz * 0.1, ff_col(1.0, 0.55, 0.0))
+                fs_quad(ff_bx(fi, fo, hy + 0.05, sg * 0.78), ff_by(fi, fo, hy + 0.05, sg * 0.78), ff_bz(fi, fo, hy + 0.05, sg * 0.78),
+                    fi.ux * 0.03, fi.uy * 0.03, fi.uz * 0.03, fi.rx * 0.1, fi.ry * 0.1, fi.rz * 0.1, ff_col(1.0, 0.55, 0.0))
+            }
+        }
+    }
+    if (detail & 8) != 0 {
+        # number plates: yellow behind, white in front, with dark characters as small bars
+        let ro2: f64 = ff_plateRear
+        fs_quad(ff_bx(fi, ro2, ff_plateH, 0.0), ff_by(fi, ro2, ff_plateH, 0.0), ff_bz(fi, ro2, ff_plateH, 0.0),
+            fi.ux * 0.055, fi.uy * 0.055, fi.uz * 0.055, fi.rx * 0.26, fi.ry * 0.26, fi.rz * 0.26, ff_col(0.92 * tint, 0.72 * tint, 0.12 * tint))
+        fs_quad(ff_bx(fi, ff_plateFront, ff_plateH, 0.0), ff_by(fi, ff_plateFront, ff_plateH, 0.0), ff_bz(fi, ff_plateFront, ff_plateH, 0.0),
+            fi.ux * 0.055, fi.uy * 0.055, fi.uz * 0.055, fi.rx * 0.26, fi.ry * 0.26, fi.rz * 0.26, ff_col(0.9 * tint, 0.9 * tint, 0.88 * tint))
+        for k in 0 to 5 {
+            let zz: f64 = -0.2 + 0.1 * (k as f64)
+            fs_quad(ff_bx(fi, ro2 - 0.005, ff_plateH, zz), ff_by(fi, ro2 - 0.005, ff_plateH, zz), ff_bz(fi, ro2 - 0.005, ff_plateH, zz),
+                fi.ux * 0.034, fi.uy * 0.034, fi.uz * 0.034, fi.rx * 0.015, fi.ry * 0.015, fi.rz * 0.015, ff_col(0.05, 0.05, 0.05))
+        }
+    }
+    if (detail & 16) != 0 {
+        # brake disc glow: a disc inside each wheel, on the inboard side of the spokes
+        let mut gl: array<f64, 4> = []
+        let gp: ptr<f64> = gl
+        for w in 0 to 4 {
+            let t: f64 = ff_sel(w, fi.disc0, fi.disc1, fi.disc2, fi.disc3)
+            fx_disc_glow(t, gp)
+            if gp[3] > 0.05 {
+                let hx: f64 = fx_in_hub(fi, w, 0)
+                let hy2: f64 = fx_in_hub(fi, w, 1)
+                let hz: f64 = fx_in_hub(fi, w, 2)
+                let side: f64 = if w % 2 == 0 { -1.0 } else { 1.0 }
+                let ox: f64 = hx + fi.rx * side * 0.05
+                let oy: f64 = hy2 + fi.ry * side * 0.05
+                let oz: f64 = hz + fi.rz * side * 0.05
+                for k in 0 to 6 {
+                    let a: f64 = 3.141592653589793 * (k as f64) / 6.0
+                    let ca: f64 = cos(a) * 0.15
+                    let sa: f64 = sin(a) * 0.15
+                    fs_quad(ox, oy, oz, fi.fx * ca + fi.ux * sa, fi.fy * ca + fi.uy * sa, fi.fz * ca + fi.uz * sa, fi.fx * (0.0 - sa) * 0.1 + fi.ux * ca * 0.1, fi.fy * (0.0 - sa) * 0.1 + fi.uy * ca * 0.1, fi.fz * (0.0 - sa) * 0.1 + fi.uz * ca * 0.1,
+                        ff_col(0.25 + 0.75 * gp[0], 0.04 + gp[1], gp[2] + 0.02))
+                }
+            }
+        }
+    }
+    if (detail & 32) != 0 and fv_dirt > 0.04 {
+        # dust on the sills: a strip along each side that grows with the dirt
+        let hgt: f64 = 0.06 + 0.26 * fv_dirt
+        let col: u32 = ff_col(fv_dirtR * tint, fv_dirtG * tint, fv_dirtB * tint)
+        for s in 0 to 2 {
+            let sg: f64 = (s as f64) * 2.0 - 1.0
+            let zz: f64 = sg * 0.93
+            fs_quad(ff_bx(fi, 0.1, -0.30 + 0.5 * hgt, zz), ff_by(fi, 0.1, -0.30 + 0.5 * hgt, zz), ff_bz(fi, 0.1, -0.30 + 0.5 * hgt, zz),
+                fi.fx * 1.3, fi.fy * 1.3, fi.fz * 1.3, fi.ux * 0.5 * hgt, fi.uy * 0.5 * hgt, fi.uz * 0.5 * hgt, col)
+        }
+    }
+    if (detail & 2) != 0 and c.cam != 3 {
+        # a dark driver seen through the rear window: a head and shoulders cut-out
+        let dx0: f64 = -0.05
+        for k in 0 to 4 {
+            let a0: f64 = 6.283185307179586 * (k as f64) / 4.0
+            fs_quad(ff_bx(fi, dx0, 0.64, 0.0), ff_by(fi, dx0, 0.64, 0.0), ff_bz(fi, dx0, 0.64, 0.0),
+                fi.rx * cos(a0) * 0.1, fi.ry * cos(a0) * 0.1, fi.rz * cos(a0) * 0.1, fi.ux * sin(a0) * 0.12, fi.uy * sin(a0) * 0.12, fi.uz * sin(a0) * 0.12, ff_col(0.04, 0.04, 0.045))
+        }
+        fs_quad(ff_bx(fi, dx0, 0.40, 0.0), ff_by(fi, dx0, 0.40, 0.0), ff_bz(fi, dx0, 0.40, 0.0), fi.rx * 0.24, fi.ry * 0.24, fi.rz * 0.24, fi.ux * 0.15, fi.uy * 0.15, fi.uz * 0.15, ff_col(0.04, 0.04, 0.045))
+    }
+    rr_add_soup(fs_pos, fs_col, fs_idx, fs_nv, fs_nt, true, 0)
+}
+
+function fw_v(x: f64, y: f64, z: f64, col: u32) -> i32 {
+    if fw_nv >= 5990 {
+        return 5989
+    }
+    fw_pos[fw_nv * 3] = (x - ff_eye[0]) as f32
+    fw_pos[fw_nv * 3 + 1] = y as f32
+    fw_pos[fw_nv * 3 + 2] = (z - ff_eye[2]) as f32
+    fw_col[fw_nv] = col
+    fw_nv = fw_nv + 1
+    return fw_nv - 1
+}
+
+function fw_quad(cx0: f64, cy0: f64, cz0: f64, ax: f64, ay: f64, az: f64, bx: f64, by: f64, bz: f64, col: u32) -> void {
+    if fw_nt >= 5980 {
+        return
+    }
+    let a: i32 = fw_v(cx0 - ax - bx, cy0 - ay - by, cz0 - az - bz, col)
+    let b: i32 = fw_v(cx0 + ax - bx, cy0 + ay - by, cz0 + az - bz, col)
+    let c: i32 = fw_v(cx0 + ax + bx, cy0 + ay + by, cz0 + az + bz, col)
+    let d: i32 = fw_v(cx0 - ax + bx, cy0 - ay + by, cz0 - az + bz, col)
+    fw_idx[fw_nt * 3] = a
+    fw_idx[fw_nt * 3 + 1] = b
+    fw_idx[fw_nt * 3 + 2] = c
+    fw_idx[fw_nt * 3 + 3] = a
+    fw_idx[fw_nt * 3 + 4] = c
+    fw_idx[fw_nt * 3 + 5] = d
+    fw_nt = fw_nt + 2
+}
+
+# Street lamp poles and heads in the towns, and lit windows of the houses, at night.
+export function fx_draw_world(c: ptr<FxConfig>, fi: ptr<FxIn>) -> void {
+    fw_nv = 0
+    fw_nt = 0
+    if c.master == 0 or c.lights == 0 {
+        return
+    }
+    let night: f64 = ff_night
+    # poles are drawn by day too
+    let e: ptr<f32> = fx_env_ptr()
+    let pt: f64 = ff_clamp((e[23] + 0.5 * e[20]) as f64, 0.1, 1.0)
+    let grey: u32 = ff_col(0.30 * pt, 0.31 * pt, 0.32 * pt)
+    for q in 0 to ff_nLamps {
+        let lx: f64 = ff_lamps[q * 4] as f64
+        let ly: f64 = ff_lamps[q * 4 + 1] as f64
+        let lz: f64 = ff_lamps[q * 4 + 2] as f64
+        let dx: f64 = lx - ff_eye[0]
+        let dz: f64 = lz - ff_eye[2]
+        if dx * dx + dz * dz > 140.0 * 140.0 {
+            continue
+        }
+        fw_quad(lx, ly + 3.5, lz, 0.05, 0.0, 0.0, 0.0, 3.5, 0.0, grey)
+        fw_quad(lx, ly + 3.5, lz, 0.0, 0.0, 0.05, 0.0, 3.5, 0.0, grey)
+        let hd: f64 = ff_lamps[q * 4 + 3] as f64
+        let side: f64 = 1.0
+        let hx: f64 = 0.0 - sin(hd) * 0.0
+        let head: u32 = if night > 0.1 { ff_col(1.0, 0.86, 0.55) } else { ff_col(0.7, 0.7, 0.68) }
+        fw_quad(lx, ly + 7.0, lz, 0.28, 0.0, 0.0, 0.0, 0.0, 0.14, head)
+    }
+    # windows
+    if night > 0.12 {
+        let n: i32 = woQuery(ff_eye[0], ff_eye[2], 200.0, ff_objBuf, 4200, 2)
+        let hours: f64 = fi.hours
+        let mut p_on: f64 = 0.55
+        if hours > 23.0 or hours < 5.0 {
+            p_on = 0.18
+        }
+        let mut nb: i32 = 0
+        for i in 0 to n {
+            let o: i32 = i * 8
+            if (ff_objBuf[o] as i32) != 4 {
+                continue
+            }
+            if nb >= 70 {
+                break
+            }
+            nb = nb + 1
+            let x: f64 = ff_objBuf[o + 1] as f64
+            let y: f64 = ff_objBuf[o + 2] as f64
+            let z: f64 = ff_objBuf[o + 3] as f64
+            let yaw: f64 = ff_objBuf[o + 4] as f64
+            let sx: f64 = ff_objBuf[o + 5] as f64
+            let sy: f64 = ff_objBuf[o + 6] as f64
+            let sz: f64 = ff_objBuf[o + 7] as f64
+            let cy: f64 = cos(yaw)
+            let sn: f64 = sin(yaw)
+            let id: i32 = ((x * 7.0 + z * 13.0) as i32)
+            for wall in 0 to 4 {
+                # wall frame: a is the along vector, nrm the outward normal, in world xz
+                let fx0: f64 = ff_sel(wall, 0.0, 1.0, 0.0, -1.0)
+                let fz0: f64 = ff_sel(wall, 1.0, 0.0, -1.0, 0.0)
+                let nxw: f64 = (fx0 * cy + fz0 * sn)
+                let nzw: f64 = (0.0 - fx0 * sn + fz0 * cy)
+                let alx: f64 = 0.0 - nzw
+                let alz: f64 = nxw
+                let half: f64 = if wall % 2 == 0 { 0.5 * sx } else { 0.5 * sz }
+                let off: f64 = if wall % 2 == 0 { 0.5 * sz } else { 0.5 * sx }
+                for k in 0 to 3 {
+                    let h: f64 = fx_hash01(id, wall * 3 + k, 61)
+                    if h > p_on {
+                        continue
+                    }
+                    let along: f64 = (((k as f64) - 1.0) * 0.28) * 2.0 * half
+                    let warm: f64 = 0.75 + 0.25 * fx_hash01(id, wall * 3 + k, 67)
+                    let wx: f64 = x + nxw * (off + 0.04) + alx * along
+                    let wz: f64 = z + nzw * (off + 0.04) + alz * along
+                    let wy: f64 = y + 0.3 * sy + 0.3
+                    fw_quad(wx, wy, wz, alx * 0.55, 0.0, alz * 0.55, 0.0, 0.5, 0.0, ff_col(1.0 * warm * night + 0.0, 0.78 * warm * night, 0.42 * warm * night))
+                }
+            }
+        }
+    }
+    rr_add_soup(fw_pos, fw_col, fw_idx, fw_nv, fw_nt, true, 0)
+}
+
+# ---- mirrors ------------------------------------------------------------------------------------------------------------
+
+function ff_mirrorDims(m: i32, ow: i32, out: ptr<i32>) -> void {
+    let mut fw: f64 = 0.20 * (ow as f64)
+    if m > 0 {
+        fw = 0.09 * (ow as f64)
+    }
+    let mut w: i32 = (fw * 0.6) as i32
+    if w < 96 {
+        w = 96
+    }
+    if w > MIR_MAXW {
+        w = MIR_MAXW
+    }
+    let mut h: i32 = (w as f64 / 3.2) as i32
+    if m > 0 {
+        h = (w as f64 * 0.78) as i32
+    }
+    if h > MIR_MAXH {
+        h = MIR_MAXH
+    }
+    if h < 24 {
+        h = 24
+    }
+    out[0] = w
+    out[1] = h
+}
+
+# The number of mirror renders this frame: 3 (rear view, left, right) when the camera is the cockpit or the hood and
+# the mirrors are on, else 0. The cost cap can lower it to skip frames.
+export function fx_mirror_count(c: ptr<FxConfig>) -> i32 {
+    fm_nAct = 0
+    if c.master == 0 or c.mirrors == 0 or (c.cam != 3) {
+        return 0
+    }
+    for m in 0 to 3 {
+        let due: bool = fm_skip == 0 or (ff_frame + m) % (fm_skip + 1) == 0 or fm_valid[m] == 0
+        if due {
+            fm_which[fm_nAct] = m
+            fm_nAct = fm_nAct + 1
+        }
+    }
+    return fm_nAct
+}
+
+export function fx_mirror_id(k: i32) -> i32 {
+    return fm_which[k]
+}
+
+# Sets the render size and returns the camera of mirror m through fx_mirror_cam.
+export function fx_mirror_begin(m: i32, fi: ptr<FxIn>, ow: i32) -> void {
+    let mut dim: array<i32, 2> = []
+    let dp: ptr<i32> = dim
+    ff_mirrorDims(m, ow, dp)
+    fm_w[m] = dp[0]
+    fm_h[m] = dp[1]
+    rr_set_size(dp[0], dp[1])
+    let t0: f64 = rr_now_ms()
+    fm_cam[24] = t0
+    let ex0: f64 = ff_bx(fi, 0.12, 0.62, 0.0)
+    let ey0: f64 = ff_by(fi, 0.12, 0.62, 0.0)
+    let ez0: f64 = ff_bz(fi, 0.12, 0.62, 0.0)
+    let o: i32 = m * 6
+    if m == 0 {
+        fm_cam[o] = ex0
+        fm_cam[o + 1] = ey0
+        fm_cam[o + 2] = ez0
+        fm_cam[o + 3] = 0.0 - fi.fx
+        fm_cam[o + 4] = 0.0 - fi.fy
+        fm_cam[o + 5] = 0.0 - fi.fz
+    } else {
+        let sg: f64 = if m == 1 { -1.0 } else { 1.0 }
+        let sa: f64 = 0.24
+        let cs: f64 = cos(sa)
+        let sn: f64 = sin(sa)
+        fm_cam[o] = ff_bx(fi, 0.55, 0.45, sg * 1.05)
+        fm_cam[o + 1] = ff_by(fi, 0.55, 0.45, sg * 1.05)
+        fm_cam[o + 2] = ff_bz(fi, 0.55, 0.45, sg * 1.05)
+        fm_cam[o + 3] = (0.0 - fi.fx) * cs + fi.rx * sg * sn
+        fm_cam[o + 4] = (0.0 - fi.fy) * cs + fi.ry * sg * sn
+        fm_cam[o + 5] = (0.0 - fi.fz) * cs + fi.rz * sg * sn
+    }
+}
+
+# The kept image of mirror m (MIR_MAXW wide rows) and its size, for tests.
+export function fx_mirror_pixel(m: i32, x: i32, y: i32) -> u32 {
+    return fm_buf[m * MIR_MAXW * MIR_MAXH + y * MIR_MAXW + x]
+}
+
+export function fx_mirror_size(m: i32, k: i32) -> i32 {
+    if k == 0 {
+        return fm_w[m]
+    }
+    return fm_h[m]
+}
+
+export function fx_mirror_cam(m: i32, k: i32) -> f64 {
+    return fm_cam[m * 6 + k]
+}
+
+# Vertical field of view of mirror m in degrees from its aspect.
+export function fx_mirror_fov(m: i32) -> f64 {
+    let aspect: f64 = (fm_w[m] as f64) / (fm_h[m] as f64)
+    let hf: f64 = if m == 0 { 44.0 } else { 36.0 }
+    return 2.0 * atan2(tan(hf * 0.5 * 0.017453292519943295) / aspect, 1.0) * 57.29577951308232
+}
+
+# Renders what the caller queued with the mirror's camera and keeps it, flipped left to right.
+export function fx_mirror_end(m: i32) -> void {
+    rr_render()
+    let w: i32 = fm_w[m]
+    let h: i32 = fm_h[m]
+    let col: ptr<u32> = rr_color_ptr()
+    let base: i32 = m * MIR_MAXW * MIR_MAXH
+    for y in 0 to h {
+        for x in 0 to w {
+            fm_buf[base + y * MIR_MAXW + x] = col[y * w + (w - 1 - x)]
+        }
+    }
+    fm_valid[m] = 1
+    ms_mirror = ms_mirror + (rr_now_ms() - fm_cam[24])
+}
+
+# Wall time of the mirror renders of the last frame in ms.
+export function fx_ms_mirror() -> f64 {
+    return fm_cost
+}
+
+# ---- interior: 2D commands -----------------------------------------------------------------------------------------------
+
+const C_POLY: i32 = 1
+const C_RING: i32 = 2
+const C_LINE: i32 = 3
+const C_MIRROR: i32 = 4
+const C_FILL: i32 = 5
+
+# A polygon of up to 8 points with a vertical colour ramp from (r0, g0, b0) at ya to (r1, g1, b1) at yb.
+function fc_poly(xs: ptr<f32>, ys: ptr<f32>, n: i32, r0: f32, g0: f32, b0: f32, r1: f32, g1: f32, b1: f32, ya: f32, yb: f32, alpha: f32) -> void {
+    if fc_n >= CMD_MAX {
+        return
+    }
+    let o: i32 = fc_n * CMD_STRIDE
+    fc_cmd[o] = C_POLY as f32
+    fc_cmd[o + 1] = n as f32
+    for i in 0 to n {
+        fc_cmd[o + 2 + i] = xs[i]
+        fc_cmd[o + 10 + i] = ys[i]
+    }
+    fc_cmd[o + 18] = r0
+    fc_cmd[o + 19] = g0
+    fc_cmd[o + 20] = b0
+    fc_cmd[o + 21] = r1
+    fc_cmd[o + 22] = g1
+    fc_cmd[o + 23] = b1
+    fc_cmd[o + 24] = ya
+    fc_cmd[o + 25] = yb
+    fc_cmd[o + 26] = alpha
+    fc_n = fc_n + 1
+}
+
+function fc_ring(cx: f32, cy: f32, rx: f32, ry: f32, thick: f32, r: f32, g: f32, b: f32, alpha: f32, filled: f32) -> void {
+    if fc_n >= CMD_MAX {
+        return
+    }
+    let o: i32 = fc_n * CMD_STRIDE
+    fc_cmd[o] = C_RING as f32
+    fc_cmd[o + 1] = cx
+    fc_cmd[o + 2] = cy
+    fc_cmd[o + 3] = rx
+    fc_cmd[o + 4] = ry
+    fc_cmd[o + 5] = thick
+    fc_cmd[o + 6] = r
+    fc_cmd[o + 7] = g
+    fc_cmd[o + 8] = b
+    fc_cmd[o + 9] = alpha
+    fc_cmd[o + 10] = filled
+    fc_n = fc_n + 1
+}
+
+function fc_line(x0: f32, y0: f32, x1: f32, y1: f32, wd: f32, r: f32, g: f32, b: f32, alpha: f32) -> void {
+    if fc_n >= CMD_MAX {
+        return
+    }
+    let o: i32 = fc_n * CMD_STRIDE
+    fc_cmd[o] = C_LINE as f32
+    fc_cmd[o + 1] = x0
+    fc_cmd[o + 2] = y0
+    fc_cmd[o + 3] = x1
+    fc_cmd[o + 4] = y1
+    fc_cmd[o + 5] = wd
+    fc_cmd[o + 6] = r
+    fc_cmd[o + 7] = g
+    fc_cmd[o + 8] = b
+    fc_cmd[o + 9] = alpha
+    fc_n = fc_n + 1
+}
+
+function fc_mirror(x0: f32, y0: f32, w: f32, h: f32, m: i32) -> void {
+    if fc_n >= CMD_MAX {
+        return
+    }
+    let o: i32 = fc_n * CMD_STRIDE
+    fc_cmd[o] = C_MIRROR as f32
+    fc_cmd[o + 1] = x0
+    fc_cmd[o + 2] = y0
+    fc_cmd[o + 3] = w
+    fc_cmd[o + 4] = h
+    fc_cmd[o + 5] = m as f32
+    fc_n = fc_n + 1
+}
+
+function fc_rect4(x0: f32, y0: f32, x1: f32, y1: f32, r0: f32, g0: f32, b0: f32, r1: f32, g1: f32, b1: f32, alpha: f32) -> void {
+    let mut xs: array<f32, 8> = []
+    let mut ys: array<f32, 8> = []
+    xs[0] = x0
+    xs[1] = x1
+    xs[2] = x1
+    xs[3] = x0
+    ys[0] = y0
+    ys[1] = y0
+    ys[2] = y1
+    ys[3] = y1
+    fc_poly(xs, ys, 4, r0, g0, b0, r1, g1, b1, y0, y1, alpha)
+}
+
+# Builds the interior of the cockpit view for an image of w x h pixels. t is the ambient tint 0.3 to 1.
+function fc_buildCockpit(c: ptr<FxConfig>, fi: ptr<FxIn>, w: f32, h: f32, tint: f32) -> void {
+    let mut xs: array<f32, 8> = []
+    let mut ys: array<f32, 8> = []
+    let t: f32 = tint
+    # roof lining
+    xs[0] = 0.0
+    xs[1] = w
+    xs[2] = w
+    xs[3] = 0.72 * w
+    xs[4] = 0.28 * w
+    xs[5] = 0.0
+    ys[0] = 0.0
+    ys[1] = 0.0
+    ys[2] = 0.055 * h
+    ys[3] = 0.078 * h
+    ys[4] = 0.078 * h
+    ys[5] = 0.055 * h
+    fc_poly(xs, ys, 6, 70.0 * t, 70.0 * t, 74.0 * t, 26.0 * t, 26.0 * t, 28.0 * t, 0.0, 0.078 * h, 1.0)
+    # A pillars
+    xs[0] = 0.0
+    xs[1] = 0.088 * w
+    xs[2] = 0.034 * w
+    xs[3] = 0.0
+    ys[0] = 0.0
+    ys[1] = 0.06 * h
+    ys[2] = 0.80 * h
+    ys[3] = 0.82 * h
+    fc_poly(xs, ys, 4, 62.0 * t, 62.0 * t, 66.0 * t, 24.0 * t, 24.0 * t, 26.0 * t, 0.0, 0.8 * h, 1.0)
+    xs[0] = w
+    xs[1] = 0.912 * w
+    xs[2] = 0.966 * w
+    xs[3] = w
+    fc_poly(xs, ys, 4, 62.0 * t, 62.0 * t, 66.0 * t, 24.0 * t, 24.0 * t, 26.0 * t, 0.0, 0.8 * h, 1.0)
+    # pillar edge highlight
+    fc_line(0.088 * w, 0.06 * h, 0.034 * w, 0.80 * h, 2.0, 120.0 * t, 124.0 * t, 132.0 * t, 0.6)
+    fc_line(0.912 * w, 0.06 * h, 0.966 * w, 0.80 * h, 2.0, 120.0 * t, 124.0 * t, 132.0 * t, 0.6)
+    # dashboard
+    xs[0] = 0.0
+    xs[1] = 0.18 * w
+    xs[2] = 0.5 * w
+    xs[3] = 0.82 * w
+    xs[4] = w
+    xs[5] = w
+    xs[6] = 0.0
+    ys[0] = 0.83 * h
+    ys[1] = 0.79 * h
+    ys[2] = 0.775 * h
+    ys[3] = 0.79 * h
+    ys[4] = 0.83 * h
+    ys[5] = h
+    ys[6] = h
+    fc_poly(xs, ys, 7, 96.0 * t, 96.0 * t, 102.0 * t, 30.0 * t, 30.0 * t, 33.0 * t, 0.775 * h, h, 1.0)
+    # windscreen reflection on the dash top
+    xs[0] = 0.0
+    xs[1] = 0.18 * w
+    xs[2] = 0.5 * w
+    xs[3] = 0.82 * w
+    xs[4] = w
+    xs[5] = w
+    xs[6] = 0.82 * w
+    xs[7] = 0.18 * w
+    ys[0] = 0.83 * h
+    ys[1] = 0.79 * h
+    ys[2] = 0.775 * h
+    ys[3] = 0.79 * h
+    ys[4] = 0.83 * h
+    ys[5] = 0.842 * h
+    ys[6] = 0.802 * h
+    ys[7] = 0.802 * h
+    fc_poly(xs, ys, 8, 190.0 * t, 200.0 * t, 215.0 * t, 80.0 * t, 88.0 * t, 98.0 * t, 0.775 * h, 0.85 * h, 0.30)
+    # instrument hood
+    xs[0] = 0.285 * w
+    xs[1] = 0.33 * w
+    xs[2] = 0.67 * w
+    xs[3] = 0.715 * w
+    xs[4] = 0.715 * w
+    xs[5] = 0.285 * w
+    ys[0] = 0.84 * h
+    ys[1] = 0.745 * h
+    ys[2] = 0.745 * h
+    ys[3] = 0.84 * h
+    ys[4] = h
+    ys[5] = h
+    fc_poly(xs, ys, 6, 50.0 * t, 50.0 * t, 54.0 * t, 14.0 * t, 14.0 * t, 16.0 * t, 0.745 * h, h, 1.0)
+    # steering wheel: a tilted ring, three spokes and a hub that turn with the wheel angle
+    let cx: f32 = 0.5 * w
+    let cy: f32 = 1.07 * h
+    let rx: f32 = 0.225 * w
+    let ry: f32 = 0.285 * h
+    let th: f32 = 0.0 - (fi.wheel_angle as f32)
+    fc_ring(cx, cy, rx, ry, 0.03 * w, 38.0 * t, 38.0 * t, 42.0 * t, 1.0, 0.0)
+    fc_ring(cx, cy, rx * 1.012, ry * 1.012, 0.005 * w, 150.0 * t, 154.0 * t, 164.0 * t, 0.55, 0.0)
+    for s in 0 to 3 {
+        let mut off: f32 = 1.5707963
+        if s == 0 {
+            off = 3.14159265
+        }
+        if s == 1 {
+            off = 0.0
+        }
+        let a: f32 = th + off
+        let ex: f32 = cx + rx * cosf(a)
+        let ey: f32 = cy + ry * sinf(a)
+        fc_line(cx, cy, ex, ey, 0.034 * w, 40.0 * t, 40.0 * t, 44.0 * t, 1.0)
+    }
+    fc_ring(cx, cy, 0.055 * w, 0.08 * h, 0.0, 52.0 * t, 52.0 * t, 56.0 * t, 1.0, 1.0)
+    # the 12 o'clock mark on the rim
+    let am: f32 = th - 1.5707963
+    fc_line(cx + rx * 0.97 * cosf(am), cy + ry * 0.97 * sinf(am), cx + rx * 1.03 * cosf(am), cy + ry * 1.03 * sinf(am), 0.008 * w, 230.0 * t, 230.0 * t, 235.0 * t, 1.0)
+}
+
+# The mirror housings and their images.
+function fc_buildMirrors(w: f32, h: f32, tint: f32, show: bool) -> void {
+    let t: f32 = tint
+    # rear view mirror housing and glass
+    let mx: f32 = 0.5 * w
+    let mw: f32 = 0.205 * w
+    let mh: f32 = mw / 3.2
+    let my: f32 = 0.115 * h
+    fc_line(mx, 0.078 * h, mx, my - mh * 0.5, 0.012 * w, 20.0 * t, 20.0 * t, 22.0 * t, 1.0)
+    fc_rect4(mx - mw * 0.5 - 4.0, my - mh * 0.5 - 4.0, mx + mw * 0.5 + 4.0, my + mh * 0.5 + 4.0, 24.0 * t, 24.0 * t, 26.0 * t, 14.0 * t, 14.0 * t, 15.0 * t, 1.0)
+    if show {
+        fc_mirror(mx - mw * 0.5, my - mh * 0.5, mw, mh, 0)
+    } else {
+        fc_rect4(mx - mw * 0.5, my - mh * 0.5, mx + mw * 0.5, my + mh * 0.5, 40.0, 46.0, 54.0, 30.0, 36.0, 44.0, 1.0)
+    }
+    # side mirrors, outside the A pillars
+    let sw: f32 = 0.09 * w
+    let sh: f32 = sw * 0.78
+    let sy: f32 = 0.60 * h
+    let lx: f32 = 0.012 * w
+    let rx0: f32 = w - 0.012 * w - sw
+    fc_rect4(lx - 3.0, sy - 3.0, lx + sw + 3.0, sy + sh + 3.0, 26.0 * t, 26.0 * t, 28.0 * t, 14.0 * t, 14.0 * t, 15.0 * t, 1.0)
+    fc_rect4(rx0 - 3.0, sy - 3.0, rx0 + sw + 3.0, sy + sh + 3.0, 26.0 * t, 26.0 * t, 28.0 * t, 14.0 * t, 14.0 * t, 15.0 * t, 1.0)
+    if show {
+        fc_mirror(lx, sy, sw, sh, 1)
+        fc_mirror(rx0, sy, sw, sh, 2)
+    }
+}
+
+# Draws the commands into rows y0 to y1.
+function fc_drawBand(y0: i32, y1: i32) -> void {
+    let w: i32 = rr_width()
+    let color: ptr<u32> = rr_color_ptr()
+    for q in 0 to fc_n {
+        let o: i32 = q * CMD_STRIDE
+        let typ: i32 = fc_cmd[o] as i32
+        if typ == C_POLY {
+            let n: i32 = fc_cmd[o + 1] as i32
+            let mut ymin: f32 = 1.0e9
+            let mut ymax: f32 = -1.0e9
+            let mut xmin: f32 = 1.0e9
+            let mut xmax: f32 = -1.0e9
+            let mut area: f32 = 0.0
+            for i in 0 to n {
+                let xi: f32 = fc_cmd[o + 2 + i]
+                let yi: f32 = fc_cmd[o + 10 + i]
+                let j: i32 = (i + 1) % n
+                area = area + (xi * fc_cmd[o + 10 + j] - fc_cmd[o + 2 + j] * yi)
+                if yi < ymin {
+                    ymin = yi
+                }
+                if yi > ymax {
+                    ymax = yi
+                }
+                if xi < xmin {
+                    xmin = xi
+                }
+                if xi > xmax {
+                    xmax = xi
+                }
+            }
+            let sgn: f32 = if area > 0.0 { 1.0 } else { -1.0 }
+            let ya: i32 = fxf_maxi(floorf(ymin) as i32, y0)
+            let yb: i32 = fxf_mini(floorf(ymax) as i32, y1 - 1)
+            let xa: i32 = fxf_maxi(floorf(xmin) as i32 - 1, 0)
+            let xb: i32 = fxf_mini(floorf(xmax) as i32 + 1, w - 1)
+            let gya: f32 = fc_cmd[o + 24]
+            let gyb: f32 = fc_cmd[o + 25]
+            let alpha: f32 = fc_cmd[o + 26]
+            if yb < ya or xb < xa {
+                continue
+            }
+            # the edge functions d = ea x + eb y + ec, unit normals pointing inside
+            let mut ea: array<f32, 8> = []
+            let mut eb: array<f32, 8> = []
+            let mut ec: array<f32, 8> = []
+            for i in 0 to n {
+                let j: i32 = (i + 1) % n
+                let x0: f32 = fc_cmd[o + 2 + i]
+                let y0e: f32 = fc_cmd[o + 10 + i]
+                let ex: f32 = fc_cmd[o + 2 + j] - x0
+                let ey: f32 = fc_cmd[o + 10 + j] - y0e
+                let il: f32 = sgn / sqrtf(ex * ex + ey * ey + 1.0e-9)
+                ea[i] = (0.0 - ey) * il
+                eb[i] = ex * il
+                ec[i] = (ey * x0 - ex * y0e) * il
+            }
+            for y in ya to yb + 1 {
+                let py: f32 = (y as f32) + 0.5
+                let gt: f32 = fxf_sat((py - gya) / (gyb - gya + 1.0e-6))
+                let r: f32 = fc_cmd[o + 18] + (fc_cmd[o + 21] - fc_cmd[o + 18]) * gt
+                let g: f32 = fc_cmd[o + 19] + (fc_cmd[o + 22] - fc_cmd[o + 19]) * gt
+                let b: f32 = fc_cmd[o + 20] + (fc_cmd[o + 23] - fc_cmd[o + 20]) * gt
+                let mut rowc: array<f32, 8> = []
+                for i in 0 to n {
+                    rowc[i] = eb[i] * py + ec[i]
+                }
+                for x in xa to xb + 1 {
+                    let px: f32 = (x as f32) + 0.5
+                    let mut dmin: f32 = 1.0e9
+                    for i in 0 to n {
+                        let d: f32 = ea[i] * px + rowc[i]
+                        if d < dmin {
+                            dmin = d
+                        }
+                    }
+                    let cov: f32 = fxf_sat(dmin + 0.5)
+                    if cov > 0.0 {
+                        fxf_put(color, y * w + x, r, g, b, cov * alpha)
+                    }
+                }
+            }
+        } elif typ == C_RING {
+            let cx: f32 = fc_cmd[o + 1]
+            let cy: f32 = fc_cmd[o + 2]
+            let rx: f32 = fc_cmd[o + 3]
+            let ry: f32 = fc_cmd[o + 4]
+            let th: f32 = fc_cmd[o + 5]
+            let filled: bool = fc_cmd[o + 10] > 0.5
+            let ya: i32 = fxf_maxi(floorf(cy - ry - th) as i32, y0)
+            let yb: i32 = fxf_mini(floorf(cy + ry + th) as i32, y1 - 1)
+            let xa: i32 = fxf_maxi(floorf(cx - rx - th) as i32, 0)
+            let xb: i32 = fxf_mini(floorf(cx + rx + th) as i32, w - 1)
+            let reff: f32 = sqrtf(rx * ry)
+            if yb < ya or xb < xa {
+                continue
+            }
+            for y in ya to yb + 1 {
+                let dy: f32 = (((y as f32) + 0.5) - cy) / ry
+                for x in xa to xb + 1 {
+                    let dx: f32 = (((x as f32) + 0.5) - cx) / rx
+                    let f: f32 = sqrtf(dx * dx + dy * dy)
+                    let sd: f32 = (f - 1.0) * reff
+                    let mut cov: f32 = 0.0
+                    if filled {
+                        cov = fxf_sat(0.5 - sd)
+                    } else {
+                        let ad: f32 = if sd < 0.0 { 0.0 - sd } else { sd }
+                        cov = fxf_sat(0.5 * th - ad + 0.5)
+                    }
+                    if cov > 0.0 {
+                        fxf_put(color, y * w + x, fc_cmd[o + 6], fc_cmd[o + 7], fc_cmd[o + 8], cov * fc_cmd[o + 9])
+                    }
+                }
+            }
+        } elif typ == C_LINE {
+            let x0: f32 = fc_cmd[o + 1]
+            let yy0: f32 = fc_cmd[o + 2]
+            let x1: f32 = fc_cmd[o + 3]
+            let yy1: f32 = fc_cmd[o + 4]
+            let wd: f32 = fc_cmd[o + 5] * 0.5
+            let ya: i32 = fxf_maxi(floorf(fxf_minf(yy0, yy1) - wd - 1.0) as i32, y0)
+            let yb: i32 = fxf_mini(floorf(fxf_maxf(yy0, yy1) + wd + 1.0) as i32, y1 - 1)
+            let xa: i32 = fxf_maxi(floorf(fxf_minf(x0, x1) - wd - 1.0) as i32, 0)
+            let xb: i32 = fxf_mini(floorf(fxf_maxf(x0, x1) + wd + 1.0) as i32, w - 1)
+            let ex: f32 = x1 - x0
+            let ey: f32 = yy1 - yy0
+            let l2: f32 = ex * ex + ey * ey + 1.0e-9
+            if yb < ya or xb < xa {
+                continue
+            }
+            for y in ya to yb + 1 {
+                for x in xa to xb + 1 {
+                    let px: f32 = ((x as f32) + 0.5) - x0
+                    let py: f32 = ((y as f32) + 0.5) - yy0
+                    let tt: f32 = fxf_sat((px * ex + py * ey) / l2)
+                    let qx: f32 = px - tt * ex
+                    let qy: f32 = py - tt * ey
+                    let d: f32 = sqrtf(qx * qx + qy * qy) - wd
+                    let cov: f32 = fxf_sat(0.5 - d)
+                    if cov > 0.0 {
+                        fxf_put(color, y * w + x, fc_cmd[o + 6], fc_cmd[o + 7], fc_cmd[o + 8], cov * fc_cmd[o + 9])
+                    }
+                }
+            }
+        } elif typ == C_MIRROR {
+            let mx0: f32 = fc_cmd[o + 1]
+            let my0: f32 = fc_cmd[o + 2]
+            let mw: f32 = fc_cmd[o + 3]
+            let mh: f32 = fc_cmd[o + 4]
+            let m: i32 = fc_cmd[o + 5] as i32
+            let ya: i32 = fxf_maxi(floorf(my0) as i32, y0)
+            let yb: i32 = fxf_mini(floorf(my0 + mh) as i32, y1 - 1)
+            let xa: i32 = fxf_maxi(floorf(mx0) as i32, 0)
+            let xb: i32 = fxf_mini(floorf(mx0 + mw) as i32, w - 1)
+            let bw: i32 = fm_w[m]
+            let bh: i32 = fm_h[m]
+            let base: i32 = m * MIR_MAXW * MIR_MAXH
+            if yb < ya or xb < xa or bw < 2 or bh < 2 {
+                continue
+            }
+            for y in ya to yb + 1 {
+                let v: f32 = (((y as f32) + 0.5) - my0) / mh
+                let fy: f32 = v * (bh as f32) - 0.5
+                let mut j0: i32 = floorf(fy) as i32
+                let ty: f32 = fy - (j0 as f32)
+                let j1: i32 = fxf_mini(j0 + 1, bh - 1)
+                j0 = fxf_maxi(j0, 0)
+                for x in xa to xb + 1 {
+                    let u: f32 = (((x as f32) + 0.5) - mx0) / mw
+                    let fx: f32 = u * (bw as f32) - 0.5
+                    let mut i0: i32 = floorf(fx) as i32
+                    let tx: f32 = fx - (i0 as f32)
+                    let i1: i32 = fxf_mini(i0 + 1, bw - 1)
+                    i0 = fxf_maxi(i0, 0)
+                    let c00: u32 = fm_buf[base + j0 * MIR_MAXW + i0]
+                    let c10: u32 = fm_buf[base + j0 * MIR_MAXW + i1]
+                    let c01: u32 = fm_buf[base + j1 * MIR_MAXW + i0]
+                    let c11: u32 = fm_buf[base + j1 * MIR_MAXW + i1]
+                    let w00: f32 = (1.0 - tx) * (1.0 - ty)
+                    let w10: f32 = tx * (1.0 - ty)
+                    let w01: f32 = (1.0 - tx) * ty
+                    let w11: f32 = tx * ty
+                    let r: f32 = ((c00 & 255) as f32) * w00 + ((c10 & 255) as f32) * w10 + ((c01 & 255) as f32) * w01 + ((c11 & 255) as f32) * w11
+                    let g: f32 = (((c00 >> 8) & 255) as f32) * w00 + (((c10 >> 8) & 255) as f32) * w10 + (((c01 >> 8) & 255) as f32) * w01 + (((c11 >> 8) & 255) as f32) * w11
+                    let b: f32 = (((c00 >> 16) & 255) as f32) * w00 + (((c10 >> 16) & 255) as f32) * w10 + (((c01 >> 16) & 255) as f32) * w01 + (((c11 >> 16) & 255) as f32) * w11
+                    # a glass sheen across the top
+                    let sheen: f32 = 1.0 + 0.10 * (1.0 - v) * (1.0 - v)
+                    let vig: f32 = 1.0 - 0.25 * ((u - 0.5) * (u - 0.5) * 4.0)
+                    let k: f32 = 0.94 * sheen * vig
+                    fxf_put(color, y * w + x, r * k, g * k, b * k, 1.0)
+                }
+            }
+        }
+    }
+}
+
+function fxf_maxi(a: i32, b: i32) -> i32 {
+    if a > b {
+        return a
+    }
+    return b
+}
+
+function fxf_mini(a: i32, b: i32) -> i32 {
+    if a < b {
+        return a
+    }
+    return b
+}
+
+function fxf_minf(a: f32, b: f32) -> f32 {
+    if a < b {
+        return a
+    }
+    return b
+}
+
+function fxf_maxf(a: f32, b: f32) -> f32 {
+    if a > b {
+        return a
+    }
+    return b
+}
+
+function fxf_sat(a: f32) -> f32 {
+    if a < 0.0 {
+        return 0.0
+    }
+    if a > 1.0 {
+        return 1.0
+    }
+    return a
+}
+
+function fxf_put(color: ptr<u32>, di: i32, r: f32, g: f32, b: f32, a: f32) -> void {
+    let c: u32 = color[di]
+    let r0: f32 = (c & 255) as f32
+    let g0: f32 = ((c >> 8) & 255) as f32
+    let b0: f32 = ((c >> 16) & 255) as f32
+    let mut rr: f32 = r0 + (r - r0) * a
+    let mut gg: f32 = g0 + (g - g0) * a
+    let mut bb: f32 = b0 + (b - b0) * a
+    if rr > 255.0 {
+        rr = 255.0
+    }
+    if gg > 255.0 {
+        gg = 255.0
+    }
+    if bb > 255.0 {
+        bb = 255.0
+    }
+    color[di] = (rr as u32) | ((gg as u32) << 8) | ((bb as u32) << 16) | 4278190080
+}
+
+# ---- windscreen: drops and wipers -----------------------------------------------------------------------------------------
+
+function fd_update(c: ptr<FxConfig>, fi: ptr<FxIn>) -> void {
+    let dt: f64 = fi.dt
+    let rain: f64 = wwRain()
+    let mut mode: i32 = c.wipers
+    if mode == 3 {
+        mode = 0
+        if rain > 0.05 {
+            mode = 1
+        }
+        if rain > 0.5 {
+            mode = 2
+        }
+    }
+    let period: f64 = if mode == 2 { 0.72 } else { 1.25 }
+    fd_prevAngle = fd_angle
+    if mode > 0 {
+        fd_active = true
+    }
+    if fd_active {
+        let prev: f64 = fd_phase
+        fd_phase = fd_phase + dt / period
+        if mode == 0 and (fd_phase - floor(fd_phase)) < (prev - floor(prev)) {
+            fd_phase = 0.0
+            fd_active = false
+        }
+    }
+    let k: f64 = 0.5 * (1.0 - cos(6.283185307179586 * fd_phase))
+    fd_angle = 0.05 + 1.28 * k
+    if !fd_active {
+        fd_angle = 0.05
+    }
+    # new drops
+    let sp: f64 = ff_abs(fi.speed)
+    fd_acc = fd_acc + rain * (16.0 + 0.9 * sp) * dt
+    while fd_acc >= 1.0 {
+        fd_acc = fd_acc - 1.0
+        if fd_nd < DROPS {
+            fd_x[fd_nd] = 0.06 + 0.88 * ff_rnd()
+            fd_y[fd_nd] = 0.09 + 0.66 * ff_rnd()
+            fd_r[fd_nd] = 0.0035 + 0.011 * ff_rnd() * ff_rnd()
+            fd_nd = fd_nd + 1
+        }
+    }
+    # a dry windscreen loses its drops
+    if rain < 0.03 and fd_nd > 0 and !fd_active {
+        let kill: i32 = ((0.45 * dt * (fd_nd as f64)) + 0.999) as i32
+        fd_nd = fd_nd - kill
+        if fd_nd < 0 {
+            fd_nd = 0
+        }
+    }
+    # drift: big drops run down, small ones are pushed up and outward by the air at speed
+    let mut i: i32 = 0
+    while i < fd_nd {
+        let r: f32 = fd_r[i]
+        let down: f32 = if r > 0.009 { 0.012 * (r - 0.009) * 100.0 } else { 0.0 }
+        let air: f32 = (sp as f32) * 0.00022
+        fd_y[i] = fd_y[i] + ((down - air) as f32) * (dt as f32)
+        fd_x[i] = fd_x[i] + (fd_x[i] - 0.5) * air * 0.6 * (dt as f32)
+        let mut dead: bool = fd_y[i] > 0.78 or fd_y[i] < 0.06 or fd_x[i] < 0.03 or fd_x[i] > 0.97
+        # the wiper blade clears what it sweeps
+        if fd_active and !dead {
+            for wp in 0 to 2 {
+                let px: f32 = if wp == 0 { 0.30 } else { 0.72 }
+                let py: f32 = 0.80
+                let ddx: f32 = fd_x[i] - px
+                let ddy: f32 = (fd_y[i] - py)
+                let rad: f32 = sqrtf(ddx * ddx * 2.56 + ddy * ddy)
+                let ang: f32 = atan2_(0.0 - ddy, ddx * 1.6)
+                let a0: f32 = fxf_minf(fd_angle as f32, fd_prevAngle as f32) - 0.02
+                let a1: f32 = fxf_maxf(fd_angle as f32, fd_prevAngle as f32) + 0.02
+                if rad < 0.55 and ang >= a0 and ang <= a1 {
+                    dead = true
+                }
+            }
+        }
+        if dead {
+            fd_x[i] = fd_x[fd_nd - 1]
+            fd_y[i] = fd_y[fd_nd - 1]
+            fd_r[i] = fd_r[fd_nd - 1]
+            fd_nd = fd_nd - 1
+        } else {
+            i = i + 1
+        }
+    }
+}
+
+function atan2_(y: f32, x: f32) -> f32 {
+    return atan2(y as f64, x as f64) as f32
+}
+
+# Blade and arm commands, in the same screen units as the cockpit.
+function fd_buildWipers(w: f32, h: f32, tint: f32) -> void {
+    let a: f32 = fd_angle as f32
+    for wp in 0 to 2 {
+        let px: f32 = (if wp == 0 { 0.30 } else { 0.72 }) * w
+        let py: f32 = 0.80 * h
+        let len: f32 = 0.55 * h
+        let ex: f32 = px + cosf(a) * len
+        let ey: f32 = py - sinf(a) * len
+        fc_line(px, py, ex, ey, 0.007 * w, 14.0 * tint, 14.0 * tint, 15.0 * tint, 1.0)
+        fc_line(px + (ex - px) * 0.35, py + (ey - py) * 0.35, ex, ey, 0.0045 * w, 8.0 * tint, 8.0 * tint, 9.0 * tint, 1.0)
+    }
+}
+
+# Draws the droplets as small lenses that show the scene upside down.
+function fd_drawBand(y0: i32, y1: i32, w: i32, h: i32) -> void {
+    let color: ptr<u32> = rr_color_ptr()
+    let snap: ptr<u32> = fx_snapshot_ptr()
+    let hf: f32 = h as f32
+    let wf: f32 = w as f32
+    for i in 0 to fd_nd {
+        let cx: f32 = fd_x[i] * wf
+        let cy: f32 = fd_y[i] * hf
+        let r: f32 = fd_r[i] * hf
+        let ya: i32 = fxf_maxi(floorf(cy - r) as i32, y0)
+        let yb: i32 = fxf_mini(floorf(cy + r) as i32, y1 - 1)
+        if yb < ya {
+            continue
+        }
+        let xa: i32 = fxf_maxi(floorf(cx - r) as i32, 0)
+        let xb: i32 = fxf_mini(floorf(cx + r) as i32, w - 1)
+        if xb < xa {
+            continue
+        }
+        for y in ya to yb + 1 {
+            for x in xa to xb + 1 {
+                let dx: f32 = ((x as f32) + 0.5) - cx
+                let dy: f32 = ((y as f32) + 0.5) - cy
+                let d2: f32 = (dx * dx + dy * dy) / (r * r)
+                if d2 < 1.0 {
+                    let sx: i32 = fxf_maxi(fxf_mini((cx - dx * 2.6) as i32, w - 1), 0)
+                    let sy: i32 = fxf_maxi(fxf_mini((cy - dy * 2.6) as i32, h - 1), 0)
+                    let sc: u32 = snap[sy * w + sx]
+                    let mut cr: f32 = (sc & 255) as f32
+                    let mut cg: f32 = ((sc >> 8) & 255) as f32
+                    let mut cb: f32 = ((sc >> 16) & 255) as f32
+                    # darker toward the lower rim, a bright crescent at the upper left
+                    let rim: f32 = sqrtf(d2)
+                    let shade: f32 = 1.0 - 0.45 * rim * rim * (0.5 + 0.5 * (dy / r))
+                    let hl: f32 = fxf_sat(1.0 - sqrtf((dx / r + 0.45) * (dx / r + 0.45) + (dy / r + 0.45) * (dy / r + 0.45)) * 3.0)
+                    cr = cr * shade + 190.0 * hl
+                    cg = cg * shade + 190.0 * hl
+                    cb = cb * shade + 200.0 * hl
+                    let edge: f32 = fxf_sat((1.0 - rim) * 4.0)
+                    fxf_put(color, y * w + x, cr, cg, cb, edge * 0.92)
+                }
+            }
+        }
+    }
+}
+
+function fc_worker(arg: ptr<i8>) -> void {
+    let w: i32 = rr_width()
+    let h: i32 = rr_height()
+    while true {
+        let b: i32 = fx_next(8)
+        let y0: i32 = b * 16
+        if y0 >= h {
+            break
+        }
+        let mut y1: i32 = y0 + 16
+        if y1 > h {
+            y1 = h
+        }
+        if fd_nd > 0 and fc_snapNeeded {
+            fd_drawBand(y0, y1, w, h)
+        }
+        fc_drawBand(y0, y1)
+    }
+}
+
+function fc_copyWorker(arg: ptr<i8>) -> void {
+    let w: i32 = rr_width()
+    let h: i32 = rr_height()
+    let color: ptr<u32> = rr_color_ptr()
+    let snap: ptr<u32> = fx_snapshot_ptr()
+    while true {
+        let b: i32 = fx_next(7)
+        let y0: i32 = b * 32
+        if y0 >= h {
+            break
+        }
+        let mut y1: i32 = y0 + 32
+        if y1 > h {
+            y1 = h
+        }
+        for i in y0 * w to y1 * w {
+            snap[i] = color[i]
+        }
+    }
+}
+
+# ---- car visual details --------------------------------------------------------------------------------------------------------
+
+export function fx_car_dirt() -> f64 {
+    return fv_dirt
+}
+
+# The dust colour (0..1) of the dirt tint in out[0..2] and the amount in out[3]. The car renderer mixes this tint into
+# the lower panels (see fx_dirt_weight).
+export function fx_car_dirt_tint(out: ptr<f64>) -> void {
+    out[0] = fv_dirtR
+    out[1] = fv_dirtG
+    out[2] = fv_dirtB
+    out[3] = fv_dirt
+}
+
+# The share of dirt on a panel at height localY (metres above the ground clearance line of the body): 1 at the sills,
+# falling to 0 at 0.8 m. Mix the dirt tint over the panel colour by this weight.
+export function fx_dirt_weight(localY: f64) -> f64 {
+    let t: f64 = ff_clamp(1.0 - localY / 0.8, 0.0, 1.0)
+    return fv_dirt * t * sqrt(t)
+}
+
+export function fx_car_set_dirt(d: f64) -> void {
+    fv_dirt = ff_clamp(d, 0.0, 1.0)
+}
+
+# What to draw for wheel w this frame: out[0] the angle to draw in radians (the spin angle, or its stroboscopic alias
+# when it turns more than one spoke per frame), out[1] the blur 0..1 (fade the spokes to a disc), out[2] the tyre
+# squash, the share of the radius lost to the load (0 at the static load, up to 0.05).
+export function fx_wheel_visual(fi: ptr<FxIn>, w: i32, out: ptr<f64>) -> void {
+    let spin: f64 = ff_sel(w, fi.spin0, fi.spin1, fi.spin2, fi.spin3)
+    let load: f64 = ff_sel(w, fi.load0, fi.load1, fi.load2, fi.load3)
+    let mut d: f64 = spin - fv_prevSpin[w]
+    if fi.dt > 0.0 {
+        let spoke: f64 = 6.283185307179586 / 5.0
+        let per: f64 = ff_abs(d)
+        let ratio: f64 = per / spoke
+        out[1] = ff_smooth(0.35, 1.1, ratio)
+        out[0] = spin
+        if ratio > 0.5 and ratio < 1.5 {
+            out[0] = spin - floor(spin / spoke) * spoke + 0.0
+        }
+    } else {
+        out[1] = 0.0
+        out[0] = spin
+    }
+    out[2] = ff_clamp((load - 4200.0) / 24000.0 * 0.05 + 0.012, 0.0, 0.05)
+    fv_prevSpin[w] = spin
+}
+
+# ---- frame begin ---------------------------------------------------------------------------------------------------------------
+
+# Everything that depends on the car and the clock: light, camera, lights, particles, shadow casters and the windscreen.
+export function fx_frame_begin(c: ptr<FxConfig>, fi: ptr<FxIn>) -> void {
+    if !ff_ready {
+        return
+    }
+    let t0: f64 = rr_now_ms()
+    ff_frame = ff_frame + 1
+    ms_mirror = 0.0
+    ms_beginCameraLights = 0.0
+    ms_shadowClear = 0.0
+    ms_terrainShadow = 0.0
+    ms_shadowCasters = 0.0
+    fx_light_from_hours(fi.hours)
+    ff_camera(c, fi)
+    fx_camera_set(ff_eye[0], ff_eye[1], ff_eye[2], ff_dir[0], ff_dir[1], ff_dir[2])
+    ff_night = fx_night_factor()
+    if c.master == 0 {
+        fx_light_clear()
+        return
+    }
+    # lamps and lights
+    ff_lampList(ff_eye[0], ff_eye[2])
+    ff_buildLights(c, fi, ff_night)
+    ms_beginCameraLights = rr_now_ms() - t0
+    # shadows
+    fx_set_shadows(c.shadows != 0, c.shadow_distance)
+    if c.shadows != 0 {
+        let tc: f64 = rr_now_ms()
+        fx_shadow_begin(ff_eye[0], ff_eye[1], ff_eye[2], ff_dir[0], ff_dir[2])
+        ms_shadowClear = rr_now_ms() - tc
+        let tb: i32 = if ff_frame < 3 { 2000 } else { if c.shadow_distance <= 25.0 { 400 } else { 1000 } }
+        let tt: f64 = rr_now_ms()
+        fx_terrain_update(tb)
+        ms_terrainShadow = rr_now_ms() - tt
+        let tw: f64 = rr_now_ms()
+        fx_shadow_world(c.shadow_distance, if c.shadow_distance <= 25.0 { 2 } else { 6 })
+        # the car: body, cabin and four wheels
+        fx_shadow_box(ff_bx(fi, 0.0, -0.03, 0.0), ff_by(fi, 0.0, -0.03, 0.0), ff_bz(fi, 0.0, -0.03, 0.0),
+            fi.fx, fi.fy, fi.fz, fi.ux, fi.uy, fi.uz, fi.rx, fi.ry, fi.rz, 2.05, 0.28, 0.9)
+        fx_shadow_box(ff_bx(fi, -0.3, 0.42, 0.0), ff_by(fi, -0.3, 0.42, 0.0), ff_bz(fi, -0.3, 0.42, 0.0),
+            fi.fx, fi.fy, fi.fz, fi.ux, fi.uy, fi.uz, fi.rx, fi.ry, fi.rz, 1.05, 0.22, 0.72)
+        for w in 0 to 4 {
+            fx_shadow_box(fx_in_hub(fi, w, 0), fx_in_hub(fi, w, 1), fx_in_hub(fi, w, 2), fi.fx, fi.fy, fi.fz, fi.ux, fi.uy, fi.uz, fi.rx, fi.ry, fi.rz, 0.31, 0.31, 0.11)
+        }
+        ms_shadowCasters = rr_now_ms() - tw
+    }
+    # weather state of the car and the ground
+    let rain: f64 = wwRain()
+    let sp: f64 = ff_abs(fi.speed)
+    let id: i32 = fi.surface
+    let mut dusty: f64 = 0.0
+    if id == 3 {
+        dusty = 1.0
+        fv_dirtR = 0.62
+        fv_dirtG = 0.55
+        fv_dirtB = 0.42
+    } elif id == 4 {
+        dusty = 0.9
+        fv_dirtR = 0.42
+        fv_dirtG = 0.32
+        fv_dirtB = 0.22
+    } elif id == 7 {
+        dusty = 0.8
+        fv_dirtR = 0.74
+        fv_dirtG = 0.66
+        fv_dirtB = 0.48
+    } elif id == 0 {
+        dusty = 0.25
+        fv_dirtR = 0.36
+        fv_dirtG = 0.32
+        fv_dirtB = 0.2
+    }
+    fv_dirt = ff_clamp(fv_dirt + dusty * ff_clamp(sp / 20.0, 0.0, 1.5) * fi.dt / 55.0 - rain * (0.01 + 0.03 * ff_clamp(sp / 20.0, 0.0, 1.0)) * fi.dt, 0.0, 1.0)
+    let snowing: bool = wwPreset() == WW_SNOW
+    if snowing {
+        fv_snow = ff_clamp(fv_snow + fi.dt / 120.0, 0.0, 1.0)
+    } else {
+        fv_snow = ff_clamp(fv_snow - fi.dt / 400.0, 0.0, 1.0)
+    }
+    fx_set_snow_cover(fv_snow)
+    # particles
+    fx_particles_set_cap(c.particle_cap)
+    fx_particles_emit(c, fi, wwWetness(), wwTempOffset())
+    fx_particles_update(fi.dt, fi.time)
+    # exhaust pops on the overrun
+    if (c.car_details & 4) != 0 and c.particles != 0 {
+        if fv_prevThrottle > 0.5 and fi.throttle < 0.05 and fi.rpm > 4200.0 and fi.speed > 5.0 {
+            for k in 0 to 7 {
+                fx_particles_spawn(6, ff_bx(fi, ff_rear - 0.1, -0.1, -0.45), ff_by(fi, ff_rear - 0.1, -0.1, -0.45), ff_bz(fi, ff_rear - 0.1, -0.1, -0.45),
+                    fi.vx - fi.fx * (2.0 + (ff_rnd() as f64) * 2.0), fi.vy + (ff_rnd() as f64) * 0.5, fi.vz - fi.fz * (2.0 + (ff_rnd() as f64) * 2.0),
+                    0.10 + (ff_rnd() as f64) * 0.08, 0.16, 0.05, 1.0, 255, 130 + ((ff_rnd() * 60.0) as i32), 40, 3.0, 0.0, 1)
+            }
+        }
+    }
+    fv_prevThrottle = fi.throttle
+    fd_update(c, fi)
+    ff_clockT = fi.time
+    ff_audioUpdate(fi)
+    ms_begin = rr_now_ms() - t0
+}
+
+# ---- frame end ---------------------------------------------------------------------------------------------------------------------
+
+# Renders the queued scene and applies the effects, then resolves into the output buffer. Use it where wscFinish would
+# be called. It returns the number of triangles the renderer drew. ow and oh are the output size.
+export function fx_frame_end(c: ptr<FxConfig>, fi: ptr<FxIn>, ow: i32, oh: i32) -> i32 {
+    let t0: f64 = rr_now_ms()
+    ms_scenePass = 0.0
+    ms_particlePass = 0.0
+    ms_cockpit = 0.0
+    ms_post = 0.0
+    let tris: i32 = rr_render()
+    if c.master == 0 or !ff_ready {
+        rr_resolve(ow, oh)
+        return tris
+    }
+    let w: i32 = rr_width()
+    let h: i32 = rr_height()
+    let t_scene0: f64 = rr_now_ms()
+    fx_scene_prepare(c.wet != 0, ff_hazeRho, c.shadows != 0, c.lights != 0)
+    fx_scene_run()
+    let t1: f64 = rr_now_ms()
+    ms_scenePass = t1 - t_scene0
+    if c.particles != 0 or c.precip != 0 {
+        fx_particles_prepare(1.0)
+        if c.precip != 0 {
+            let snow: f64 = if wwPreset() == WW_SNOW { 0.8 } else { 0.0 }
+            fx_precip_prepare(wwRain(), snow, fi.time, fi.vx, fi.vy, fi.vz, 0.0)
+        } else {
+            fx_precip_prepare(0.0, 0.0, fi.time, fi.vx, fi.vy, fi.vz, 0.0)
+        }
+        fx_particles_run()
+    }
+    let t2: f64 = rr_now_ms()
+    ms_particlePass = t2 - t1
+    # interior, mirrors and windscreen
+    fc_n = 0
+    fc_snapNeeded = false
+    let cabin: bool = c.cam == 3
+    let hoodish: bool = c.cam == 1 or c.cam == 3
+    let e: ptr<f32> = fx_env_ptr()
+    let tint: f32 = fxf_maxf(0.28, fxf_minf(1.0, e[23] + 0.55 * e[20]))
+    if cabin {
+        fc_buildCockpit(c, fi, w as f32, h as f32, tint)
+        fc_buildMirrors(w as f32, h as f32, tint, fm_valid[0] != 0)
+    }
+    if hoodish and (fd_active or fd_nd > 0) {
+        fc_snapNeeded = fd_nd > 0
+        fd_buildWipers(w as f32, h as f32, tint)
+    }
+    if fc_n > 0 or fc_snapNeeded {
+        if fc_snapNeeded {
+            fx_counter_reset(7)
+            fx_run(fc_copyWorker as ptr<i8>)
+        }
+        fx_counter_reset(8)
+        fx_run(fc_worker as ptr<i8>)
+    }
+    let t3: f64 = rr_now_ms()
+    ms_cockpit = t3 - t2
+    fx_post_run(c, fi.dt, ff_abs(fi.speed))
+    let t4: f64 = rr_now_ms()
+    ms_post = t4 - t3
+    rr_resolve(ow, oh)
+    ms_end = rr_now_ms() - t0
+    ff_frame = ff_frame + 0
+    # keep the mirror cost under its cap by lowering the update rate
+    fm_cost = ms_mirror
+    if fm_cost > fm_capMs and fm_skip < 3 {
+        fm_skip = fm_skip + 1
+    } elif fm_cost < fm_capMs * 0.4 and fm_skip > 0 and (ff_frame % 60) == 0 {
+        fm_skip = fm_skip - 1
+    }
+    return tris
+}
+
+export function fx_mirror_cap(ms: f64) -> void {
+    fm_capMs = ms
+}
+
+# Timers in ms of the last frame: 0 begin, 1 end (render and effects), 2 interior, 3 post, 4 scene pass, 5 particles.
+export function fx_ms(k: i32) -> f64 {
+    if k == 0 {
+        return ms_begin
+    }
+    if k == 1 {
+        return ms_end
+    }
+    if k == 2 {
+        return ms_cockpit
+    }
+    if k == 3 {
+        return ms_post
+    }
+    if k == 4 {
+        return ms_scenePass
+    }
+    if k == 5 {
+        return ms_particlePass
+    }
+    if k == 6 {
+        return ms_beginCameraLights
+    }
+    if k == 7 {
+        return ms_shadowClear
+    }
+    if k == 8 {
+        return ms_terrainShadow
+    }
+    return ms_shadowCasters
+}
+
+export function fx_head_lamps_on() -> bool {
+    return ff_headOn
+}
+
+export function fx_mirror_skip() -> i32 {
+    return fm_skip
+}
+
+# Parameters for the audio side, read after fx_frame_begin. The index names the quantity.
+#   0 rain          rain intensity 0..1, for the rain on the roof and on the road
+#   1 wind          ambient wind speed in m/s
+#   2 gust          gust share of the wind 0..1
+#   3 airflow       speed of the air past the car in m/s (car speed plus the head wind component), for wind noise
+#   4 wetness       road wetness 0..1, for tyre hiss on a wet road
+#   5 skid          the strongest tyre slip intensity of the four wheels 0..1 (the skid recorder's measure), for squeal
+#   6 loose         1 when the surface under the car is loose (gravel, dirt, sand, grass), for gravel noise
+#   7 scrape        1 while the body touches a barrier, for the scrape
+#   8 wipers        1 while a wiper moves
+#   9 puddle        the standing water under the car 0..1, for splash noise
+export function fx_audio(k: i32) -> f64 {
+    if k == 0 {
+        return wwRain()
+    }
+    if k == 1 {
+        return wwWindSpeed()
+    }
+    if k == 2 {
+        return wwGustAmount()
+    }
+    if k == 3 {
+        return ff_airflow
+    }
+    if k == 4 {
+        return wwWetness()
+    }
+    if k == 5 {
+        return ff_skid
+    }
+    if k == 6 {
+        return ff_loose
+    }
+    if k == 7 {
+        return ff_scrape
+    }
+    if k == 8 {
+        return if fd_active { 1.0 } else { 0.0 }
+    }
+    return ff_puddleUnder
+}
+
+let mut ff_airflow: f64 = 0.0
+let mut ff_skid: f64 = 0.0
+let mut ff_loose: f64 = 0.0
+let mut ff_scrape: f64 = 0.0
+let mut ff_puddleUnder: f64 = 0.0
+
+function ff_audioUpdate(fi: ptr<FxIn>) -> void {
+    let sp: f64 = ff_abs(fi.speed)
+    ff_airflow = sqrt((fi.vx - ff_wind(0)) * (fi.vx - ff_wind(0)) + (fi.vz - ff_wind(1)) * (fi.vz - ff_wind(1)))
+    let id: i32 = fi.surface
+    let loose: bool = id == 3 or id == 4 or id == 7 or id == 0
+    ff_loose = if loose { 1.0 } else { 0.0 }
+    let mut best: f64 = 0.0
+    for w in 0 to 4 {
+        let v: f64 = fx_slip_intensity(fx_in_slip(fi, w), sp, fx_in_slipv(fi, w), loose)
+        if v > best {
+            best = v
+        }
+    }
+    ff_skid = best
+    ff_scrape = if fi.contact != 0 { 1.0 } else { 0.0 }
+    ff_puddleUnder = fx_puddle(fi.px, fi.pz)
+}
+
+function ff_wind(k: i32) -> f64 {
+    if k == 0 {
+        return waWindXNow(2.0, ff_clockT)
+    }
+    return waWindZNow(2.0, ff_clockT)
+}
+
+let mut ff_clockT: f64 = 0.0

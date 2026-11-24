@@ -1,0 +1,180 @@
+# Cost of the scene pass alone (fx_scene_prepare and fx_scene_run) in the states the drive app visits.
+# Particles, precipitation, post and car details are off, so the colour buffer after fx_frame_end is the
+# output of the scene pass. Each row prints the mean and the fastest frame in ms and a hash of that buffer,
+# then the fastest raster draw stage of the renderer and the sky pass inside it.
+#
+#   flow run tests/fx/fx_bench_scene.flow
+#   FLOW_BENCH_WIDTH=2419 FLOW_BENCH_HEIGHT=1389 flow run tests/fx/fx_bench_scene.flow
+#   FLOW_SCENE_DUMP=/some/dir   writes the last colour buffer of every row as <dir>/scene_<row>.raw (u32 per pixel)
+#   FLOW_BENCH_WORKERS=12       render threads
+#   FLOW_BENCH_ROW=2            one row only, FLOW_BENCH_FRAMES=400 for a longer run (profiling)
+#   FLOW_BENCH_POST=1           runs the post pass too and prints its stages (the hash then includes it)
+
+import world.terrain { wtHeight }
+import world.scene { wscInit, wscSetDetail, wscBegin }
+import world.weather { wwSet, wwUpdate }
+import render.raster { rr_stage_ms, rr_sky_ms, rr_now_ms, rr_set_size, rr_set_post, rr_set_threads, rr_color_ptr, rr_width, rr_height }
+import fx.fxcore { FxConfig, FxIn, fx_config_new, fx_in_new, fx_config_default, fx_set_ssr_enabled, fx_terrain_enable, fx_terrain_warm, fx_light_count, fx_scene_prepare_ms, fx_scene_run_ms, fx_wet_tiles_ms, fx_haze_ms }
+import fx.fxpost { fx_ms_post }
+import fx.fxframe { fx_open, fx_frame_begin, fx_frame_end, fx_draw_car, fx_draw_world, fx_set_chase, fx_cam, fx_fov }
+
+extern {
+    function printf(fmt: string, ...) -> i32
+    function snprintf(buf: ptr<u8>, n: i64, fmt: string, ...) -> i32
+    function getenv(name: string) -> ptr<u8>
+    function atoi(value: ptr<u8>) -> i32
+    function fopen(path: ptr<u8>, mode: string) -> ptr<void>
+    function fwrite(p: ptr<void>, size: i64, n: i64, f: ptr<void>) -> i64
+    function fclose(f: ptr<void>) -> i32
+    function malloc(n: i64) -> ptr<void>
+}
+
+const ROWS: i32 = 7
+
+function place(fi: ptr<FxIn>, x: f64) -> void {
+    let y: f64 = wtHeight(x, 0.0) + 0.55
+    fi.px = x
+    fi.py = y
+    fi.pz = 0.0
+    fi.speed = 24.0
+    fi.vx = 24.0
+    fi.rpm = 3800.0
+    fi.throttle = 0.6
+    fi.surface = 1
+}
+
+function hashBuffer() -> u32 {
+    let p: ptr<u32> = rr_color_ptr()
+    let n: i32 = rr_width() * rr_height()
+    let mut h: u32 = 2166136261
+    for i in 0 to n {
+        h = (h ^ p[i]) * 16777619
+    }
+    return h
+}
+
+function dump(dir: ptr<u8>, row: i32) -> void {
+    let path: ptr<u8> = malloc(1024) as ptr<u8>
+    let m: i32 = snprintf(path, 1024, "%s/scene_%d.raw", dir, row)
+    let f: ptr<void> = fopen(path, "wb")
+    if f == null {
+        printf("cannot write %s\n", path)
+        return
+    }
+    let n: i64 = (rr_width() as i64) * (rr_height() as i64)
+    let wrote: i64 = fwrite(rr_color_ptr() as ptr<void>, 4, n, f)
+    let r: i32 = fclose(f)
+}
+
+function main() -> i32 {
+    if !wscInit() or !fx_open(5120, 2880) {
+        return 1
+    }
+    let rw: ptr<u8> = getenv("FLOW_BENCH_WIDTH")
+    let rh: ptr<u8> = getenv("FLOW_BENCH_HEIGHT")
+    let mut width: i32 = if rw != null { atoi(rw) } else { 1210 }
+    let mut height: i32 = if rh != null { atoi(rh) } else { 694 }
+    if width < 320 or width > 5120 or height < 200 or height > 2880 {
+        width = 1210
+        height = 694
+    }
+    let rk: ptr<u8> = getenv("FLOW_BENCH_WORKERS")
+    let mut workers: i32 = if rk != null { atoi(rk) } else { 12 }
+    if workers < 1 or workers > 14 {
+        workers = 12
+    }
+    let dumpDir: ptr<u8> = getenv("FLOW_SCENE_DUMP")
+    let names: array<string, 7> = ["day, car shadows 24 m (app default)", "day, shadows 110 m and terrain ring", "night clear, lights and moon, 24 m", "night rain, wet and reflections", "night rain, wet off (app tier 1+)", "night fog, haze cones", "day snow, cover and shadows"]
+    let hoursOf: array<f64, 7> = [14.0, 9.0, 23.0, 23.0, 23.0, 23.0, 13.0]
+    let weatherOf: array<i32, 7> = [0, 0, 0, 2, 2, 4, 5]
+    let farOf: array<f64, 7> = [24.0, 110.0, 24.0, 24.0, 24.0, 24.0, 24.0]
+    let terrainOf: array<i32, 7> = [0, 1, 0, 0, 0, 0, 0]
+    let wetOf: array<i32, 7> = [0, 1, 0, 1, 0, 0, 0]
+    let c: ptr<FxConfig> = fx_config_new()
+    let fi: ptr<FxIn> = fx_in_new()
+    rr_set_threads(workers)
+    rr_set_post(0, 0.12)
+    printf("scene pass at %d x %d, %d render threads, ms per frame\n", width, height, workers)
+    printf("%-38s %8s %8s %8s %8s %8s %8s %6s %10s\n", "state", "prepare", "min", "pixels", "min", "wet", "haze", "lights", "hash")
+    let rf: ptr<u8> = getenv("FLOW_BENCH_FRAMES")
+    let mut frames: i32 = if rf != null { atoi(rf) } else { 48 }
+    if frames < 16 or frames > 100000 {
+        frames = 48
+    }
+    let warm: i32 = 8
+    let rpost: ptr<u8> = getenv("FLOW_BENCH_POST")
+    let postOn: bool = rpost != null and rpost[0] == 49
+    let rr: ptr<u8> = getenv("FLOW_BENCH_ROW")
+    let only: i32 = if rr != null { atoi(rr) } else { -1 }
+    for row in 0 to ROWS {
+        if only >= 0 and only != row {
+            continue
+        }
+        fx_config_default(c)
+        c.cam = 0
+        c.particles = 0
+        c.precip = 0
+        c.post = if postOn { 1 } else { 0 }
+        c.mirrors = 0
+        c.car_details = 0
+        c.shadows = 1
+        c.shadow_distance = farOf[row]
+        c.wet = wetOf[row]
+        fx_terrain_enable(terrainOf[row] != 0)
+        fx_set_ssr_enabled(wetOf[row] != 0)
+        wwSet(weatherOf[row], true)
+        rr_set_size(width, height)
+        wscSetDetail(1.65, 750.0, 110.0, 1000.0)
+        let mut sumP: f64 = 0.0
+        let mut sumR: f64 = 0.0
+        let mut sumW: f64 = 0.0
+        let mut sumH: f64 = 0.0
+        let mut minP: f64 = 1.0e9
+        let mut minR: f64 = 1.0e9
+        let mut minSky: f64 = 1.0e9
+        let mut minDraw: f64 = 1.0e9
+        let mut minPost: array<f64, 5> = [1.0e9, 1.0e9, 1.0e9, 1.0e9, 1.0e9]
+        let mut n: i32 = 0
+        for f in 0 to frames {
+            fi.time = (f as f64) / 30.0
+            fi.dt = 1.0 / 30.0
+            fi.hours = hoursOf[row]
+            place(fi, 40.0 + 0.18 * (f as f64))
+            fx_set_chase(fi.px - 7.0, wtHeight(fi.px - 7.0, 0.0) + 2.6, 0.0, 7.0, -2.0, 0.0)
+            fx_frame_begin(c, fi)
+            if f == 0 and terrainOf[row] != 0 {
+                fx_terrain_warm(9000)
+            }
+            wscBegin(fx_cam(0), fx_cam(1), fx_cam(2), fx_cam(3), fx_cam(4), fx_cam(5), fx_fov(), hoursOf[row], 24, 10)
+            fx_draw_car(c, fi)
+            fx_draw_world(c, fi)
+            let tris: i32 = fx_frame_end(c, fi, width, height)
+            wwUpdate(1.0 / 30.0)
+            if f >= warm {
+                let p: f64 = fx_scene_prepare_ms()
+                let r: f64 = fx_scene_run_ms()
+                sumP = sumP + p
+                sumR = sumR + r
+                sumW = sumW + fx_wet_tiles_ms()
+                sumH = sumH + fx_haze_ms()
+                if p < minP { minP = p }
+                if r < minR { minR = r }
+                if rr_sky_ms() < minSky { minSky = rr_sky_ms() }
+                if rr_stage_ms(1) < minDraw { minDraw = rr_stage_ms(1) }
+                for j in 0 to 5 {
+                    if fx_ms_post(j) < minPost[j] { minPost[j] = fx_ms_post(j) }
+                }
+                n = n + 1
+            }
+        }
+        let k: f64 = 1.0 / (n as f64)
+        printf("%-38s %8.3f %8.3f %8.3f %8.3f %8.3f %8.3f %6d %10u   draw %.3f sky %.3f\n", names[row], sumP * k, minP, sumR * k, minR, sumW * k, sumH * k, fx_light_count(), hashBuffer(), minDraw, minSky)
+        if postOn {
+            printf("   post: exposure %.3f  bloom %.3f (glow %.3f)  blur copy %.3f  composite %.3f\n", minPost[0], minPost[1], minPost[2], minPost[4], minPost[3])
+        }
+        if dumpDir != null {
+            dump(dumpDir, row)
+        }
+    }
+    return 0
+}

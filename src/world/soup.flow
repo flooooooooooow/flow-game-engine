@@ -1,0 +1,151 @@
+# @module world.soup
+# Triangle soups built on the main thread each frame: road markings, the sea, the car and its
+# shadow. Positions are given in world metres. They are stored relative to the camera in x and z.
+
+import render.raster { rr_add_soup, rr_add_soup_class, rr_pack_rgb }
+
+extern {
+    function calloc(n: i64, size: i64) -> ptr<void>
+}
+
+export const WU_MARK: i32 = 0
+export const WU_CAR: i32 = 1
+export const WU_SHADE: i32 = 2
+export const WU_ROAD2: i32 = 3
+export const WU_FAR: i32 = 4
+export const WU_GLOW: i32 = 5
+const WU_COUNT: i32 = 6
+const WU_MAXV: i32 = 30000
+const WU_MAXT: i32 = 20000
+
+let mut wu_pos: ptr<ptr<f32>> = null
+let mut wu_col: ptr<ptr<u32>> = null
+let mut wu_idx: ptr<ptr<i32>> = null
+let mut wu_nv: ptr<i32> = null
+let mut wu_nt: ptr<i32> = null
+let mut wu_camx: f64 = 0.0
+let mut wu_camz: f64 = 0.0
+let mut wu_lx: f64 = 0.0
+let mut wu_ly: f64 = 1.0
+let mut wu_lz: f64 = 0.0
+let mut wu_sr: f64 = 1.0
+let mut wu_sg: f64 = 1.0
+let mut wu_sb: f64 = 1.0
+let mut wu_ar: f64 = 0.3
+let mut wu_ag: f64 = 0.3
+let mut wu_ab: f64 = 0.3
+
+export function wuInit() -> void {
+    if wu_pos != null {
+        return
+    }
+    wu_pos = calloc(WU_COUNT as i64, 8) as ptr<ptr<f32>>
+    wu_col = calloc(WU_COUNT as i64, 8) as ptr<ptr<u32>>
+    wu_idx = calloc(WU_COUNT as i64, 8) as ptr<ptr<i32>>
+    wu_nv = calloc(WU_COUNT as i64, 4) as ptr<i32>
+    wu_nt = calloc(WU_COUNT as i64, 4) as ptr<i32>
+    for i in 0 to WU_COUNT {
+        wu_pos[i] = calloc((WU_MAXV * 3) as i64, 4) as ptr<f32>
+        wu_col[i] = calloc(WU_MAXV as i64, 4) as ptr<u32>
+        wu_idx[i] = calloc((WU_MAXT * 3) as i64, 4) as ptr<i32>
+    }
+}
+
+export function wuSetCamera(x: f64, z: f64) -> void {
+    wu_camx = x
+    wu_camz = z
+}
+
+export function wuSetLight(lx: f64, ly: f64, lz: f64, sr: f64, sg: f64, sb: f64, ar: f64, ag: f64, ab: f64) -> void {
+    let l: f64 = sqrt(lx * lx + ly * ly + lz * lz)
+    wu_lx = lx / l
+    wu_ly = ly / l
+    wu_lz = lz / l
+    wu_sr = sr
+    wu_sg = sg
+    wu_sb = sb
+    wu_ar = ar
+    wu_ag = ag
+    wu_ab = ab
+}
+
+export function wuReset(id: i32) -> void {
+    wu_nv[id] = 0
+    wu_nt[id] = 0
+}
+
+# The colour (r, g, b in 0..1) lit by the frame's sun and ambient for a unit normal.
+export function wuLit(r: f64, g: f64, b: f64, nx: f64, ny: f64, nz: f64) -> u32 {
+    let mut ndl: f64 = nx * wu_lx + ny * wu_ly + nz * wu_lz
+    if ndl < 0.0 {
+        ndl = 0.0
+    }
+    return rr_pack_rgb((r * (wu_ar + wu_sr * ndl)) as f32, (g * (wu_ag + wu_sg * ndl)) as f32, (b * (wu_ab + wu_sb * ndl)) as f32)
+}
+
+export function wuVert(id: i32, x: f64, y: f64, z: f64, col: u32) -> i32 {
+    let k: i32 = wu_nv[id]
+    if k >= WU_MAXV {
+        return WU_MAXV - 1
+    }
+    wu_pos[id][k * 3] = (x - wu_camx) as f32
+    wu_pos[id][k * 3 + 1] = y as f32
+    wu_pos[id][k * 3 + 2] = (z - wu_camz) as f32
+    wu_col[id][k] = col
+    wu_nv[id] = k + 1
+    return k
+}
+
+export function wuTri(id: i32, a: i32, b: i32, c: i32) -> void {
+    let t: i32 = wu_nt[id]
+    if t >= WU_MAXT {
+        return
+    }
+    wu_idx[id][t * 3] = a
+    wu_idx[id][t * 3 + 1] = b
+    wu_idx[id][t * 3 + 2] = c
+    wu_nt[id] = t + 1
+}
+
+# A flat-coloured quad, counter-clockwise as seen from the side the normal points to.
+export function wuQuad(id: i32, ax: f64, ay: f64, az: f64, bx: f64, by: f64, bz: f64, cx: f64, cy: f64, cz: f64,
+                       dx: f64, dy: f64, dz: f64, col: u32) -> void {
+    let a: i32 = wuVert(id, ax, ay, az, col)
+    let b: i32 = wuVert(id, bx, by, bz, col)
+    let c: i32 = wuVert(id, cx, cy, cz, col)
+    let d: i32 = wuVert(id, dx, dy, dz, col)
+    wuTri(id, a, b, c)
+    wuTri(id, a, c, d)
+}
+
+export function wuTriCount(id: i32) -> i32 {
+    return wu_nt[id]
+}
+
+export function wuSubmit(id: i32, two: bool, mode: i32) -> void {
+    rr_add_soup(wu_pos[id], wu_col[id], wu_idx[id], wu_nv[id], wu_nt[id], two, mode)
+}
+
+# Submits a soup whose triangles get the per-pixel detail of a surface class (see rr_add_soup_class).
+export function wuSubmitClass(id: i32, two: bool, mode: i32, cls: i32) -> void {
+    rr_add_soup_class(wu_pos[id], wu_col[id], wu_idx[id], wu_nv[id], wu_nt[id], two, mode, cls)
+}
+
+# A flat-coloured quad whose corners have their own colours, for gradients.
+export function wuQuad4(id: i32, ax: f64, ay: f64, az: f64, ca: u32, bx: f64, by: f64, bz: f64, cb: u32, cx: f64, cy: f64, cz: f64, cc: u32,
+                        dx: f64, dy: f64, dz: f64, cd: u32) -> void {
+    let a: i32 = wuVert(id, ax, ay, az, ca)
+    let b: i32 = wuVert(id, bx, by, bz, cb)
+    let c: i32 = wuVert(id, cx, cy, cz, cc)
+    let d: i32 = wuVert(id, dx, dy, dz, cd)
+    wuTri(id, a, b, c)
+    wuTri(id, a, c, d)
+}
+
+# One triangle with its own colours.
+export function wuTri3(id: i32, ax: f64, ay: f64, az: f64, ca: u32, bx: f64, by: f64, bz: f64, cb: u32, cx: f64, cy: f64, cz: f64, cc: u32) -> void {
+    let a: i32 = wuVert(id, ax, ay, az, ca)
+    let b: i32 = wuVert(id, bx, by, bz, cb)
+    let c: i32 = wuVert(id, cx, cy, cz, cc)
+    wuTri(id, a, b, c)
+}

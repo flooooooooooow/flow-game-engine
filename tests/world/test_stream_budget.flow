@@ -1,0 +1,113 @@
+# Streaming stays inside its budget. A camera crosses 5 km of the world at 40 m/s with a pool of
+# 400 chunks and 200 object tiles. The number of resident chunks and tiles never exceeds the pool,
+# no frame generates more chunks than the per-frame budget, chunks are evicted while the camera
+# moves, and the memory of the process grows by less than a fixed amount.
+
+import world.terrain { wtInit, wtHeight }
+import world.stream { wmInit, wmFrame, wmDrawn, wmResident, wmSlots, wmGeneratedLast, wmMissing, wmEvictionCount, wmPoolBytes, wmTotalGenerated }
+import world.objects { woInit, woFrame, woResidentTiles, woSlotCount, woPoolBytes }
+import render.raster { rr_init, rr_set_size, rr_set_camera, rr_begin }
+
+extern {
+    function proc_pidinfo(pid: i32, flavor: i32, arg: u64, buf: ptr<void>, size: i32) -> i32
+    function getpid() -> i32
+    function calloc(n: i64, size: i64) -> ptr<void>
+}
+
+# Resident size of the process in bytes, from libproc (flavor 4 is the task info).
+function rss() -> i64 {
+    let buf: ptr<i64> = calloc(32, 8) as ptr<i64>
+    let r: i32 = proc_pidinfo(getpid(), 4, 0, buf as ptr<void>, 232)
+    return buf[1]
+}
+
+function main() -> i32 {
+    rr_init(320, 200, 4)
+    rr_set_size(320, 200)
+    wtInit()
+    wmInit(400)
+    woInit(200)
+    let pool0: i64 = wmPoolBytes()
+    let tiles0: i64 = woPoolBytes()
+    let mut fails: i32 = 0
+    let mut maxRes: i32 = 0
+    let mut maxGen: i32 = 0
+    let mut maxTiles: i32 = 0
+    let mut minDrawn: i32 = 100000
+    let mut rssWarm: i64 = 0
+    let mut rssEnd: i64 = 0
+    let frames: i32 = 220
+    for f in 0 to frames {
+        let x: f64 = -2500.0 + (f as f64) * 0.667 * 40.0 * 0.5
+        let z: f64 = 40.0 * sin((f as f64) * 0.05)
+        let cy: f64 = wtHeight(x, z) + 3.0
+        rr_set_camera(cy, 1.0, -0.04, 0.0, 1.1, 0.3, 10000.0)
+        rr_begin()
+        wmFrame(x, cy, z, 3.0, 10000.0, 24)
+        woFrame(x, cy, z, 130.0, 1000.0, 6)
+        if wmResident() > maxRes {
+            maxRes = wmResident()
+        }
+        if wmGeneratedLast() > maxGen {
+            maxGen = wmGeneratedLast()
+        }
+        if woResidentTiles() > maxTiles {
+            maxTiles = woResidentTiles()
+        }
+        if f > 12 and wmDrawn() < minDrawn {
+            minDrawn = wmDrawn()
+        }
+        if f == 60 {
+            rssWarm = rss()
+        }
+        if f == frames - 1 {
+            rssEnd = rss()
+        }
+    }
+    println("pool slots, max resident chunks, max chunks generated in one frame:")
+    println(wmSlots())
+    println(maxRes)
+    println(maxGen)
+    println("object tile slots, max resident tiles:")
+    println(woSlotCount())
+    println(maxTiles)
+    println("chunks evicted, chunks generated in total, fewest chunks drawn in a frame:")
+    println(wmEvictionCount())
+    println(wmTotalGenerated())
+    println(minDrawn)
+    println("memory growth after warm-up, bytes:")
+    println(rssEnd - rssWarm)
+    if maxRes > wmSlots() {
+        println("FAIL resident chunks exceed the pool")
+        fails = fails + 1
+    }
+    if maxGen > 24 {
+        println("FAIL a frame generated more chunks than its budget")
+        fails = fails + 1
+    }
+    if maxTiles > woSlotCount() {
+        println("FAIL resident tiles exceed the pool")
+        fails = fails + 1
+    }
+    if wmEvictionCount() < 20 {
+        println("FAIL no chunks were evicted, so the pool limit was never reached")
+        fails = fails + 1
+    }
+    if minDrawn < 20 {
+        println("FAIL a frame drew almost nothing")
+        fails = fails + 1
+    }
+    if wmPoolBytes() != pool0 or woPoolBytes() != tiles0 {
+        println("FAIL the pools changed size")
+        fails = fails + 1
+    }
+    if rssEnd - rssWarm > 40000000 {
+        println("FAIL memory grew while streaming")
+        fails = fails + 1
+    }
+    if fails == 0 {
+        println("PASS test_stream_budget")
+        return 0
+    }
+    return 1
+}

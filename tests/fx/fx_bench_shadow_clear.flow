@@ -1,0 +1,18 @@
+# Measures the two CPU shadow-map clears performed at the start of a shadow frame.
+import render.raster { rr_now_ms, rr_threads_used, rr_set_threads }
+import fx.fxcore { fx_init, fx_shadow_begin }
+
+extern {
+    function printf(fmt: string, ...) -> i32
+}
+
+function main() -> i32 {
+    if !fx_init(5120, 2880) { return 1 }
+    if rr_threads_used() > 12 { rr_set_threads(12) }
+    for i in 0 to 10 { fx_shadow_begin(0.0, 2.0, 0.0, 1.0, 0.0) }
+    let t0: f64 = rr_now_ms()
+    for i in 0 to 100 { fx_shadow_begin(0.0, 2.0, 0.0, 1.0, 0.0) }
+    let ms: f64 = (rr_now_ms() - t0) / 100.0
+    printf("two shadow map clears, 100 frames, %d workers: mean %.3f ms\n", rr_threads_used(), ms)
+    return 0
+}

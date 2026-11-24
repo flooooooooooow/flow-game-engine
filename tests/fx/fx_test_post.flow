@@ -1,0 +1,234 @@
+# Post pass. Auto exposure adapts in time, bloom lights the neighbourhood of a bright spot and nothing far away,
+# the vignette darkens the corners, the tone map keeps mid tones and rolls off highlights, motion blur softens the
+# edges of the picture and not the centre, and the sun glare shows only when the sun is in view.
+import world.terrain { wtHeight }
+import world.scene { wscInit, wscSetDetail, wscBegin }
+import world.weather { wwSet }
+import render.raster { rr_set_size, rr_set_post, rr_render, rr_color_ptr, rr_depth_ptr, rr_out_ptr, rr_width, rr_height }
+import fx.fxcore { FxConfig, fx_init, fx_config_new, fx_camera_set, fx_scene_prepare, fx_light_clear, fx_terrain_enable, fx_light_from_hours, fx_sun_dir }
+import fx.fxpost { fx_post_init, fx_post_run, fx_post_exposure, fx_post_set_exposure, fx_post_luma, fx_post_sun_visibility }
+
+let mut g_w: i32 = 640
+let mut g_h: i32 = 400
+
+function fill(grey: u32, bright: bool) -> void {
+    let col: ptr<u32> = rr_color_ptr()
+    for y in 0 to g_h {
+        for x in 0 to g_w {
+            let mut v: u32 = grey
+            if bright and x >= 300 and x < 340 and y >= 180 and y < 220 {
+                v = 255
+            }
+            col[y * g_w + x] = v | (v << 8) | (v << 16) | 4278190080
+        }
+    }
+}
+
+function lum(x: i32, y: i32) -> f64 {
+    let col: ptr<u32> = rr_color_ptr()
+    let c: u32 = col[y * g_w + x]
+    return 0.3 * ((c & 255) as f64) + 0.59 * (((c >> 8) & 255) as f64) + 0.11 * (((c >> 16) & 255) as f64)
+}
+
+function plain() -> ptr<FxConfig> {
+    let c: ptr<FxConfig> = fx_config_new()
+    c.auto_exposure = 0
+    c.bloom = 0
+    c.vignette = 0
+    c.motion_blur = 0
+    c.flare = 0
+    c.dirt_lens = 0
+    c.grain = 0
+    c.tone_map = 0
+    c.exposure_bias = 0.0
+    return c
+}
+
+function main() -> i32 {
+    if !wscInit() or !fx_init(5120, 2880) or !fx_post_init(5120, 2880) {
+        println("FAIL init")
+        return 1
+    }
+    fx_terrain_enable(false)
+    wwSet(0, true)
+    rr_set_size(g_w, g_h)
+    let mut fails: i32 = 0
+    # all toggles off: the image is unchanged
+    let c0: ptr<FxConfig> = plain()
+    fill(100, true)
+    fx_scene_prepare(false, 0.0, false, false)
+    fx_post_run(c0, 0.033, 30.0)
+    println("plain pass, mid grey and bright pixel:")
+    println(lum(100, 100))
+    println(lum(320, 200))
+    if lum(100, 100) < 99.0 or lum(100, 100) > 101.0 or lum(320, 200) < 254.0 {
+        println("FAIL toggles off should leave the image alone")
+        fails = fails + 1
+    }
+    # bloom
+    let c1: ptr<FxConfig> = plain()
+    c1.bloom = 1
+    c1.bloom_strength = 0.55
+    fill(30, true)
+    fx_post_run(c1, 0.033, 0.0)
+    let near_on: f64 = lum(354, 200)
+    let far_on: f64 = lum(80, 60)
+    fill(30, true)
+    fx_post_run(c0, 0.033, 0.0)
+    let near_off: f64 = lum(354, 200)
+    let far_off: f64 = lum(80, 60)
+    println("bloom: 14 px from the spot on and off, far on and off:")
+    println(near_on)
+    println(near_off)
+    println(far_on)
+    println(far_off)
+    if near_on < near_off + 8.0 or far_on > far_off + 2.0 {
+        println("FAIL bloom")
+        fails = fails + 1
+    }
+    # vignette
+    let c2: ptr<FxConfig> = plain()
+    c2.vignette = 1
+    fill(120, false)
+    fx_post_run(c2, 0.033, 0.0)
+    println("vignette: centre, corner:")
+    println(lum(320, 200))
+    println(lum(3, 3))
+    if lum(3, 3) > lum(320, 200) * 0.85 or lum(320, 200) < 118.0 {
+        println("FAIL vignette")
+        fails = fails + 1
+    }
+    # tone map
+    let c3: ptr<FxConfig> = plain()
+    c3.tone_map = 1
+    fill(100, false)
+    fx_post_run(c3, 0.033, 0.0)
+    let mid: f64 = lum(50, 50)
+    fill(200, false)
+    fx_post_run(c3, 0.033, 0.0)
+    let hi: f64 = lum(50, 50)
+    fill(255, false)
+    fx_post_run(c3, 0.033, 0.0)
+    let top: f64 = lum(50, 50)
+    println("tone map of 100, 200, 255:")
+    println(mid)
+    println(hi)
+    println(top)
+    if mid < 99.0 or mid > 101.0 or hi > 197.0 or hi < 170.0 or top > 255.0 or top < 200.0 {
+        println("FAIL tone map")
+        fails = fails + 1
+    }
+    # auto exposure: dark scene raises it, with a time constant
+    let c4: ptr<FxConfig> = plain()
+    c4.auto_exposure = 1
+    fx_post_set_exposure(1.0)
+    fill(10, false)
+    let mut e03: f64 = 0.0
+    let mut e6: f64 = 0.0
+    for f in 0 to 300 {
+        fill(10, false)
+        fx_post_run(c4, 1.0 / 30.0, 0.0)
+        if f == 8 {
+            e03 = fx_post_exposure()
+        }
+        if f == 179 {
+            e6 = fx_post_exposure()
+        }
+    }
+    println("exposure in a dark scene after 0.3 s, 6 s, 10 s:")
+    println(e03)
+    println(e6)
+    println(fx_post_exposure())
+    if e03 > 1.0 + 0.3 * (fx_post_exposure() - 1.0) or e6 < 1.0 + 0.9 * (fx_post_exposure() - 1.0) or fx_post_exposure() < 1.8 {
+        println("FAIL exposure adaptation")
+        fails = fails + 1
+    }
+    let ebright: f64 = fx_post_exposure()
+    for f in 0 to 90 {
+        fill(190, false)
+        fx_post_run(c4, 1.0 / 30.0, 0.0)
+    }
+    println("exposure after 3 s of a bright scene:")
+    println(fx_post_exposure())
+    if fx_post_exposure() > 1.1 {
+        println("FAIL the exposure did not come down in bright light")
+        fails = fails + 1
+    }
+    # motion blur
+    let c5: ptr<FxConfig> = plain()
+    c5.motion_blur = 1
+    let col: ptr<u32> = rr_color_ptr()
+    for y in 0 to g_h {
+        for x in 0 to g_w {
+            let v: u32 = if ((x / 4) + (y / 4)) % 2 == 0 { 220 } else { 40 }
+            col[y * g_w + x] = v | (v << 8) | (v << 16) | 4278190080
+        }
+    }
+    let mut cen0: f64 = 0.0
+    let mut edg0: f64 = 0.0
+    for k in 0 to 40 {
+        cen0 = cen0 + (lum(300 + k, 200) - lum(304 + k, 200)) * (lum(300 + k, 200) - lum(304 + k, 200))
+        edg0 = edg0 + (lum(10 + k, 20) - lum(14 + k, 20)) * (lum(10 + k, 20) - lum(14 + k, 20))
+    }
+    fx_post_run(c5, 0.033, 60.0)
+    let mut cen1: f64 = 0.0
+    let mut edg1: f64 = 0.0
+    for k in 0 to 40 {
+        cen1 = cen1 + (lum(300 + k, 200) - lum(304 + k, 200)) * (lum(300 + k, 200) - lum(304 + k, 200))
+        edg1 = edg1 + (lum(10 + k, 20) - lum(14 + k, 20)) * (lum(10 + k, 20) - lum(14 + k, 20))
+    }
+    println("contrast energy centre before, after; edge before, after:")
+    println(cen0)
+    println(cen1)
+    println(edg0)
+    println(edg1)
+    if cen1 < cen0 * 0.99 or edg1 > edg0 * 0.8 {
+        println("FAIL motion blur")
+        fails = fails + 1
+    }
+    # sun glare
+    let cy: f64 = wtHeight(0.0, 0.0) + 1.4
+    fx_light_from_hours(15.0)
+    let sx: f64 = fx_sun_dir(0)
+    let sy: f64 = fx_sun_dir(1)
+    let sz: f64 = fx_sun_dir(2)
+    let c6: ptr<FxConfig> = plain()
+    c6.flare = 1
+    c6.dirt_lens = 1
+    rr_set_post(0, 0.0)
+    wscSetDetail(2.4, 6000.0, 130.0, 1000.0)
+    let mut vis: array<f64, 2> = [0.0, 0.0]
+    let mut glow: array<f64, 2> = [0.0, 0.0]
+    for side in 0 to 2 {
+        let sg: f64 = if side == 0 { 1.0 } else { -1.0 }
+        wscBegin(0.0, cy, 0.0, sx * sg, sy * 0.9 * sg * 0.0 + 0.45 * sy, sz * sg, 62.0, 15.0, 300, 80)
+        rr_render()
+        fx_camera_set(0.0, cy, 0.0, sx * sg, 0.45 * sy, sz * sg)
+        fx_light_clear()
+        fx_scene_prepare(false, 0.0, false, false)
+        fx_post_run(c6, 0.033, 0.0)
+        vis[side] = fx_post_sun_visibility()
+        let d: ptr<f32> = rr_depth_ptr()
+        let mut s: f64 = 0.0
+        for y in 0 to g_h / 2 {
+            for x in 0 to g_w {
+                s = s + lum(x, y)
+            }
+        }
+        glow[side] = s / ((g_w * g_h / 2) as f64)
+    }
+    println("sun visibility looking at the sun and away, mean upper luma:")
+    println(vis[0])
+    println(vis[1])
+    println(glow[0])
+    println(glow[1])
+    if vis[0] < 0.3 or vis[1] > 0.01 {
+        println("FAIL sun glare visibility")
+        fails = fails + 1
+    }
+    if fails == 0 {
+        println("PASS fx_test_post")
+        return 0
+    }
+    return 1
+}

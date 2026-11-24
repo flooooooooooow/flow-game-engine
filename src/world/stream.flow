@@ -1,0 +1,800 @@
+# @module world.stream
+# Terrain streaming and level of detail. The world is a quadtree of chunks. Each frame a descent
+# from the root picks the chunks to draw: a node splits while the camera is nearer than
+# size x quality, and nodes outside the view frustum or beyond the far distance are dropped.
+# Chunks live in a fixed pool of slots found through a hash table. Missing chunks are generated in
+# parallel, nearest first, within a per-frame budget. Whatever is not ready yet is drawn from the
+# nearest resident ancestor, so the picture never has a hole. Chunks that border a coarser one
+# have their edge vertices pulled onto the coarser edge, which closes the seam.
+
+import "stdlib/concurrent.flow"
+import world.chunk { WC_N, wcSize, wcOriginX, wcOriginZ, wcCount, wcFill }
+import render.raster { RrItem, RR_GRID, rr_new_item, rr_sphere_visible, rr_threads_used, rr_now_ms }
+
+extern {
+    function calloc(n: i64, size: i64) -> ptr<void>
+    function flow_atomic_fetch_add_i32(ptr: ptr<i32>, val: i32, memorder: i32) -> i32
+}
+
+export const WM_MAXLEVEL: i32 = 9
+const WM_VERTS: i32 = 1089
+const WM_TABLE: i32 = 4096
+const WM_SEL: i32 = 4096
+
+let mut wm_ready: bool = false
+let mut wm_slots: i32 = 0
+let mut wm_hts: ptr<f32> = null
+let mut wm_nrm: ptr<u32> = null
+let mut wm_alb: ptr<u32> = null
+let mut wm_level: ptr<i32> = null
+let mut wm_ix: ptr<i32> = null
+let mut wm_iz: ptr<i32> = null
+let mut wm_stamp: ptr<i32> = null
+let mut wm_state: ptr<i32> = null
+let mut wm_pin: ptr<i32> = null
+let mut wm_min: ptr<f32> = null
+let mut wm_max: ptr<f32> = null
+let mut wm_tkey: ptr<i64> = null
+let mut wm_tval: ptr<i32> = null
+let mut wm_dkey: ptr<i64> = null
+let mut wm_dval: ptr<i32> = null
+let mut wm_frame: i32 = 0
+
+# camera for the frame
+let mut wm_cx: f64 = 0.0
+let mut wm_cy: f64 = 0.0
+let mut wm_cz: f64 = 0.0
+let mut wm_q: f64 = 3.0
+let mut wm_far: f64 = 10000.0
+
+# Hysteresis: a node that was split last frame stays split until the camera is 10 percent beyond
+# the split distance, and an unsplit node splits only when the camera is 5 percent inside it. A
+# camera that shakes around a threshold therefore does not flip the level of detail.
+const WM_HYST_ON: f64 = 0.95
+const WM_HYST_OFF: f64 = 1.10
+const WM_HS: i32 = 8192
+let mut wm_hystOn: bool = true
+let mut wm_hsPrev: ptr<i64> = null
+let mut wm_hsCur: ptr<i64> = null
+
+# Prefetch: the nodes around three points on the way ahead of the camera, without the view
+# frustum test, are generated after the visible ones if the budget allows. The points lie at a
+# third, two thirds and all of the ahead vector. Off when the radius is 0.
+let mut wm_preX: f64 = 0.0
+let mut wm_preZ: f64 = 0.0
+let mut wm_preR: f64 = 0.0
+let mut wm_noCull: bool = false
+let mut wm_nmain: i32 = 0
+let mut wm_statPre: i32 = 0
+
+# selection and generation lists
+let mut wm_nsel: i32 = 0
+let mut wm_sl: ptr<i32> = null
+let mut wm_sx: ptr<i32> = null
+let mut wm_sz: ptr<i32> = null
+let mut wm_nmiss: i32 = 0
+let mut wm_ml: ptr<i32> = null
+let mut wm_mx: ptr<i32> = null
+let mut wm_mz: ptr<i32> = null
+let mut wm_md: ptr<f64> = null
+let mut wm_gslot: ptr<i32> = null
+let mut wm_gn: i32 = 0
+let mut wm_gcounter: ptr<i32> = null
+let mut wm_threads: ptr<Thread> = null
+let mut wm_wid: ptr<i32> = null
+
+# statistics for the frame
+let mut wm_statDrawn: i32 = 0
+let mut wm_statResident: i32 = 0
+let mut wm_statGen: i32 = 0
+let mut wm_statGenMs: f64 = 0.0
+let mut wm_statMissing: i32 = 0
+let mut wm_statSelected: i32 = 0
+let mut wm_statSteps: i32 = 0
+let mut wm_evictions: i32 = 0
+let mut wm_nDraw: i32 = 0
+let mut wm_dl: ptr<i32> = null
+let mut wm_dx: ptr<i32> = null
+let mut wm_dz: ptr<i32> = null
+let mut wm_ds: ptr<i32> = null
+let mut wm_de0: ptr<i32> = null
+let mut wm_de1: ptr<i32> = null
+let mut wm_de2: ptr<i32> = null
+let mut wm_de3: ptr<i32> = null
+let mut wm_totalGen: i32 = 0
+
+function wmKey(level: i32, ix: i32, iz: i32) -> i64 {
+    return ((level as i64) << 40) | ((ix as i64) << 20) | (iz as i64)
+}
+
+function wmHash(level: i32, ix: i32, iz: i32, size: i32) -> i32 {
+    let h: u32 = ((level as u32) * 7919) + ((ix as u32) * 104729) + ((iz as u32) * 1299709)
+    let g: u32 = (h ^ (h >> 11)) * 2654435761
+    return ((g >> 8) & ((size - 1) as u32)) as i32
+}
+
+function wmFind(level: i32, ix: i32, iz: i32) -> i32 {
+    let key: i64 = wmKey(level, ix, iz)
+    let mut p: i32 = wmHash(level, ix, iz, WM_TABLE)
+    for k in 0 to WM_TABLE {
+        let q: i64 = wm_tkey[p]
+        if q == key {
+            return wm_tval[p]
+        }
+        if q == -1 {
+            return -1
+        }
+        p = (p + 1) & (WM_TABLE - 1)
+    }
+    return -1
+}
+
+function wmInsert(level: i32, ix: i32, iz: i32, slot: i32) -> void {
+    let key: i64 = wmKey(level, ix, iz)
+    let mut p: i32 = wmHash(level, ix, iz, WM_TABLE)
+    for k in 0 to WM_TABLE {
+        let q: i64 = wm_tkey[p]
+        if q == -1 or q == -2 {
+            wm_tkey[p] = key
+            wm_tval[p] = slot
+            return
+        }
+        p = (p + 1) & (WM_TABLE - 1)
+    }
+}
+
+function wmRemove(level: i32, ix: i32, iz: i32) -> void {
+    let key: i64 = wmKey(level, ix, iz)
+    let mut p: i32 = wmHash(level, ix, iz, WM_TABLE)
+    for k in 0 to WM_TABLE {
+        let q: i64 = wm_tkey[p]
+        if q == key {
+            wm_tkey[p] = -2
+            return
+        }
+        if q == -1 {
+            return
+        }
+        p = (p + 1) & (WM_TABLE - 1)
+    }
+}
+
+# Drawn-set table used for the seam lookups, rebuilt every frame.
+function wmDrawnFind(level: i32, ix: i32, iz: i32) -> bool {
+    let key: i64 = wmKey(level, ix, iz)
+    let mut p: i32 = wmHash(level, ix, iz, 2048)
+    for k in 0 to 2048 {
+        let q: i64 = wm_dkey[p]
+        if q == key {
+            return true
+        }
+        if q == -1 {
+            return false
+        }
+        p = (p + 1) & 2047
+    }
+    return false
+}
+
+function wmDrawnAdd(level: i32, ix: i32, iz: i32) -> void {
+    let key: i64 = wmKey(level, ix, iz)
+    let mut p: i32 = wmHash(level, ix, iz, 2048)
+    for k in 0 to 2048 {
+        let q: i64 = wm_dkey[p]
+        if q == -1 {
+            wm_dkey[p] = key
+            return
+        }
+        p = (p + 1) & 2047
+    }
+}
+
+# Allocates the pool. The coarsest levels are generated and pinned so that every region always
+# has a resident ancestor.
+export function wmInit(slots: i32) -> void {
+    if wm_ready {
+        return
+    }
+    wm_slots = slots
+    wm_hts = calloc((slots * WM_VERTS) as i64, 4) as ptr<f32>
+    wm_nrm = calloc((slots * WM_VERTS) as i64, 4) as ptr<u32>
+    wm_alb = calloc((slots * WM_VERTS) as i64, 4) as ptr<u32>
+    wm_level = calloc(slots as i64, 4) as ptr<i32>
+    wm_ix = calloc(slots as i64, 4) as ptr<i32>
+    wm_iz = calloc(slots as i64, 4) as ptr<i32>
+    wm_stamp = calloc(slots as i64, 4) as ptr<i32>
+    wm_state = calloc(slots as i64, 4) as ptr<i32>
+    wm_pin = calloc(slots as i64, 4) as ptr<i32>
+    wm_min = calloc(slots as i64, 4) as ptr<f32>
+    wm_max = calloc(slots as i64, 4) as ptr<f32>
+    wm_tkey = calloc(WM_TABLE as i64, 8) as ptr<i64>
+    wm_tval = calloc(WM_TABLE as i64, 4) as ptr<i32>
+    wm_hsPrev = calloc(WM_HS as i64, 8) as ptr<i64>
+    wm_hsCur = calloc(WM_HS as i64, 8) as ptr<i64>
+    for i in 0 to WM_HS {
+        wm_hsPrev[i] = -1
+        wm_hsCur[i] = -1
+    }
+    wm_dkey = calloc(2048, 8) as ptr<i64>
+    wm_dval = calloc(2048, 4) as ptr<i32>
+    for i in 0 to WM_TABLE {
+        wm_tkey[i] = -1
+    }
+    for i in 0 to 2048 {
+        wm_dkey[i] = -1
+    }
+    wm_sl = calloc(WM_SEL as i64, 4) as ptr<i32>
+    wm_sx = calloc(WM_SEL as i64, 4) as ptr<i32>
+    wm_sz = calloc(WM_SEL as i64, 4) as ptr<i32>
+    wm_ml = calloc(WM_SEL as i64, 4) as ptr<i32>
+    wm_mx = calloc(WM_SEL as i64, 4) as ptr<i32>
+    wm_mz = calloc(WM_SEL as i64, 4) as ptr<i32>
+    wm_md = calloc(WM_SEL as i64, 8) as ptr<f64>
+    wm_gslot = calloc(WM_SEL as i64, 4) as ptr<i32>
+    wm_dl = calloc(WM_SEL as i64, 4) as ptr<i32>
+    wm_dx = calloc(WM_SEL as i64, 4) as ptr<i32>
+    wm_dz = calloc(WM_SEL as i64, 4) as ptr<i32>
+    wm_ds = calloc(WM_SEL as i64, 4) as ptr<i32>
+    wm_de0 = calloc(WM_SEL as i64, 4) as ptr<i32>
+    wm_de1 = calloc(WM_SEL as i64, 4) as ptr<i32>
+    wm_de2 = calloc(WM_SEL as i64, 4) as ptr<i32>
+    wm_de3 = calloc(WM_SEL as i64, 4) as ptr<i32>
+    wm_gcounter = calloc(16, 4) as ptr<i32>
+    wm_threads = calloc(16, 16) as ptr<Thread>
+    wm_wid = calloc(16, 4) as ptr<i32>
+    for i in 0 to 16 {
+        wm_wid[i] = i
+    }
+    wm_ready = true
+    # pinned coarse levels 9 down to 6
+    wm_gn = 0
+    let mut lv: i32 = WM_MAXLEVEL
+    while lv >= 6 {
+        let c: i32 = wcCount(lv)
+        for a in 0 to c {
+            for b in 0 to c {
+                let s: i32 = wmAlloc(0)
+                wm_level[s] = lv
+                wm_ix[s] = a
+                wm_iz[s] = b
+                wm_pin[s] = 1
+                wm_state[s] = 2
+                wmInsert(lv, a, b, s)
+                wm_gslot[wm_gn] = s
+                wm_gn = wm_gn + 1
+            }
+        }
+        lv = lv - 1
+    }
+    wmRunGen()
+}
+
+# A slot for a new chunk. A slot in use is evicted only if it was last used more than minAge frames ago.
+function wmAlloc(minAge: i32) -> i32 {
+    for s in 0 to wm_slots {
+        if wm_state[s] == 0 {
+            return s
+        }
+    }
+    # evict the least recently used slot that is not pinned and was not used this frame
+    let mut best: i32 = -1
+    let mut bs: i32 = 2147483647
+    for s in 0 to wm_slots {
+        if wm_pin[s] == 0 and wm_state[s] == 1 and wm_stamp[s] < wm_frame - minAge and wm_stamp[s] < bs {
+            bs = wm_stamp[s]
+            best = s
+        }
+    }
+    if best >= 0 {
+        wmRemove(wm_level[best], wm_ix[best], wm_iz[best])
+        wm_state[best] = 0
+        wm_evictions = wm_evictions + 1
+    }
+    return best
+}
+
+function wmGenWorker(arg: ptr<i8>) -> void {
+    let bounds: ptr<f32> = calloc(2, 4) as ptr<f32>
+    while true {
+        let k: i32 = flow_atomic_fetch_add_i32(&wm_gcounter[0], 1, 5)
+        if k >= wm_gn {
+            break
+        }
+        let s: i32 = wm_gslot[k]
+        wcFill(wm_level[s], wm_ix[s], wm_iz[s], &wm_hts[s * WM_VERTS], &wm_nrm[s * WM_VERTS], &wm_alb[s * WM_VERTS], bounds)
+        wm_min[s] = bounds[0]
+        wm_max[s] = bounds[1]
+    }
+}
+
+function wmRunGen() -> void {
+    if wm_gn == 0 {
+        return
+    }
+    wm_gcounter[0] = 0
+    let mut nt: i32 = rr_threads_used()
+    if nt > wm_gn {
+        nt = wm_gn
+    }
+    if nt < 1 {
+        nt = 1
+    }
+    for t in 0 to nt {
+        wm_threads[t] = thread_spawn(wmGenWorker as ptr<i8>, &wm_wid[t] as ptr<i8>)
+    }
+    for t in 0 to nt {
+        let r: i32 = thread_join(&wm_threads[t])
+    }
+    for k in 0 to wm_gn {
+        wm_state[wm_gslot[k]] = 1
+        wm_stamp[wm_gslot[k]] = wm_frame
+    }
+    wm_totalGen = wm_totalGen + wm_gn
+    wm_gn = 0
+}
+
+function wmHsFind(t: ptr<i64>, key: i64) -> i32 {
+    let mut p: i32 = (((key >> 3) ^ (key >> 17) ^ (key * 31)) & ((WM_HS - 1) as i64)) as i32
+    for k in 0 to WM_HS {
+        if t[p] == key or t[p] == -1 {
+            return p
+        }
+        p = (p + 1) & (WM_HS - 1)
+    }
+    return 0
+}
+
+# Sets the ahead vector (dx, dz) from the camera and the reach around each prefetch point, in
+# metres. A radius of 0 switches the prefetch off.
+export function wmSetPrefetch(dx: f64, dz: f64, radius: f64) -> void {
+    wm_preX = dx
+    wm_preZ = dz
+    wm_preR = radius
+}
+
+# Hysteresis on the split distance, on by default. Tests switch it off to measure the difference.
+export function wmSetHysteresis(on: bool) -> void {
+    wm_hystOn = on
+}
+
+export function wmPrefetched() -> i32 {
+    return wm_statPre
+}
+
+function wmSelect(level: i32, ix: i32, iz: i32) -> void {
+    let cs: f64 = wcSize(level)
+    let x0: f64 = wcOriginX(level, ix)
+    let z0: f64 = wcOriginZ(level, iz)
+    let s: i32 = wmFind(level, ix, iz)
+    let mut lo: f64 = -120.0
+    let mut hi: f64 = 1000.0
+    if s >= 0 and wm_state[s] == 1 {
+        lo = wm_min[s] as f64
+        hi = wm_max[s] as f64
+    }
+    let ccx: f64 = x0 + cs * 0.5
+    let ccz: f64 = z0 + cs * 0.5
+    let ccy: f64 = (lo + hi) * 0.5
+    let hr: f64 = (hi - lo) * 0.5
+    let rad: f64 = sqrt(cs * cs * 0.5 + hr * hr)
+    if !wm_noCull and !rr_sphere_visible((ccx - wm_cx) as f32, (ccy - wm_cy) as f32, (ccz - wm_cz) as f32, rad as f32) {
+        return
+    }
+    let mut dx: f64 = 0.0
+    if x0 - wm_cx > 0.0 {
+        dx = x0 - wm_cx
+    } elif wm_cx - (x0 + cs) > 0.0 {
+        dx = wm_cx - (x0 + cs)
+    }
+    let mut dz: f64 = 0.0
+    if z0 - wm_cz > 0.0 {
+        dz = z0 - wm_cz
+    } elif wm_cz - (z0 + cs) > 0.0 {
+        dz = wm_cz - (z0 + cs)
+    }
+    let mut dy: f64 = 0.0
+    if lo - wm_cy > 0.0 {
+        dy = lo - wm_cy
+    } elif wm_cy - hi > 0.0 {
+        dy = wm_cy - hi
+    }
+    let d2: f64 = dx * dx + dz * dz + dy * dy
+    let far2: f64 = wm_far * wm_far
+    if d2 > far2 {
+        return
+    }
+    let mut split: bool = false
+    if level > 0 {
+        let key: i64 = wmKey(level, ix, iz)
+        let was: bool = wm_hsPrev[wmHsFind(wm_hsPrev, key)] == key
+        let mut f: f64 = WM_HYST_ON
+        if was {
+            f = WM_HYST_OFF
+        }
+        if !wm_hystOn {
+            f = 1.0
+        } elif wm_noCull {
+            # the prefetch takes the widest split distance the visible pass may use
+            f = WM_HYST_OFF
+        }
+        let splitR: f64 = cs * wm_q * f
+        if d2 < splitR * splitR {
+            split = true
+            if !wm_noCull {
+                wm_hsCur[wmHsFind(wm_hsCur, key)] = key
+            }
+        }
+    }
+    if split {
+        for a in 0 to 2 {
+            for b in 0 to 2 {
+                wmSelect(level - 1, ix * 2 + a, iz * 2 + b)
+            }
+        }
+        return
+    }
+    if wm_nsel < WM_SEL {
+        wm_sl[wm_nsel] = level
+        wm_sx[wm_nsel] = ix
+        wm_sz[wm_nsel] = iz
+        wm_nsel = wm_nsel + 1
+    }
+}
+
+# True when the node (la, ax, az) contains the node (l, ix, iz) or is it.
+function wmCovers(la: i32, ax: i32, az: i32, l: i32, ix: i32, iz: i32) -> bool {
+    if la < l {
+        return false
+    }
+    let sh: i32 = la - l
+    return (ix >> sh) == ax and (iz >> sh) == az
+}
+
+# Step of the edge toward the neighbour (nix, niz) of a chunk at level l: the factor by which the
+# drawn neighbour is coarser, or 1.
+function wmEdgeStep(l: i32, nix: i32, niz: i32) -> i32 {
+    if nix < 0 or niz < 0 or nix >= wcCount(l) or niz >= wcCount(l) {
+        return 1
+    }
+    if wmDrawnFind(l, nix, niz) {
+        return 1
+    }
+    for k in 1 to 6 {
+        if l + k > WM_MAXLEVEL {
+            break
+        }
+        if wmDrawnFind(l + k, nix >> k, niz >> k) {
+            return 1 << k
+        }
+    }
+    return 1
+}
+
+# Chooses, generates and submits the terrain for the frame. quality is the split factor (a node
+# splits while the camera is nearer than size x quality). Returns the number of chunks drawn.
+export function wmFrame(camx: f64, camy: f64, camz: f64, quality: f64, far: f64, maxGen: i32) -> i32 {
+    wm_frame = wm_frame + 1
+    wm_cx = camx
+    wm_cy = camy
+    wm_cz = camz
+    wm_q = quality
+    wm_far = far
+    wm_nsel = 0
+    for i in 0 to WM_HS {
+        wm_hsCur[i] = -1
+    }
+    wmSelect(WM_MAXLEVEL, 0, 0)
+    let t: ptr<i64> = wm_hsPrev
+    wm_hsPrev = wm_hsCur
+    wm_hsCur = t
+    wm_statSelected = wm_nsel
+    wm_nmain = wm_nsel
+    wm_statPre = 0
+    if wm_preR > 0.0 {
+        # a second descent around the prefetch point with no view test and a shorter reach
+        let sx: f64 = wm_cx
+        let sy: f64 = wm_cy
+        let sz: f64 = wm_cz
+        let sf: f64 = wm_far
+        wm_far = wm_preR
+        wm_noCull = true
+        for p in 1 to 4 {
+            wm_cx = sx + wm_preX * (p as f64) / 3.0
+            wm_cz = sz + wm_preZ * (p as f64) / 3.0
+            wmSelect(WM_MAXLEVEL, 0, 0)
+        }
+        wm_noCull = false
+        wm_cx = sx
+        wm_cy = sy
+        wm_cz = sz
+        wm_far = sf
+        wm_statPre = wm_nsel - wm_nmain
+    }
+    # which are missing
+    wm_nmiss = 0
+    for i in 0 to wm_nsel {
+        let s: i32 = wmFind(wm_sl[i], wm_sx[i], wm_sz[i])
+        if s < 0 or wm_state[s] != 1 {
+            let cs: f64 = wcSize(wm_sl[i])
+            let mx: f64 = wcOriginX(wm_sl[i], wm_sx[i]) + cs * 0.5 - camx
+            let mz: f64 = wcOriginZ(wm_sl[i], wm_sz[i]) + cs * 0.5 - camz
+            wm_ml[wm_nmiss] = wm_sl[i]
+            wm_mx[wm_nmiss] = wm_sx[i]
+            wm_mz[wm_nmiss] = wm_sz[i]
+            wm_md[wm_nmiss] = mx * mx + mz * mz
+            if i >= wm_nmain {
+                # prefetched nodes come after every visible one
+                wm_md[wm_nmiss] = wm_md[wm_nmiss] + 1.0e14
+            }
+            wm_nmiss = wm_nmiss + 1
+        } else {
+            # a chunk that only the prefetch wants is not protected from eviction, so prefetched
+            # chunks can never take the slots the visible ones need
+            if i < wm_nmain {
+                wm_stamp[s] = wm_frame
+            }
+        }
+    }
+    # nearest first
+    for i in 1 to wm_nmiss {
+        let l: i32 = wm_ml[i]
+        let x: i32 = wm_mx[i]
+        let z: i32 = wm_mz[i]
+        let d: f64 = wm_md[i]
+        let mut j: i32 = i - 1
+        while j >= 0 and wm_md[j] > d {
+            wm_ml[j + 1] = wm_ml[j]
+            wm_mx[j + 1] = wm_mx[j]
+            wm_mz[j + 1] = wm_mz[j]
+            wm_md[j + 1] = wm_md[j]
+            j = j - 1
+        }
+        wm_ml[j + 1] = l
+        wm_mx[j + 1] = x
+        wm_mz[j + 1] = z
+        wm_md[j + 1] = d
+    }
+    let t0: f64 = rr_now_ms()
+    wm_gn = 0
+    let mut made: i32 = 0
+    for i in 0 to wm_nmiss {
+        if made >= maxGen {
+            break
+        }
+        let s: i32 = wmFind(wm_ml[i], wm_mx[i], wm_mz[i])
+        if s >= 0 {
+            continue
+        }
+        # a prefetched chunk may take a free slot or one unused for 90 frames, never a recent one,
+        # so a prefetch set larger than the pool cannot make the pool churn
+        let mut age: i32 = 0
+        if wm_md[i] >= 1.0e13 {
+            age = 90
+        }
+        let slot: i32 = wmAlloc(age)
+        if slot < 0 {
+            break
+        }
+        wm_level[slot] = wm_ml[i]
+        wm_ix[slot] = wm_mx[i]
+        wm_iz[slot] = wm_mz[i]
+        wm_pin[slot] = 0
+        wm_state[slot] = 2
+        wm_stamp[slot] = wm_frame
+        wmInsert(wm_ml[i], wm_mx[i], wm_mz[i], slot)
+        wm_gslot[wm_gn] = slot
+        wm_gn = wm_gn + 1
+        made = made + 1
+    }
+    wm_statGen = wm_gn
+    wmRunGen()
+    wm_statGenMs = rr_now_ms() - t0
+    # the rest of the frame draws the visible selection only
+    wm_nsel = wm_nmain
+    # final draw list: resident selected nodes, with missing ones replaced by an ancestor
+    let mut fl: ptr<i32> = &wm_ml[0]
+    let mut fx: ptr<i32> = &wm_mx[0]
+    let mut fz: ptr<i32> = &wm_mz[0]
+    let mut nf: i32 = 0
+    wm_statMissing = 0
+    # forced ancestors first, stored in the miss arrays (reused)
+    for i in 0 to wm_nsel {
+        let l: i32 = wm_sl[i]
+        let ix: i32 = wm_sx[i]
+        let iz: i32 = wm_sz[i]
+        let s: i32 = wmFind(l, ix, iz)
+        if s >= 0 and wm_state[s] == 1 {
+            continue
+        }
+        wm_statMissing = wm_statMissing + 1
+        let mut k: i32 = 1
+        while l + k <= WM_MAXLEVEL {
+            let a: i32 = wmFind(l + k, ix >> k, iz >> k)
+            if a >= 0 and wm_state[a] == 1 {
+                let mut dup: bool = false
+                for q in 0 to nf {
+                    if fl[q] == l + k and fx[q] == (ix >> k) and fz[q] == (iz >> k) {
+                        dup = true
+                    }
+                }
+                if !dup and nf < WM_SEL {
+                    fl[nf] = l + k
+                    fx[nf] = ix >> k
+                    fz[nf] = iz >> k
+                    wm_stamp[a] = wm_frame
+                    nf = nf + 1
+                }
+                break
+            }
+            k = k + 1
+        }
+    }
+    let forced: i32 = nf
+    # drop forced ancestors covered by a coarser forced one
+    let mut nkeep: i32 = 0
+    for q in 0 to forced {
+        let mut covered: bool = false
+        for r in 0 to forced {
+            if r != q and fl[r] > fl[q] and wmCovers(fl[r], fx[r], fz[r], fl[q], fx[q], fz[q]) {
+                covered = true
+            }
+        }
+        if !covered {
+            fl[nkeep] = fl[q]
+            fx[nkeep] = fx[q]
+            fz[nkeep] = fz[q]
+            nkeep = nkeep + 1
+        }
+    }
+    nf = nkeep
+    let forcedKept: i32 = nkeep
+    # now the resident selected leaves not covered by a forced ancestor, appended to the draw list
+    let mut nd: i32 = nf
+    for i in 0 to wm_nsel {
+        let l: i32 = wm_sl[i]
+        let ix: i32 = wm_sx[i]
+        let iz: i32 = wm_sz[i]
+        let s: i32 = wmFind(l, ix, iz)
+        if s < 0 or wm_state[s] != 1 {
+            continue
+        }
+        let mut covered: bool = false
+        for q in 0 to forcedKept {
+            if wmCovers(fl[q], fx[q], fz[q], l, ix, iz) {
+                covered = true
+            }
+        }
+        if !covered and nd < WM_SEL {
+            fl[nd] = l
+            fx[nd] = ix
+            fz[nd] = iz
+            nd = nd + 1
+        }
+    }
+    # seam table and submission
+    for i in 0 to 2048 {
+        wm_dkey[i] = -1
+    }
+    for q in 0 to nd {
+        wmDrawnAdd(fl[q], fx[q], fz[q])
+    }
+    let mut steps: i32 = 0
+    for q in 0 to nd {
+        let l: i32 = fl[q]
+        let ix: i32 = fx[q]
+        let iz: i32 = fz[q]
+        let s: i32 = wmFind(l, ix, iz)
+        let it: ptr<RrItem> = rr_new_item(RR_GRID)
+        if it == null {
+            break
+        }
+        let cs: f64 = wcSize(l)
+        it.n = WC_N
+        it.key = sqrt((wcOriginX(l, ix) + cs * 0.5 - camx) * (wcOriginX(l, ix) + cs * 0.5 - camx) + (wcOriginZ(l, iz) + cs * 0.5 - camz) * (wcOriginZ(l, iz) + cs * 0.5 - camz)) as f32
+        it.f0 = &wm_hts[s * WM_VERTS]
+        it.u0 = &wm_nrm[s * WM_VERTS]
+        it.u1 = &wm_alb[s * WM_VERTS]
+        it.step = (cs / 32.0) as f32
+        it.ox = (wcOriginX(l, ix) - camx) as f32
+        it.oz = (wcOriginZ(l, iz) - camz) as f32
+        it.e0 = wmEdgeStep(l, ix - 1, iz)
+        it.e1 = wmEdgeStep(l, ix + 1, iz)
+        it.e2 = wmEdgeStep(l, ix, iz - 1)
+        it.e3 = wmEdgeStep(l, ix, iz + 1)
+        if it.e0 > 1 or it.e1 > 1 or it.e2 > 1 or it.e3 > 1 {
+            steps = steps + 1
+        }
+    }
+    wm_statSteps = steps
+    wm_nDraw = nd
+    for q in 0 to nd {
+        wm_dl[q] = fl[q]
+        wm_dx[q] = fx[q]
+        wm_dz[q] = fz[q]
+        let s2: i32 = wmFind(fl[q], fx[q], fz[q])
+        wm_ds[q] = s2
+        wm_de0[q] = wmEdgeStep(fl[q], fx[q] - 1, fz[q])
+        wm_de1[q] = wmEdgeStep(fl[q], fx[q] + 1, fz[q])
+        wm_de2[q] = wmEdgeStep(fl[q], fx[q], fz[q] - 1)
+        wm_de3[q] = wmEdgeStep(fl[q], fx[q], fz[q] + 1)
+    }
+    wm_statDrawn = nd
+    let mut res: i32 = 0
+    for s in 0 to wm_slots {
+        if wm_state[s] == 1 {
+            res = res + 1
+        }
+    }
+    wm_statResident = res
+    return nd
+}
+
+export function wmDrawn() -> i32 {
+    return wm_statDrawn
+}
+
+export function wmResident() -> i32 {
+    return wm_statResident
+}
+
+export function wmSlots() -> i32 {
+    return wm_slots
+}
+
+export function wmGeneratedLast() -> i32 {
+    return wm_statGen
+}
+
+export function wmGenMsLast() -> f64 {
+    return wm_statGenMs
+}
+
+export function wmMissing() -> i32 {
+    return wm_statMissing
+}
+
+export function wmSelected() -> i32 {
+    return wm_statSelected
+}
+
+export function wmSeamChunks() -> i32 {
+    return wm_statSteps
+}
+
+export function wmEvictionCount() -> i32 {
+    return wm_evictions
+}
+
+export function wmTotalGenerated() -> i32 {
+    return wm_totalGen
+}
+
+# Bytes held by the chunk pool.
+export function wmPoolBytes() -> i64 {
+    return (wm_slots as i64) * (WM_VERTS as i64) * 12
+}
+
+# The chunk data for a level, index and slot lookup, for tests. Returns the slot or -1.
+export function wmSlotOf(level: i32, ix: i32, iz: i32) -> i32 {
+    let s: i32 = wmFind(level, ix, iz)
+    if s >= 0 and wm_state[s] == 1 {
+        return s
+    }
+    return -1
+}
+
+export function wmSlotHeights(s: i32) -> ptr<f32> {
+    return &wm_hts[s * WM_VERTS]
+}
+
+# The i-th chunk of the last frame's draw list: out gets level, ix, iz, slot and the four edge steps.
+export function wmDrawnInfo(i: i32, out: ptr<i32>) -> void {
+    out[0] = wm_dl[i]
+    out[1] = wm_dx[i]
+    out[2] = wm_dz[i]
+    out[3] = wm_ds[i]
+    out[4] = wm_de0[i]
+    out[5] = wm_de1[i]
+    out[6] = wm_de2[i]
+    out[7] = wm_de3[i]
+}

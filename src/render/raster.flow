@@ -1,0 +1,3731 @@
+# @module render.raster
+# World renderer with tiled CPU and optional Metal raster backends.
+#
+# A frame has three stages. Stage A turns scene items (terrain chunks, instanced meshes, triangle
+# soups) into screen-space triangle records, one buffer per thread. Stage B gives each thread
+# horizontal bands of the image. A band is cleared, painted with the sky, and then every record
+# that overlaps it is drawn with a depth test. Stage C runs an edge-smoothing filter on the image
+# and scales it to the output size. Every stage hands out work with an atomic counter.
+#
+# Depth is stored as 1/z (larger is nearer). Colours are interpolated in screen space. Fog is
+# evaluated per pixel from the depth through a lookup table. The code stays in scalars and raw
+# pointers on purpose, because a struct return in Flow costs a profiling call.
+
+import "stdlib/concurrent.flow"
+
+extern {
+    function dlopen(path: string, flags: i32) -> ptr<void>
+    function dlsym(handle: ptr<void>, name: string) -> ptr<void>
+    function getenv(name: string) -> ptr<u8>
+    function calloc(n: i64, size: i64) -> ptr<void>
+    function memset(p: ptr<void>, v: i32, n: i64) -> ptr<void>
+    function sqrtf(x: f32) -> f32
+    function floorf(x: f32) -> f32
+    function ceilf(x: f32) -> f32
+    function expf(x: f32) -> f32
+    function logf(x: f32) -> f32
+    function cosf(x: f32) -> f32
+    function sinf(x: f32) -> f32
+    function acosf(x: f32) -> f32
+    function atan2f(y: f32, x: f32) -> f32
+    function powf(x: f32, y: f32) -> f32
+    function sysconf(name: i32) -> i64
+    function fopen(path: string, mode: string) -> ptr<void>
+    function fwrite(p: ptr<void>, size: i64, n: i64, f: ptr<void>) -> i64
+    function fclose(f: ptr<void>) -> i32
+    function clock_gettime_nsec_np(clk: i32) -> i64
+    function flow_atomic_fetch_add_i32(ptr: ptr<i32>, val: i32, memorder: i32) -> i32
+}
+
+const RR_MAXTH: i32 = 16
+const RR_REC: i32 = 16
+const RR_OVCAP: i32 = 6000
+const RR_SCR: i32 = 4400
+const RR_FOGN: i32 = 8192
+const RR_MAXITEMS: i32 = 16384
+
+export const RR_GRID: i32 = 0
+export const RR_INST: i32 = 1
+export const RR_SOUP: i32 = 2
+
+# A mesh template for instanced objects. Normals are unit vectors. bc0 and bc1 are the bottom and
+# top colours of the impostor triangle, packed as 0xBBGGRR.
+export struct RrTemplate {
+    nv: i32,
+    nt: i32,
+    pos: ptr<f32>,
+    nrm: ptr<f32>,
+    col: ptr<u32>,
+    idx: ptr<i32>,
+    radius: f32,
+    billW: f32,
+    billH: f32,
+    bc0: u32,
+    bc1: u32,
+    lod1: ptr<RrTemplate>,
+    lodNear: f32,
+    flags: i32,
+    bill: i32,
+    crownLo: f32,
+    crownW: f32
+}
+
+export struct RrItem {
+    kind: i32,
+    n: i32,
+    m: i32,
+    flag: i32,
+    f0: ptr<f32>,
+    u0: ptr<u32>,
+    u1: ptr<u32>,
+    i0: ptr<i32>,
+    tpl: ptr<RrTemplate>,
+    ox: f32,
+    oy: f32,
+    oz: f32,
+    step: f32,
+    e0: i32,
+    e1: i32,
+    e2: i32,
+    e3: i32,
+    d0: f32,
+    d1: f32,
+    d2: f32,
+    stride: i32,
+    key: f32
+}
+
+struct RrWorker {
+    id: i32
+}
+
+# ---- statics ----------------------------------------------------------------
+
+let mut rr_metalStat: ptr<void> = null
+let mut rr_metalSymbol: ptr<void> = null
+let mut rr_metalScaleSymbol: ptr<void> = null
+let mut rr_metalScaleAsyncSymbol: ptr<void> = null
+let mut rr_metalHazeSymbol: ptr<void> = null
+let mut rr_metalHazeStatSymbol: ptr<void> = null
+let mut rr_parallelSymbol: ptr<void> = null
+let mut rr_metalWarmSymbol: ptr<void> = null
+let mut rr_metalTried: bool = false
+let mut rr_metalFrame: bool = false
+let mut rr_metalDetailFrame: bool = false
+let mut rr_metalScaleFrame: bool = false
+
+export function rr_gpu_ms(i: i32) -> f64 {
+    if rr_metalStat == null { return 0.0 }
+    if i < 5 and !rr_metalFrame { return 0.0 }
+    if i >= 5 and !rr_metalScaleFrame { return 0.0 }
+    let stat: cfn(i32) -> f64 = rr_metalStat as cfn(i32) -> f64
+    return stat(i)
+}
+
+function rr_metal_load() -> void {
+    if !rr_metalTried {
+        rr_metalTried = true
+        let path: ptr<u8> = getenv("FLOW_DRIVE_METAL")
+        let name: string = if path != null { path as string } else { "build/metal/libdrive_metal.dylib" }
+        let lib: ptr<void> = dlopen(name, 2)
+        if lib != null {
+            rr_metalSymbol = dlsym(lib, "drive_metal_raster")
+            rr_metalStat = dlsym(lib, "drive_metal_stat")
+            rr_metalScaleSymbol = dlsym(lib, "drive_metal_scale")
+            rr_metalScaleAsyncSymbol = dlsym(lib, "drive_metal_set_scale_async")
+            rr_metalHazeSymbol = dlsym(lib, "drive_metal_haze")
+            rr_metalHazeStatSymbol = dlsym(lib, "drive_metal_haze_stat")
+            rr_parallelSymbol = dlsym(lib, "drive_metal_apply")
+            rr_metalWarmSymbol = dlsym(lib, "drive_metal_warm")
+        }
+    }
+}
+
+export function rr_metal_warm() -> bool {
+    rr_metal_load()
+    if rr_metalWarmSymbol == null { return false }
+    let warm: cfn() -> i32 = rr_metalWarmSymbol as cfn() -> i32
+    return warm() != 0
+}
+
+export function rr_set_metal_scale_async(on: bool) -> void {
+    rr_metal_load()
+    if rr_metalScaleAsyncSymbol != null {
+        let setMode: cfn(i32) -> void = rr_metalScaleAsyncSymbol as cfn(i32) -> void
+        setMode(if on { 1 } else { 0 })
+    }
+}
+
+export function rr_metal_haze(w: i32, h: i32, hw: i32, hh: i32, lights: i32, rho: f32, depth: ptr<f32>, env: ptr<f32>, lightData: ptr<f32>, rects: ptr<i32>, out: ptr<f32>, active: ptr<u8>) -> bool {
+    rr_metal_load()
+    if rr_metalHazeSymbol == null { return false }
+    let compute: cfn(i32, i32, i32, i32, i32, f32, ptr<f32>, ptr<f32>, ptr<f32>, ptr<i32>, ptr<f32>, ptr<u8>) -> i32 = rr_metalHazeSymbol as cfn(i32, i32, i32, i32, i32, f32, ptr<f32>, ptr<f32>, ptr<f32>, ptr<i32>, ptr<f32>, ptr<u8>) -> i32
+    return compute(w, h, hw, hh, lights, rho, depth, env, lightData, rects, out, active) != 0
+}
+
+export function rr_metal_haze_ms(stage: i32) -> f64 {
+    if rr_metalHazeStatSymbol == null { return 0.0 }
+    let stat: cfn(i32) -> f64 = rr_metalHazeStatSymbol as cfn(i32) -> f64
+    return stat(stage)
+}
+
+export function rr_parallel_apply(f: ptr<i8>, args: ptr<i8>, stride: i32, workers: i32) -> bool {
+    rr_metal_load()
+    if rr_parallelSymbol == null or workers < 1 or stride < 1 { return false }
+    let apply: cfn(i32, ptr<void>, ptr<void>, i32) -> i32 = rr_parallelSymbol as cfn(i32, ptr<void>, ptr<void>, i32) -> i32
+    return apply(workers, f as ptr<void>, args as ptr<void>, stride) != 0
+}
+
+function rr_metal_draw() -> bool {
+    let disableRaster: ptr<u8> = getenv("FLOW_DISABLE_METAL_RASTER")
+    if disableRaster != null and disableRaster[0] == 49 and disableRaster[1] == 0 {
+        rr_metalDetailFrame = false
+        return false
+    }
+    rr_metal_load()
+    if rr_metalSymbol == null { return false }
+    let mut params: array<f32, 6> = []
+    params[0] = 8191.0 / rr_fogmax
+    params[1] = if rr_tab[RT_DETAIL] != null { rr_p[RP_DETAIL] } else { 0.0 }
+    params[2] = rr_horr * 255.0
+    params[3] = rr_horg * 255.0
+    params[4] = rr_horb * 255.0
+    params[5] = rr_near
+    let mut detailValues: array<f32, 24> = []
+    let detailParams: ptr<f32> = detailValues as ptr<f32>
+    detailParams[0] = rr_p[RP_DETAIL]
+    detailParams[1] = rr_fpx
+    detailParams[2] = rr_fpy
+    detailParams[3] = rr_p[RP_CAMX]
+    detailParams[4] = rr_camy
+    detailParams[5] = rr_p[RP_CAMZ]
+    detailParams[6] = rr_fx
+    detailParams[7] = rr_fy
+    detailParams[8] = rr_fz
+    detailParams[9] = rr_ux
+    detailParams[10] = rr_uy
+    detailParams[11] = rr_uz
+    detailParams[12] = rr_rx
+    detailParams[13] = rr_ry
+    detailParams[14] = rr_rz
+    detailParams[15] = 8191.0 / rr_fogmax
+    let detailTable: ptr<u32> = if rr_tab[RT_DETAIL] != null { rr_tab[RT_DETAIL] as ptr<u32> } else { null }
+    let draw: cfn(i32, i32, ptr<f32>, ptr<i32>, i32, i32, ptr<u32>, ptr<f32>, ptr<u8>, ptr<f32>, ptr<u32>, ptr<f32>, ptr<f32>) -> i32 = rr_metalSymbol as cfn(i32, i32, ptr<f32>, ptr<i32>, i32, i32, ptr<u32>, ptr<f32>, ptr<u8>, ptr<f32>, ptr<u32>, ptr<f32>, ptr<f32>) -> i32
+    let result: i32 = draw(rr_w, rr_h, rr_recs, rr_cnt, rr_nth, rr_cap, rr_color, rr_depth, rr_clsbuf, rr_fog3, detailTable, params, detailParams)
+    let ok: bool = result != 0
+    rr_metalDetailFrame = result > 1
+    if !ok { rr_metalSymbol = null }
+    return ok
+}
+
+let mut rr_ready: bool = false
+let mut rr_cap: i32 = 70000
+const RR_NBMAX: i32 = 512
+let mut rr_bcnt: ptr<i32> = null
+let mut rr_boff: ptr<i32> = null
+let mut rr_bstart: ptr<i32> = null
+let mut rr_bidx: ptr<i32> = null
+let mut rr_bidxCap: i32 = 0
+let mut rr_binned: bool = false
+let mut rr_bandDetail: ptr<i32> = null
+let mut rr_ovbcnt: ptr<i32> = null
+let mut rr_ovboff: ptr<i32> = null
+let mut rr_ovbstart: ptr<i32> = null
+let mut rr_ovbidx: ptr<i32> = null
+let mut rr_ovbidxCap: i32 = 0
+let mut rr_ovbinned: bool = false
+let mut rr_waterIds: ptr<i32> = null
+let mut rr_waterN: i32 = 0
+let mut rr_waterCounts: ptr<i32> = null
+let mut rr_waterTime: ptr<f64> = null
+let mut rr_msWater: f64 = 0.0
+let mut rr_nbands: i32 = 1
+let mut rr_order: ptr<i32> = null
+let mut rr_sortOn: bool = true
+let mut rr_lscr: ptr<i32> = null
+let mut rr_direct: bool = false
+let mut rr_bandRows: i32 = 0
+let mut rr_useBins: bool = true
+# True on a frame whose bands were not cleared by the CPU pass (Metal drew them), so the triangle
+# loop still zeroes the class of a pixel it covers.
+let mut rr_clsStale: bool = false
+let mut rr_maxw: i32 = 0
+let mut rr_maxh: i32 = 0
+let mut rr_w: i32 = 0
+let mut rr_h: i32 = 0
+let mut rr_color: ptr<u32> = null
+let mut rr_depth: ptr<f32> = null
+let mut rr_post: ptr<u32> = null
+let mut rr_nth: i32 = 1
+let mut rr_recs: ptr<f32> = null
+let mut rr_ovs: ptr<f32> = null
+let mut rr_cnt: ptr<i32> = null
+let mut rr_ovcnt: ptr<i32> = null
+let mut rr_drop: ptr<i32> = null
+let mut rr_scr: ptr<f32> = null
+let mut rr_scrc: ptr<u32> = null
+let mut rr_items: ptr<RrItem> = null
+let mut rr_nitems: i32 = 0
+let mut rr_counter: ptr<i32> = null
+let mut rr_fog: ptr<f32> = null
+let mut rr_bandh: i32 = 16
+let mut rr_post_w: i32 = 0
+let mut rr_post_h: i32 = 0
+let mut rr_out: ptr<u8> = null
+let mut rr_outBase: ptr<u8> = null
+let mut rr_ow: i32 = 0
+let mut rr_oh: i32 = 0
+let mut rr_scale_ix: ptr<i32> = null
+let mut rr_scale_tx: ptr<f32> = null
+let mut rr_scale_iy: ptr<i32> = null
+let mut rr_scale_ty: ptr<f32> = null
+let mut rr_scale_map_w: i32 = 0
+let mut rr_scale_map_h: i32 = 0
+let mut rr_scale_src_w: i32 = 0
+let mut rr_scale_src_h: i32 = 0
+let mut rr_workers: ptr<RrWorker> = null
+let mut rr_threads: ptr<Thread> = null
+
+# camera
+let mut rr_camy: f32 = 0.0
+let mut rr_rx: f32 = 1.0
+let mut rr_ry: f32 = 0.0
+let mut rr_rz: f32 = 0.0
+let mut rr_ux: f32 = 0.0
+let mut rr_uy: f32 = 1.0
+let mut rr_uz: f32 = 0.0
+let mut rr_fx: f32 = 0.0
+let mut rr_fy: f32 = 0.0
+let mut rr_fz: f32 = 1.0
+let mut rr_near: f32 = 0.3
+let mut rr_far: f32 = 10000.0
+let mut rr_tanx: f32 = 1.0
+let mut rr_tany: f32 = 0.6
+let mut rr_fpx: f32 = 500.0
+let mut rr_fpy: f32 = 500.0
+
+# light and sky
+let mut rr_lx: f32 = 0.0
+let mut rr_ly: f32 = 1.0
+let mut rr_lz: f32 = 0.0
+let mut rr_sunr: f32 = 1.0
+let mut rr_sung: f32 = 1.0
+let mut rr_sunb: f32 = 1.0
+let mut rr_ambr: f32 = 0.3
+let mut rr_ambg: f32 = 0.3
+let mut rr_ambb: f32 = 0.3
+let mut rr_zenr: f32 = 0.2
+let mut rr_zeng: f32 = 0.4
+let mut rr_zenb: f32 = 0.8
+let mut rr_horr: f32 = 0.7
+let mut rr_horg: f32 = 0.8
+let mut rr_horb: f32 = 0.9
+let mut rr_glow: f32 = 1.0
+let mut rr_wet: f32 = 0.0
+let mut rr_snow: f32 = 1.0e9
+let mut rr_fogk: f32 = 0.0001
+let mut rr_fogmax: f32 = 20000.0
+let mut rr_hazeA: f32 = 1.0e9
+let mut rr_hazeB: f32 = 2.0e9
+let mut rr_curfade: ptr<i32> = null
+let mut rr_curcls: ptr<i32> = null
+const RR_SKYCOLS: i32 = 2600
+const RR_SKYROWS: i32 = 36
+const RR_SKYSTRIDE: i32 = 6
+let mut rr_skyScr: ptr<f32> = null
+let mut rr_skyPx: ptr<f32> = null
+let mut rr_skyPrecomputed: bool = false
+# Per thread, one byte per grid point of the band: 1 when a sky pixel needs the point.
+let mut rr_skyNeed: ptr<u8> = null
+let mut rr_skyTime: ptr<f64> = null
+let mut rr_msSky: f64 = 0.0
+let mut rr_msFxaa: f64 = 0.0
+let mut rr_logOn: bool = false
+let mut rr_logN: ptr<i32> = null
+let mut rr_logId: ptr<i64> = null
+let mut rr_logV: ptr<f32> = null
+const RR_LOGCAP: i32 = 600000
+let mut rr_fxaa: i32 = 1
+let mut rr_sharp: f32 = 0.0
+let mut rr_msA: f64 = 0.0
+let mut rr_msB: f64 = 0.0
+let mut rr_msOverlay: f64 = 0.0
+let mut rr_msC: f64 = 0.0
+
+# ---- scene parameters set by the world and sky modules -------------------------------------
+# One flat array of floats, written with rr_set_param. The indices are the RP_ constants. Tables
+# are pointers to data the sky module owns: the sky look-up tables, the cloud and the detail noise.
+export const RP_TIME: i32 = 0
+export const RP_WINDX: i32 = 1
+export const RP_WINDZ: i32 = 2
+export const RP_WINDK: i32 = 3
+export const RP_SEAS_R: i32 = 4
+export const RP_SEAS_G: i32 = 5
+export const RP_SEAS_B: i32 = 6
+export const RP_TREESNOW: i32 = 7
+export const RP_NIGHT: i32 = 8
+export const RP_CAMX: i32 = 9
+export const RP_CAMZ: i32 = 10
+export const RP_DETAIL: i32 = 11
+export const RP_SKYGRID: i32 = 12
+export const RP_MOONX: i32 = 13
+export const RP_MOONY: i32 = 14
+export const RP_MOONZ: i32 = 15
+export const RP_ROT: i32 = 16
+export const RP_STARS: i32 = 25
+export const RP_MILKY: i32 = 26
+export const RP_CLOUD_COVER: i32 = 27
+export const RP_CLOUD_H: i32 = 28
+export const RP_CLOUD_OX: i32 = 29
+export const RP_CLOUD_OZ: i32 = 30
+export const RP_CLOUD_LIT: i32 = 31
+export const RP_CLOUD_SHADE: i32 = 34
+export const RP_SUNDISC: i32 = 37
+export const RP_MOONK: i32 = 40
+export const RP_CLOUD_SHADOW: i32 = 41
+export const RP_WET_SKY: i32 = 42
+export const RP_WATER_R: i32 = 43
+export const RP_FOGMUL: i32 = 46
+export const RP_GRASS_R: i32 = 47
+export const RP_SKYDEBUG: i32 = 50
+export const RP_COUNT: i32 = 64
+export const RT_SUNLUT: i32 = 0
+export const RT_MOONLUT: i32 = 1
+export const RT_CLOUD: i32 = 2
+export const RT_DETAIL: i32 = 3
+const RR_LUTU: i32 = 40
+const RR_LUTV: i32 = 40
+let mut rr_p: ptr<f32> = null
+let mut rr_tab: ptr<ptr<f32>> = null
+let mut rr_fog3: ptr<f32> = null
+let mut rr_clsbuf: ptr<u8> = null
+
+export function rr_set_param(i: i32, v: f64) -> void {
+    rr_p[i] = v as f32
+}
+
+# A flat colour in place of the whole sky: a test that looks for holes in the ground paints the sky a colour
+# that nothing else has and looks for it. rr_set_sky_debug(false, 0, 0, 0) restores the sky.
+export function rr_set_sky_debug(on: bool, r: f64, g: f64, b: f64) -> void {
+    rr_p[RP_SKYDEBUG] = 0.0
+    if on {
+        rr_p[RP_SKYDEBUG] = 1.0
+    }
+    rr_p[RP_SKYDEBUG + 1] = r as f32
+    rr_p[RP_SKYDEBUG + 2] = g as f32
+    rr_p[RP_SKYDEBUG + 3] = b as f32
+}
+
+export function rr_set_table(i: i32, p: ptr<f32>) -> void {
+    rr_tab[i] = p
+}
+
+# ---- small helpers --------------------------------------------------------------
+
+export function rr_now_ms() -> f64 {
+    return (clock_gettime_nsec_np(8) as f64) / 1000000.0
+}
+
+# CPU time of the whole process in ms, summed over all threads.
+export function rr_cpu_ms() -> f64 {
+    return (clock_gettime_nsec_np(12) as f64) / 1000000.0
+}
+
+function rr_minf(a: f32, b: f32) -> f32 {
+    if a < b {
+        return a
+    }
+    return b
+}
+
+function rr_maxf(a: f32, b: f32) -> f32 {
+    if a > b {
+        return a
+    }
+    return b
+}
+
+function rr_clamp01(a: f32) -> f32 {
+    if a < 0.0 {
+        return 0.0
+    }
+    if a > 1.0 {
+        return 1.0
+    }
+    return a
+}
+
+function rr_pack(r: f32, g: f32, b: f32) -> u32 {
+    let ri: u32 = (rr_clamp01(r) * 255.0 + 0.5) as u32
+    let gi: u32 = (rr_clamp01(g) * 255.0 + 0.5) as u32
+    let bi: u32 = (rr_clamp01(b) * 255.0 + 0.5) as u32
+    return ri | (gi << 8) | (bi << 16) | 4278190080
+}
+
+export function rr_pack_rgb(r: f32, g: f32, b: f32) -> u32 {
+    return rr_pack(r, g, b)
+}
+
+# ---- setup --------------------------------------------------------------------------
+
+# Triangle records per thread. Call before rr_init. The default is 70000.
+# Band height in rows (0 chooses it from the thread count) and the per-band triangle index on or
+# off. Used by the profiling programs.
+export function rr_set_bands(rows: i32, binned: bool) -> void {
+    rr_bandRows = rows
+    rr_useBins = binned
+}
+
+export function rr_set_cap(n: i32) -> void {
+    rr_cap = n
+}
+
+export function rr_init(maxW: i32, maxH: i32, threads: i32) -> bool {
+    if rr_ready {
+        return true
+    }
+    rr_maxw = maxW
+    rr_maxh = maxH
+    let px: i64 = (maxW as i64) * (maxH as i64)
+    rr_color = calloc(px, 4) as ptr<u32>
+    rr_depth = calloc(px, 4) as ptr<f32>
+    rr_post = calloc(px, 4) as ptr<u32>
+    rr_out = calloc(px, 3) as ptr<u8>
+    rr_outBase = rr_out
+    rr_scale_ix = calloc(maxW as i64, 4) as ptr<i32>
+    rr_scale_tx = calloc(maxW as i64, 4) as ptr<f32>
+    rr_scale_iy = calloc(maxH as i64, 4) as ptr<i32>
+    rr_scale_ty = calloc(maxH as i64, 4) as ptr<f32>
+    let mut nt: i32 = threads
+    if nt <= 0 {
+        nt = sysconf(58) as i32
+    }
+    if nt < 1 {
+        nt = 1
+    }
+    if nt > RR_MAXTH {
+        nt = RR_MAXTH
+    }
+    rr_nth = nt
+    rr_recs = calloc((nt * rr_cap * RR_REC) as i64, 4) as ptr<f32>
+    rr_ovs = calloc((nt * RR_OVCAP * RR_REC) as i64, 4) as ptr<f32>
+    rr_cnt = calloc((RR_MAXTH * 16) as i64, 4) as ptr<i32>
+    rr_ovcnt = calloc((RR_MAXTH * 16) as i64, 4) as ptr<i32>
+    rr_drop = calloc((RR_MAXTH * 16) as i64, 4) as ptr<i32>
+    rr_curfade = calloc((RR_MAXTH * 16) as i64, 4) as ptr<i32>
+    rr_curcls = calloc((RR_MAXTH * 16) as i64, 4) as ptr<i32>
+    rr_skyScr = calloc((RR_MAXTH * RR_SKYROWS * RR_SKYCOLS * RR_SKYSTRIDE) as i64, 4) as ptr<f32>
+    rr_skyNeed = calloc((RR_MAXTH * RR_SKYROWS * RR_SKYCOLS) as i64, 1) as ptr<u8>
+    rr_skyPx = calloc((RR_MAXTH * 8) as i64, 4) as ptr<f32>
+    rr_skyTime = calloc(RR_MAXTH as i64, 8) as ptr<f64>
+    rr_scr = calloc((nt * RR_SCR * 4) as i64, 4) as ptr<f32>
+    rr_scrc = calloc((nt * RR_SCR) as i64, 4) as ptr<u32>
+    rr_items = calloc(RR_MAXITEMS as i64, 128) as ptr<RrItem>
+    rr_counter = calloc(64, 4) as ptr<i32>
+    rr_bcnt = calloc((RR_MAXTH * RR_NBMAX) as i64, 4) as ptr<i32>
+    rr_boff = calloc((RR_MAXTH * RR_NBMAX) as i64, 4) as ptr<i32>
+    rr_bstart = calloc((RR_NBMAX + 1) as i64, 4) as ptr<i32>
+    rr_bidxCap = nt * rr_cap * 2
+    rr_ovbcnt = calloc((RR_MAXTH * RR_NBMAX) as i64, 4) as ptr<i32>
+    rr_ovboff = calloc((RR_MAXTH * RR_NBMAX) as i64, 4) as ptr<i32>
+    rr_ovbstart = calloc((RR_NBMAX + 1) as i64, 4) as ptr<i32>
+    rr_ovbidxCap = nt * RR_OVCAP * 4
+    rr_ovbidx = calloc(rr_ovbidxCap as i64, 4) as ptr<i32>
+    rr_waterIds = calloc((nt * rr_cap) as i64, 4) as ptr<i32>
+    rr_waterCounts = calloc((RR_MAXTH * 16) as i64, 4) as ptr<i32>
+    rr_waterTime = calloc(RR_MAXTH as i64, 8) as ptr<f64>
+    rr_order = calloc(RR_MAXITEMS as i64, 4) as ptr<i32>
+    rr_lscr = calloc((RR_MAXTH * 3 * maxW) as i64, 4) as ptr<i32>
+    rr_bidx = calloc(rr_bidxCap as i64, 4) as ptr<i32>
+    rr_bandDetail = calloc(RR_NBMAX as i64, 4) as ptr<i32>
+    rr_fog = calloc(RR_FOGN as i64, 4) as ptr<f32>
+    rr_fog3 = calloc((RR_FOGN * 3) as i64, 4) as ptr<f32>
+    rr_clsbuf = calloc(px, 1) as ptr<u8>
+    rr_p = calloc(RP_COUNT as i64, 4) as ptr<f32>
+    rr_tab = calloc(8, 8) as ptr<ptr<f32>>
+    rr_p[RP_SEAS_R] = 1.0
+    rr_p[RP_SEAS_G] = 1.0
+    rr_p[RP_SEAS_B] = 1.0
+    rr_p[RP_SKYGRID] = 4.0
+    rr_p[RP_FOGMUL] = 1.0
+    rr_p[RP_GRASS_R] = 1.0
+    rr_p[RP_GRASS_R + 1] = 1.0
+    rr_p[RP_GRASS_R + 2] = 1.0
+    rr_p[RP_CLOUD_H] = 2400.0
+    rr_p[RP_MOONY] = -1.0
+    rr_workers = calloc(RR_MAXTH as i64, 8) as ptr<RrWorker>
+    rr_threads = calloc(RR_MAXTH as i64, 16) as ptr<Thread>
+    for i in 0 to RR_MAXTH {
+        rr_workers[i] = RrWorker { id: i }
+    }
+    if rr_color == null or rr_depth == null or rr_recs == null or rr_items == null {
+        return false
+    }
+    rr_w = maxW
+    rr_h = maxH
+    rr_ready = true
+    return true
+}
+
+export function rr_threads_used() -> i32 {
+    return rr_nth
+}
+
+export function rr_set_threads(n: i32) -> void {
+    let mut k: i32 = n
+    if k < 1 {
+        k = 1
+    }
+    if k > RR_MAXTH {
+        k = RR_MAXTH
+    }
+    rr_nth = k
+}
+
+export function rr_set_size(w: i32, h: i32) -> void {
+    let mut a: i32 = w
+    let mut b: i32 = h
+    if a > rr_maxw {
+        a = rr_maxw
+    }
+    if b > rr_maxh {
+        b = rr_maxh
+    }
+    if a < 16 {
+        a = 16
+    }
+    if b < 16 {
+        b = 16
+    }
+    rr_w = a
+    rr_h = b
+}
+
+export function rr_width() -> i32 {
+    return rr_w
+}
+
+export function rr_height() -> i32 {
+    return rr_h
+}
+
+export function rr_out_ptr() -> ptr<u8> {
+    return rr_out
+}
+
+export function rr_color_ptr() -> ptr<u32> {
+    return rr_color
+}
+
+# Depth buffer of the last frame: 1/z per pixel, zero where nothing was drawn (the sky).
+export function rr_depth_ptr() -> ptr<f32> {
+    return rr_depth
+}
+
+# The fog lookup table (RR_FOGN entries over 0 .. rr_fog_max metres of view depth) and its range.
+export function rr_fog_ptr() -> ptr<f32> {
+    return rr_fog
+}
+
+export function rr_fog_entries() -> i32 {
+    return RR_FOGN
+}
+
+# Frame state for the effects passes in libraries/game-engine/src/fx (a different layout from rr_env). Copies it into out (at least 40 floats): 0..2 camera right,
+# 3..5 up, 6..8 forward, 9 tan half fov x, 10 tan half fov y, 11 focal x, 12 focal y, 13 near, 14 far,
+# 15 eye height, 16..18 light direction, 19..21 sun colour, 22..24 ambient, 25..27 zenith, 28..30 horizon,
+# 31 sky glow, 32 wetness, 33 fog k, 34 fog table range, 35 snow line, 36 width, 37 height.
+export function rr_env_fx(o: ptr<f32>) -> void {
+    o[0] = rr_rx
+    o[1] = rr_ry
+    o[2] = rr_rz
+    o[3] = rr_ux
+    o[4] = rr_uy
+    o[5] = rr_uz
+    o[6] = rr_fx
+    o[7] = rr_fy
+    o[8] = rr_fz
+    o[9] = rr_tanx
+    o[10] = rr_tany
+    o[11] = rr_fpx
+    o[12] = rr_fpy
+    o[13] = rr_near
+    o[14] = rr_far
+    o[15] = rr_camy
+    o[16] = rr_lx
+    o[17] = rr_ly
+    o[18] = rr_lz
+    o[19] = rr_sunr
+    o[20] = rr_sung
+    o[21] = rr_sunb
+    o[22] = rr_ambr
+    o[23] = rr_ambg
+    o[24] = rr_ambb
+    o[25] = rr_zenr
+    o[26] = rr_zeng
+    o[27] = rr_zenb
+    o[28] = rr_horr
+    o[29] = rr_horg
+    o[30] = rr_horb
+    o[31] = rr_glow
+    o[32] = rr_wet
+    o[33] = rr_fogk
+    o[34] = rr_fogmax
+    o[35] = rr_snow
+    o[36] = rr_w as f32
+    o[37] = rr_h as f32
+}
+
+# Copies the frame state to out (35 floats) so a later pass can shade against the same camera, sun and
+# sky: 0 eye height, 1 to 3 right, 4 to 6 up, 7 to 9 forward, 10 near, 11 far, 12 and 13 focal lengths in
+# pixels (x, y), 14 width, 15 height, 16 to 18 direction to the sun, 19 to 21 sun colour, 22 to 24
+# ambient, 25 to 27 zenith, 28 to 30 horizon, 31 sun glow, 32 fog density, 33 fog table range, 34 wetness.
+export function rr_env(out: ptr<f32>) -> void {
+    out[0] = rr_camy
+    out[1] = rr_rx
+    out[2] = rr_ry
+    out[3] = rr_rz
+    out[4] = rr_ux
+    out[5] = rr_uy
+    out[6] = rr_uz
+    out[7] = rr_fx
+    out[8] = rr_fy
+    out[9] = rr_fz
+    out[10] = rr_near
+    out[11] = rr_far
+    out[12] = rr_fpx
+    out[13] = rr_fpy
+    out[14] = rr_w as f32
+    out[15] = rr_h as f32
+    out[16] = rr_lx
+    out[17] = rr_ly
+    out[18] = rr_lz
+    out[19] = rr_sunr
+    out[20] = rr_sung
+    out[21] = rr_sunb
+    out[22] = rr_ambr
+    out[23] = rr_ambg
+    out[24] = rr_ambb
+    out[25] = rr_zenr
+    out[26] = rr_zeng
+    out[27] = rr_zenb
+    out[28] = rr_horr
+    out[29] = rr_horg
+    out[30] = rr_horb
+    out[31] = rr_glow
+    out[32] = rr_fogk
+    out[33] = rr_fogmax
+    out[34] = rr_wet
+}
+
+# A pass that runs after the band stage and before the resolve stage. f is a function that takes the
+# worker pointer, like the stages of this module; it runs once on every worker thread. Pass null to remove.
+let mut rr_overlay: ptr<i8> = null
+
+export function rr_set_overlay(f: ptr<i8>) -> void {
+    rr_overlay = f
+}
+
+# Camera at (px, py, pz) looking along (fx, fy, fz). Positions given to the items are relative to
+# the camera in x and z and absolute in y, so only the height of the eye is kept here.
+export function rr_set_camera(py: f64, fx: f64, fy: f64, fz: f64, fovy: f64, near: f64, far: f64) -> void {
+    let fl: f64 = sqrt(fx * fx + fy * fy + fz * fz)
+    let ax: f64 = fx / fl
+    let ay: f64 = fy / fl
+    let az: f64 = fz / fl
+    # right = forward x up(0,1,0), normalised
+    let mut rx: f64 = ay * 0.0 - az * 1.0
+    let mut ry: f64 = az * 0.0 - ax * 0.0
+    let mut rz: f64 = ax * 1.0 - ay * 0.0
+    let rl: f64 = sqrt(rx * rx + ry * ry + rz * rz)
+    rx = rx / rl
+    ry = ry / rl
+    rz = rz / rl
+    # up = right x forward
+    let ux: f64 = ry * az - rz * ay
+    let uy: f64 = rz * ax - rx * az
+    let uz: f64 = rx * ay - ry * ax
+    rr_camy = py as f32
+    rr_rx = rx as f32
+    rr_ry = ry as f32
+    rr_rz = rz as f32
+    rr_ux = ux as f32
+    rr_uy = uy as f32
+    rr_uz = uz as f32
+    rr_fx = ax as f32
+    rr_fy = ay as f32
+    rr_fz = az as f32
+    rr_near = near as f32
+    rr_far = far as f32
+    let ty: f64 = tan(fovy * 0.5)
+    let aspect: f64 = (rr_w as f64) / (rr_h as f64)
+    rr_tany = ty as f32
+    rr_tanx = (ty * aspect) as f32
+    rr_fpy = ((rr_h as f64) * 0.5 / ty) as f32
+    rr_fpx = ((rr_w as f64) * 0.5 / (ty * aspect)) as f32
+}
+
+export function rr_set_light(lx: f64, ly: f64, lz: f64, sr: f64, sg: f64, sb: f64, ar: f64, ag: f64, ab: f64) -> void {
+    let l: f64 = sqrt(lx * lx + ly * ly + lz * lz)
+    rr_lx = (lx / l) as f32
+    rr_ly = (ly / l) as f32
+    rr_lz = (lz / l) as f32
+    rr_sunr = sr as f32
+    rr_sung = sg as f32
+    rr_sunb = sb as f32
+    rr_ambr = ar as f32
+    rr_ambg = ag as f32
+    rr_ambb = ab as f32
+}
+
+export function rr_set_sky(zr: f64, zg: f64, zb: f64, hr: f64, hg: f64, hb: f64, glow: f64) -> void {
+    rr_zenr = zr as f32
+    rr_zeng = zg as f32
+    rr_zenb = zb as f32
+    rr_horr = hr as f32
+    rr_horg = hg as f32
+    rr_horb = hb as f32
+    rr_glow = glow as f32
+}
+
+# Fog follows 1 - exp(-k d). The lookup table covers distances up to maxDist.
+export function rr_set_fog(k: f64, maxDist: f64) -> void {
+    rr_fogk = k as f32
+    rr_fogmax = maxDist as f32
+    rr_fog_fill()
+}
+
+# A haze ramp that takes the fog to full strength between the distances a and b, whatever the
+# weather. It hides the end of the drawn terrain: past b everything has the horizon colour.
+# a at or above b switches it off.
+export function rr_set_haze(a: f64, b: f64) -> void {
+    rr_hazeA = a as f32
+    rr_hazeB = b as f32
+    rr_fog_fill()
+}
+
+function rr_fog_fill() -> void {
+    for i in 0 to RR_FOGN {
+        let d: f32 = (i as f32) * rr_fogmax / ((RR_FOGN - 1) as f32)
+        let mut f: f32 = 1.0 - expf(-rr_fogk * d)
+        if rr_hazeB > rr_hazeA and d > rr_hazeA {
+            let mut t: f32 = (d - rr_hazeA) / (rr_hazeB - rr_hazeA)
+            if t > 1.0 {
+                t = 1.0
+            }
+            let h: f32 = t * t * (3.0 - 2.0 * t)
+            if h > f {
+                f = h
+            }
+        }
+        rr_fog[i] = f
+        # Aerial perspective: the extinction grows toward the blue, so distant ground loses its
+        # blue and green before its red and takes the colour of the horizon. The exponents follow
+        # a weak wavelength dependence (0.88, 1.0, 1.18) of the extinction coefficient.
+        let mut lt: f32 = -9.0
+        if f < 0.9999 {
+            lt = logf(1.0 - f)
+        }
+        rr_fog3[i * 3] = 1.0 - expf(lt * 0.88)
+        rr_fog3[i * 3 + 1] = f
+        rr_fog3[i * 3 + 2] = 1.0 - expf(lt * 1.18)
+    }
+}
+
+# Snow covers ground above this altitude in metres, fading in over 50 m.
+export function rr_set_snow(line: f64) -> void {
+    rr_snow = line as f32
+}
+
+export function rr_set_wet(w: f64) -> void {
+    rr_wet = w as f32
+}
+
+export function rr_set_post(fxaa: i32, sharp: f64) -> void {
+    rr_fxaa = fxaa
+    rr_sharp = sharp as f32
+}
+
+export function rr_begin() -> void {
+    rr_nitems = 0
+}
+
+export function rr_item_count() -> i32 {
+    return rr_nitems
+}
+
+# Returns the next free item for the caller to fill, or null when the table is full.
+export function rr_new_item(kind: i32) -> ptr<RrItem> {
+    if rr_nitems >= RR_MAXITEMS {
+        return null
+    }
+    let it: ptr<RrItem> = &rr_items[rr_nitems]
+    rr_nitems = rr_nitems + 1
+    it.kind = kind
+    it.n = 0
+    it.m = 0
+    it.flag = 0
+    it.f0 = null
+    it.u0 = null
+    it.u1 = null
+    it.i0 = null
+    it.tpl = null
+    it.ox = 0.0
+    it.oy = 0.0
+    it.oz = 0.0
+    it.step = 1.0
+    it.e0 = 1
+    it.e1 = 1
+    it.e2 = 1
+    it.e3 = 1
+    it.d0 = 0.0
+    it.d1 = 0.0
+    it.d2 = 0.0
+    it.stride = 1
+    it.key = 0.0
+    return it
+}
+
+# Adds a triangle soup item: nv vertices (x, y, z each, x and z relative to the camera, y absolute),
+# packed colours per vertex and nt index triples. mode 0 is opaque, mode 1 darkens what is below.
+export function rr_add_soup(pos: ptr<f32>, col: ptr<u32>, idx: ptr<i32>, nv: i32, nt: i32, two: bool, mode: i32) -> void {
+    if nt <= 0 {
+        return
+    }
+    let it: ptr<RrItem> = rr_new_item(RR_SOUP)
+    if it == null {
+        return
+    }
+    it.f0 = pos
+    it.u1 = col
+    it.i0 = idx
+    it.n = nv
+    it.stride = nt
+    it.m = mode
+    if two {
+        it.flag = 1
+    }
+}
+
+# A triangle soup whose triangles get a detail class: the same classes as the terrain (1 grass,
+# 2 sand, 3 dirt, 4 gravel, 5 rock, 6 snow, 7 asphalt), so the surface gets its per-pixel detail.
+export function rr_add_soup_class(pos: ptr<f32>, col: ptr<u32>, idx: ptr<i32>, nv: i32, nt: i32, two: bool, mode: i32, cls: i32) -> void {
+    if nt <= 0 {
+        return
+    }
+    let n0: i32 = rr_nitems
+    rr_add_soup(pos, col, idx, nv, nt, two, mode)
+    if rr_nitems > n0 {
+        rr_items[n0].d2 = cls as f32
+    }
+}
+
+# Draws rain streaks on the rendered image: count short slanted lines, with a slight blend.
+export function rr_draw_rain(count: i32, seed: i32, len: i32, slant: f32) -> void {
+    let w: i32 = rr_w
+    let h: i32 = rr_h
+    let mut k: i32 = 0
+    while k < count {
+        let hx: f32 = rr_hash01(seed * 7919 + k * 2)
+        let hy: f32 = rr_hash01(seed * 104729 + k * 2 + 1)
+        let x0: i32 = (hx * (w as f32)) as i32
+        let y0: i32 = (hy * (h as f32)) as i32
+        for j in 0 to len {
+            let x: i32 = x0 + ((j as f32) * slant) as i32
+            let y: i32 = y0 + j
+            if x >= 0 and x < w and y >= 0 and y < h {
+                let c: u32 = rr_color[y * w + x]
+                let r: u32 = (((c & 255) as u32) * 3 + 215) >> 2
+                let g: u32 = ((((c >> 8) & 255) as u32) * 3 + 220) >> 2
+                let b: u32 = ((((c >> 16) & 255) as u32) * 3 + 230) >> 2
+                rr_color[y * w + x] = r | (g << 8) | (b << 16) | 4278190080
+            }
+        }
+        k = k + 1
+    }
+}
+
+# True when a sphere at (x, y, z) relative to the camera (y relative too) can touch the frustum.
+export function rr_sphere_visible(x: f32, y: f32, z: f32, r: f32) -> bool {
+    let zv: f32 = x * rr_fx + y * rr_fy + z * rr_fz
+    if zv + r < rr_near or zv - r > rr_far {
+        return false
+    }
+    let xv: f32 = x * rr_rx + y * rr_ry + z * rr_rz
+    let yv: f32 = x * rr_ux + y * rr_uy + z * rr_uz
+    let sx: f32 = sqrtf(1.0 + rr_tanx * rr_tanx)
+    let sy: f32 = sqrtf(1.0 + rr_tany * rr_tany)
+    if xv - zv * rr_tanx > r * sx or -xv - zv * rr_tanx > r * sx {
+        return false
+    }
+    if yv - zv * rr_tany > r * sy or -yv - zv * rr_tany > r * sy {
+        return false
+    }
+    return true
+}
+
+# ---- stage A: record emission ---------------------------------------------------------
+
+function rr_store(buf: ptr<f32>, n: i32, cap: i32, x0: f32, y0: f32, i0: f32, c0: u32, x1: f32, y1: f32, i1: f32, c1: u32,
+                  x2: f32, y2: f32, i2: f32, c2: u32, ymin: i32, ymax: i32) -> void {
+    let o: i32 = n * RR_REC
+    let bu: ptr<u32> = buf as ptr<u32>
+    let bi: ptr<i32> = buf as ptr<i32>
+    buf[o] = x0
+    buf[o + 1] = y0
+    buf[o + 2] = i0
+    bu[o + 3] = c0
+    buf[o + 4] = x1
+    buf[o + 5] = y1
+    buf[o + 6] = i1
+    bu[o + 7] = c1
+    buf[o + 8] = x2
+    buf[o + 9] = y2
+    buf[o + 10] = i2
+    bu[o + 11] = c2
+    bi[o + 12] = ymin
+    bi[o + 13] = ymax
+}
+
+# Emits one screen-space triangle. Front faces have a negative signed area (y down). mode 0 is an
+# opaque triangle and mode 1 a shade triangle that darkens what is below it. two means both faces.
+function rr_emit(th: i32, mode: i32, two: bool, x0: f32, y0: f32, i0: f32, c0: u32, x1: f32, y1: f32, i1: f32, c1: u32,
+                 x2: f32, y2: f32, i2: f32, c2: u32) -> void {
+    let area: f32 = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0)
+    # Skip triangles that cover less than half a pixel: they contribute no visible area but still
+    # cost a full bounding-box loop in the band stage. Both orientations are handled, so two-sided
+    # foliage is culled the same way.
+    let absArea: f32 = if area < 0.0 { -area } else { area }
+    if absArea < 0.5 {
+        return
+    }
+    let wf: f32 = rr_w as f32
+    let hf: f32 = rr_h as f32
+    let minx: f32 = rr_minf(x0, rr_minf(x1, x2))
+    let maxx: f32 = rr_maxf(x0, rr_maxf(x1, x2))
+    let miny: f32 = rr_minf(y0, rr_minf(y1, y2))
+    let maxy: f32 = rr_maxf(y0, rr_maxf(y1, y2))
+    if maxx < 0.0 or minx > wf or maxy < 0.0 or miny > hf {
+        return
+    }
+    # A triangle that covers no pixel centre draws nothing.
+    if floorf(maxx - 0.5) < ceilf(minx - 0.5) or floorf(maxy - 0.5) < ceilf(miny - 0.5) {
+        return
+    }
+    let mut ymin: i32 = (floorf(miny)) as i32
+    let mut ymax: i32 = (ceilf(maxy)) as i32
+    if ymin < 0 {
+        ymin = 0
+    }
+    if ymax > rr_h - 1 {
+        ymax = rr_h - 1
+    }
+    if mode == 0 {
+        let n: i32 = rr_cnt[th * 16]
+        if n >= rr_cap {
+            rr_drop[th * 16] = rr_drop[th * 16] + 1
+            return
+        }
+        let buf: ptr<f32> = &rr_recs[th * rr_cap * RR_REC]
+        if area < 0.0 {
+            rr_store(buf, n, rr_cap, x0, y0, i0, c0, x2, y2, i2, c2, x1, y1, i1, c1, ymin, ymax)
+        } else {
+            if !two {
+                return
+            }
+            rr_store(buf, n, rr_cap, x0, y0, i0, c0, x1, y1, i1, c1, x2, y2, i2, c2, ymin, ymax)
+        }
+        let bfi: ptr<i32> = buf as ptr<i32>
+        bfi[n * RR_REC + 14] = rr_curfade[th * 16]
+        bfi[n * RR_REC + 15] = rr_curcls[th * 16]
+        if rr_curcls[th * 16] == 8 {
+            let waterCount: i32 = rr_waterCounts[th * 16]
+            rr_waterIds[th * rr_cap + waterCount] = th * rr_cap + n
+            rr_waterCounts[th * 16] = waterCount + 1
+        }
+        rr_cnt[th * 16] = n + 1
+        let bh: i32 = rr_bandh
+        let b1: i32 = ymax / bh
+        let mut b: i32 = ymin / bh
+        let clsForDetail: i32 = rr_curcls[th * 16]
+        let setsDetail: bool = clsForDetail >= 1 and clsForDetail <= 7
+        while b <= b1 {
+            rr_bcnt[th * RR_NBMAX + b] = rr_bcnt[th * RR_NBMAX + b] + 1
+            if setsDetail {
+                rr_bandDetail[b] = 1
+            }
+            b = b + 1
+        }
+    } else {
+        let n: i32 = rr_ovcnt[th * 16]
+        if n >= RR_OVCAP {
+            return
+        }
+        let buf: ptr<f32> = &rr_ovs[th * RR_OVCAP * RR_REC]
+        if area < 0.0 {
+            rr_store(buf, n, RR_OVCAP, x0, y0, i0, c0, x2, y2, i2, c2, x1, y1, i1, c1, ymin, ymax)
+        } else {
+            rr_store(buf, n, RR_OVCAP, x0, y0, i0, c0, x1, y1, i1, c1, x2, y2, i2, c2, ymin, ymax)
+        }
+        let obi: ptr<i32> = buf as ptr<i32>
+        obi[n * RR_REC + 14] = mode
+        rr_ovcnt[th * 16] = n + 1
+    }
+}
+
+function rr_cr(c: u32) -> f32 {
+    return (c & 255) as f32
+}
+
+function rr_cg(c: u32) -> f32 {
+    return ((c >> 8) & 255) as f32
+}
+
+function rr_cb(c: u32) -> f32 {
+    return ((c >> 16) & 255) as f32
+}
+
+function rr_pack255(r: f32, g: f32, b: f32, a: u32) -> u32 {
+    let mut ri: i32 = (r + 0.5) as i32
+    let mut gi: i32 = (g + 0.5) as i32
+    let mut bi: i32 = (b + 0.5) as i32
+    if ri < 0 {
+        ri = 0
+    }
+    if gi < 0 {
+        gi = 0
+    }
+    if bi < 0 {
+        bi = 0
+    }
+    if ri > 255 {
+        ri = 255
+    }
+    if gi > 255 {
+        gi = 255
+    }
+    if bi > 255 {
+        bi = 255
+    }
+    return (ri as u32) | ((gi as u32) << 8) | ((bi as u32) << 16) | (a << 24)
+}
+
+# A triangle in view space (xv right, yv up, zv forward) with packed colours. Clips against the
+# near plane, projects and emits.
+function rr_emit_view(th: i32, mode: i32, two: bool, xa: f32, ya: f32, za: f32, ca: u32, xb: f32, yb: f32, zb: f32, cb: u32,
+                      xc: f32, yc: f32, zc: f32, cc: u32) -> void {
+    let near: f32 = rr_near
+    let cx0: f32 = (rr_w as f32) * 0.5
+    let cy0: f32 = (rr_h as f32) * 0.5
+    if za >= near and zb >= near and zc >= near {
+        let ia: f32 = 1.0 / za
+        let ib: f32 = 1.0 / zb
+        let ic: f32 = 1.0 / zc
+        rr_emit(th, mode, two, cx0 + xa * ia * rr_fpx, cy0 - ya * ia * rr_fpy, ia, ca,
+                cx0 + xb * ib * rr_fpx, cy0 - yb * ib * rr_fpy, ib, cb,
+                cx0 + xc * ic * rr_fpx, cy0 - yc * ic * rr_fpy, ic, cc)
+        return
+    }
+    if za < near and zb < near and zc < near {
+        return
+    }
+    let mut px: array<f32, 8> = []
+    let mut py: array<f32, 8> = []
+    let mut pz: array<f32, 8> = []
+    let mut pr: array<f32, 8> = []
+    let mut pg: array<f32, 8> = []
+    let mut pb: array<f32, 8> = []
+    let mut qx: array<f32, 3> = [xa, xb, xc]
+    let mut qy: array<f32, 3> = [ya, yb, yc]
+    let mut qz: array<f32, 3> = [za, zb, zc]
+    let mut qr: array<f32, 3> = [rr_cr(ca), rr_cr(cb), rr_cr(cc)]
+    let mut qg: array<f32, 3> = [rr_cg(ca), rr_cg(cb), rr_cg(cc)]
+    let mut qb: array<f32, 3> = [rr_cb(ca), rr_cb(cb), rr_cb(cc)]
+    let mut n: i32 = 0
+    for k in 0 to 3 {
+        let k2: i32 = (k + 1) % 3
+        let inA: bool = qz[k] >= near
+        let inB: bool = qz[k2] >= near
+        if inA {
+            px[n] = qx[k]
+            py[n] = qy[k]
+            pz[n] = qz[k]
+            pr[n] = qr[k]
+            pg[n] = qg[k]
+            pb[n] = qb[k]
+            n = n + 1
+        }
+        if inA != inB {
+            let t: f32 = (near - qz[k]) / (qz[k2] - qz[k])
+            px[n] = qx[k] + (qx[k2] - qx[k]) * t
+            py[n] = qy[k] + (qy[k2] - qy[k]) * t
+            pz[n] = near
+            pr[n] = qr[k] + (qr[k2] - qr[k]) * t
+            pg[n] = qg[k] + (qg[k2] - qg[k]) * t
+            pb[n] = qb[k] + (qb[k2] - qb[k]) * t
+            n = n + 1
+        }
+    }
+    if n < 3 {
+        return
+    }
+    for k in 1 to n - 1 {
+        let ia: f32 = 1.0 / pz[0]
+        let ib: f32 = 1.0 / pz[k]
+        let ic: f32 = 1.0 / pz[k + 1]
+        rr_emit(th, mode, two, cx0 + px[0] * ia * rr_fpx, cy0 - py[0] * ia * rr_fpy, ia, rr_pack255(pr[0], pg[0], pb[0], 255),
+                cx0 + px[k] * ib * rr_fpx, cy0 - py[k] * ib * rr_fpy, ib, rr_pack255(pr[k], pg[k], pb[k], 255),
+                cx0 + px[k + 1] * ic * rr_fpx, cy0 - py[k + 1] * ic * rr_fpy, ic, rr_pack255(pr[k + 1], pg[k + 1], pb[k + 1], 255))
+    }
+}
+
+# Packed lit colour for an albedo and a unit normal. Surface id 1 is wet-able asphalt. ss scales the
+# sun term, which is how cloud shadows reach the ground. The top byte of the result is the detail
+# class of the vertex: 1 grass, 2 sand, 3 dirt, 4 gravel, 5 rock, 6 snow, 7 asphalt, 8 water.
+function rr_lit(alb: u32, nx: f32, ny: f32, nz: f32, h: f32, ss: f32) -> u32 {
+    let ndl: f32 = rr_maxf(0.0, nx * rr_lx + ny * rr_ly + nz * rr_lz) * ss
+    let mut r: f32 = rr_cr(alb) * (1.0 / 255.0)
+    let mut g: f32 = rr_cg(alb) * (1.0 / 255.0)
+    let mut b: f32 = rr_cb(alb) * (1.0 / 255.0)
+    let sid: u32 = (alb >> 24) & 15
+    let mut cls: u32 = 1
+    if sid == 0 {
+        r = r * rr_p[RP_GRASS_R]
+        g = g * rr_p[RP_GRASS_R + 1]
+        b = b * rr_p[RP_GRASS_R + 2]
+    }
+    if sid == 1 {
+        cls = 7
+    } elif sid == 2 {
+        cls = 7
+    } elif sid == 3 {
+        cls = 4
+    } elif sid == 4 {
+        cls = 3
+    } elif sid == 5 {
+        cls = 5
+    } elif sid == 6 or sid == 8 {
+        cls = 6
+    } elif sid == 7 {
+        cls = 2
+    } elif sid == 9 {
+        cls = 8
+    }
+    if sid != 9 and sid != 1 and sid != 3 and rr_snow < 100000.0 {
+        let mut sf: f32 = rr_clamp01((h - rr_snow) * 0.02 + 0.5) * rr_clamp01((ny - 0.30) * 3.2)
+        if sid == 4 {
+            sf = sf * 0.6
+        }
+        if sf > 0.5 {
+            cls = 6
+        }
+        r = r + (0.92 - r) * sf
+        g = g + (0.94 - g) * sf
+        b = b + (0.97 - b) * sf
+    }
+    let mut spec: f32 = 0.0
+    if rr_wet > 0.0 {
+        if sid == 1 or sid == 2 {
+            let k: f32 = 1.0 - 0.45 * rr_wet
+            r = r * k
+            g = g * k
+            b = b * k
+            spec = rr_wet * 0.12
+        } elif sid == 3 or sid == 4 {
+            let k: f32 = 1.0 - 0.25 * rr_wet
+            r = r * k
+            g = g * k
+            b = b * k
+        }
+    }
+    let lr: f32 = rr_ambr + rr_sunr * ndl
+    let lg: f32 = rr_ambg + rr_sung * ndl
+    let lb: f32 = rr_ambb + rr_sunb * ndl
+    return (rr_pack(r * lr + spec * rr_horr, g * lg + spec * rr_horg, b * lb + spec * rr_horb) & 16777215) | (cls << 24)
+}
+
+# Height of vertex (i, j) of an n x n chunk grid as it is drawn. e0 is the step of the edge at
+# i = 0, e1 at i = n - 1, e2 at j = 0 and e3 at j = n - 1. A step m above 1 means the neighbour is
+# coarser by that factor. The vertices of that edge that are not multiples of m are placed on the
+# straight line between the two multiples next to them, which is where the coarser neighbour's
+# edge runs, so the two meshes meet without a crack.
+export function rr_grid_height(hts: ptr<f32>, n: i32, i: i32, j: i32, e0: i32, e1: i32, e2: i32, e3: i32) -> f32 {
+    let last: i32 = n - 1
+    let mut h: f32 = hts[i * n + j]
+    if i == 0 and e0 > 1 {
+        let m: i32 = e0
+        if j % m != 0 {
+            let j0: i32 = (j / m) * m
+            let t: f32 = ((j - j0) as f32) / (m as f32)
+            h = hts[j0] + (hts[j0 + m] - hts[j0]) * t
+        }
+    }
+    if i == last and e1 > 1 {
+        let m: i32 = e1
+        if j % m != 0 {
+            let j0: i32 = (j / m) * m
+            let t: f32 = ((j - j0) as f32) / (m as f32)
+            h = hts[last * n + j0] + (hts[last * n + j0 + m] - hts[last * n + j0]) * t
+        }
+    }
+    if j == 0 and e2 > 1 {
+        let m: i32 = e2
+        if i % m != 0 {
+            let i0: i32 = (i / m) * m
+            let t: f32 = ((i - i0) as f32) / (m as f32)
+            h = hts[i0 * n] + (hts[(i0 + m) * n] - hts[i0 * n]) * t
+        }
+    }
+    if j == last and e3 > 1 {
+        let m: i32 = e3
+        if i % m != 0 {
+            let i0: i32 = (i / m) * m
+            let t: f32 = ((i - i0) as f32) / (m as f32)
+            h = hts[i0 * n + last] + (hts[(i0 + m) * n + last] - hts[i0 * n + last]) * t
+        }
+    }
+    return h
+}
+
+# A chunk grid: n x n vertices, heights in world y (already water-clamped), packed normals and
+# albedos. Vertex (i, j) sits at x = ox + i step, z = oz + j step, relative to the camera. Edge
+# steps e0..e3 (west x min, east x max, south z min, north z max) are 1 or a power of two. A step
+# above 1 means the neighbour is coarser, and the edge vertices between its vertices are placed on
+# the straight line between them, which closes the seam.
+function rr_do_grid(it: ptr<RrItem>, th: i32) -> void {
+    let n: i32 = it.n
+    if n * n > RR_SCR {
+        return
+    }
+    let hts: ptr<f32> = it.f0
+    let nrm: ptr<u32> = it.u0
+    let alb: ptr<u32> = it.u1
+    let sx: ptr<f32> = &rr_scr[th * RR_SCR * 4]
+    let sy: ptr<f32> = &rr_scr[th * RR_SCR * 4 + RR_SCR]
+    let sz: ptr<f32> = &rr_scr[th * RR_SCR * 4 + RR_SCR * 2]
+    let sh: ptr<f32> = &rr_scr[th * RR_SCR * 4 + RR_SCR * 3]
+    let sc: ptr<u32> = &rr_scrc[th * RR_SCR]
+    let step: f32 = it.step
+    let last: i32 = n - 1
+    let near: f32 = rr_near
+    let cx0: f32 = (rr_w as f32) * 0.5
+    let cy0: f32 = (rr_h as f32) * 0.5
+    let cshadow: bool = rr_p[RP_CLOUD_SHADOW] > 0.01 and rr_p[RP_CLOUD_COVER] > 0.05 and rr_ly > 0.08 and rr_tab[RT_CLOUD] != null
+    let cthr: f32 = 0.78 - 0.9 * rr_p[RP_CLOUD_COVER]
+    let csoft: f32 = 0.10 + 0.30 * rr_p[RP_CLOUD_COVER]
+    for i in 0 to n {
+        for j in 0 to n {
+            let k: i32 = i * n + j
+            let h: f32 = rr_grid_height(hts, n, i, j, it.e0, it.e1, it.e2, it.e3)
+            let rx: f32 = it.ox + (i as f32) * step
+            let rz: f32 = it.oz + (j as f32) * step
+            let ry: f32 = h - rr_camy
+            let zv: f32 = rx * rr_fx + ry * rr_fy + rz * rr_fz
+            sx[k] = rx * rr_rx + ry * rr_ry + rz * rr_rz
+            sy[k] = rx * rr_ux + ry * rr_uy + rz * rr_uz
+            sz[k] = zv
+            let nn: u32 = nrm[k]
+            let nx: f32 = ((((nn & 255) as i32) - 127) as f32) * (1.0 / 127.0)
+            let ny: f32 = (((((nn >> 8) & 255) as i32) - 127) as f32) * (1.0 / 127.0)
+            let nz: f32 = (((((nn >> 16) & 255) as i32) - 127) as f32) * (1.0 / 127.0)
+            let mut ss: f32 = 1.0
+            if cshadow {
+                let wxg: f32 = rr_p[RP_CAMX] + rx
+                let wzg: f32 = rr_p[RP_CAMZ] + rz
+                let tt: f32 = (rr_p[RP_CLOUD_H] - h) / rr_ly
+                let cdn: f32 = rr_cloud_density(wxg + rr_lx * tt + rr_p[RP_CLOUD_OX], wzg + rr_lz * tt + rr_p[RP_CLOUD_OZ])
+                ss = 1.0 - rr_p[RP_CLOUD_SHADOW] * rr_smooth01(cthr, cthr + csoft, cdn)
+            }
+            sc[k] = rr_lit(alb[k], nx, ny, nz, h, ss)
+            sh[k] = h
+        }
+    }
+    for i in 0 to last {
+        for j in 0 to last {
+            let a: i32 = i * n + j
+            let b: i32 = a + 1
+            let c: i32 = a + n
+            let d: i32 = c + 1
+            # The detail class of the quad is the highest class of its corners. A quad is water when at least three
+            # of its corners are, and otherwise takes the highest class that is not water, so a bank is not
+            # shaded as water because one corner is.
+            let ca4: u32 = sc[a] >> 24
+            let cb4: u32 = sc[b] >> 24
+            let cc4: u32 = sc[c] >> 24
+            let cd4: u32 = sc[d] >> 24
+            let mut nwat: i32 = 0
+            let mut qc: u32 = 0
+            if ca4 == 8 {
+                nwat = nwat + 1
+            } elif ca4 > qc {
+                qc = ca4
+            }
+            if cb4 == 8 {
+                nwat = nwat + 1
+            } elif cb4 > qc {
+                qc = cb4
+            }
+            if cc4 == 8 {
+                nwat = nwat + 1
+            } elif cc4 > qc {
+                qc = cc4
+            }
+            if cd4 == 8 {
+                nwat = nwat + 1
+            } elif cd4 > qc {
+                qc = cd4
+            }
+            if nwat >= 3 or qc == 0 {
+                qc = 8
+            }
+            rr_curcls[th * 16] = qc as i32
+            if sz[a] >= near and sz[b] >= near and sz[c] >= near and sz[d] >= near {
+                let ia: f32 = 1.0 / sz[a]
+                let ib: f32 = 1.0 / sz[b]
+                let ic: f32 = 1.0 / sz[c]
+                let id: f32 = 1.0 / sz[d]
+                let xa: f32 = cx0 + sx[a] * ia * rr_fpx
+                let ya: f32 = cy0 - sy[a] * ia * rr_fpy
+                let xb: f32 = cx0 + sx[b] * ib * rr_fpx
+                let yb: f32 = cy0 - sy[b] * ib * rr_fpy
+                let xc: f32 = cx0 + sx[c] * ic * rr_fpx
+                let yc: f32 = cy0 - sy[c] * ic * rr_fpy
+                let xd: f32 = cx0 + sx[d] * id * rr_fpx
+                let yd: f32 = cy0 - sy[d] * id * rr_fpy
+                rr_emit(th, 0, false, xa, ya, ia, sc[a], xb, yb, ib, sc[b], xd, yd, id, sc[d])
+                rr_emit(th, 0, false, xa, ya, ia, sc[a], xd, yd, id, sc[d], xc, yc, ic, sc[c])
+            } elif sz[a] >= near or sz[b] >= near or sz[c] >= near or sz[d] >= near {
+                rr_emit_view(th, 0, false, sx[a], sy[a], sz[a], sc[a], sx[b], sy[b], sz[b], sc[b], sx[d], sy[d], sz[d], sc[d])
+                rr_emit_view(th, 0, false, sx[a], sy[a], sz[a], sc[a], sx[d], sy[d], sz[d], sc[d], sx[c], sy[c], sz[c], sc[c])
+            }
+        }
+    }
+    rr_curcls[th * 16] = 0
+}
+
+# Soup: world-space triangles relative to the camera. f0 holds x, y, z per vertex (y absolute),
+# u1 the packed vertex colours and i0 the indices. flag 1 is two-sided, mode in m (0 or 1).
+function rr_do_soup(it: ptr<RrItem>, th: i32) -> void {
+    let nv: i32 = it.n
+    let pos: ptr<f32> = it.f0
+    let col: ptr<u32> = it.u1
+    let idx: ptr<i32> = it.i0
+    let nt: i32 = it.stride
+    let two: bool = it.flag == 1
+    let mode: i32 = it.m
+    rr_curcls[th * 16] = it.d2 as i32
+    for t in 0 to nt {
+        let a: i32 = idx[t * 3]
+        let b: i32 = idx[t * 3 + 1]
+        let c: i32 = idx[t * 3 + 2]
+        let ax: f32 = pos[a * 3]
+        let ay: f32 = pos[a * 3 + 1] - rr_camy
+        let az: f32 = pos[a * 3 + 2]
+        let bx: f32 = pos[b * 3]
+        let by: f32 = pos[b * 3 + 1] - rr_camy
+        let bz: f32 = pos[b * 3 + 2]
+        let cx: f32 = pos[c * 3]
+        let cy: f32 = pos[c * 3 + 1] - rr_camy
+        let cz: f32 = pos[c * 3 + 2]
+        rr_emit_view(th, mode, two,
+                     ax * rr_rx + ay * rr_ry + az * rr_rz, ax * rr_ux + ay * rr_uy + az * rr_uz, ax * rr_fx + ay * rr_fy + az * rr_fz, col[a],
+                     bx * rr_rx + by * rr_ry + bz * rr_rz, bx * rr_ux + by * rr_uy + bz * rr_uz, bx * rr_fx + by * rr_fy + bz * rr_fz, col[b],
+                     cx * rr_rx + cy * rr_ry + cz * rr_rz, cx * rr_ux + cy * rr_uy + cz * rr_uz, cx * rr_fx + cy * rr_fy + cz * rr_fz, col[c])
+    }
+    rr_curcls[th * 16] = 0
+}
+
+function rr_hash01(k: i32) -> f32 {
+    let mut h: i32 = k * 374761393
+    h = (h ^ (h >> 13)) * 1274126177
+    h = h ^ (h >> 16)
+    return ((h & 65535) as f32) / 65536.0
+}
+
+# Instance log for tests: every instance drawn is recorded with an id, the representation (0 mesh,
+# 1 impostor), its opacity, its projected height in pixels and its horizontal position in the view
+# (1 at the right edge of the frustum). Off by default.
+export function rr_log_enable(on: bool) -> void {
+    if rr_logId == null {
+        rr_logId = calloc(RR_LOGCAP as i64, 8) as ptr<i64>
+        rr_logV = calloc((RR_LOGCAP * 4) as i64, 4) as ptr<f32>
+        rr_logN = calloc(16, 4) as ptr<i32>
+    }
+    rr_logN[0] = 0
+    rr_logOn = on
+}
+
+export function rr_log_count() -> i32 {
+    if rr_logN == null {
+        return 0
+    }
+    let n: i32 = rr_logN[0]
+    if n > RR_LOGCAP {
+        return RR_LOGCAP
+    }
+    return n
+}
+
+export function rr_log_id(i: i32) -> i64 {
+    return rr_logId[i]
+}
+
+# field 0 representation, 1 opacity, 2 height in pixels, 3 horizontal position
+export function rr_log_field(i: i32, f: i32) -> f32 {
+    return rr_logV[i * 4 + f]
+}
+
+function rr_log(id: i64, rep: f32, vis: f32, hpx: f32, ndcx: f32) -> void {
+    let n: i32 = flow_atomic_fetch_add_i32(&rr_logN[0], 1, 5)
+    if n >= RR_LOGCAP {
+        return
+    }
+    rr_logId[n] = id
+    rr_logV[n * 4] = rep
+    rr_logV[n * 4 + 1] = vis
+    rr_logV[n * 4 + 2] = hpx
+    rr_logV[n * 4 + 3] = ndcx
+}
+
+# Screen-door fade code for an opacity a in 0..1. 0 is opaque. inv keeps the pixels that a normal
+# fade of the same opacity would drop, so a mesh and its impostor cross-fade without overlap.
+function rr_fade_code(a: f32, inv: bool) -> i32 {
+    if a >= 0.995 and !inv {
+        return 0
+    }
+    let mut t: i32 = (a * 16.0 + 0.5) as i32
+    if t < 0 {
+        t = 0
+    }
+    if t > 16 {
+        t = 16
+    }
+    if inv {
+        return 1 + t + 256
+    }
+    return 1 + t
+}
+
+function rr_smooth01(a: f32, b: f32, x: f32) -> f32 {
+    if b <= a {
+        if x >= b {
+            return 1.0
+        }
+        return 0.0
+    }
+    let mut t: f32 = (x - a) / (b - a)
+    if t < 0.0 {
+        t = 0.0
+    }
+    if t > 1.0 {
+        t = 1.0
+    }
+    return t * t * (3.0 - 2.0 * t)
+}
+
+# A two-sided triangle given by three points relative to the camera (y relative as well).
+function rr_view_tri(th: i32, ax: f32, ay: f32, az: f32, ca: u32, bx: f32, by: f32, bz: f32, cb: u32, cx: f32, cy: f32, cz: f32, cc: u32) -> void {
+    rr_emit_view(th, 0, true,
+                 ax * rr_rx + ay * rr_ry + az * rr_rz, ax * rr_ux + ay * rr_uy + az * rr_uz, ax * rr_fx + ay * rr_fy + az * rr_fz, ca,
+                 bx * rr_rx + by * rr_ry + bz * rr_rz, bx * rr_ux + by * rr_uy + bz * rr_uz, bx * rr_fx + by * rr_fy + bz * rr_fz, cb,
+                 cx * rr_rx + cy * rr_ry + cz * rr_rz, cx * rr_ux + cy * rr_uy + cz * rr_uz, cx * rr_fx + cy * rr_fy + cz * rr_fz, cc)
+}
+
+# Combines the fade of a near-to-far mesh swap with the far fade of the mesh. The code with the
+# lower opacity wins, which is a small simplification where the two bands overlap.
+function rr_fade_merge(code: i32, meshA: f32) -> i32 {
+    if meshA >= 0.995 {
+        return code
+    }
+    return rr_fade_code(meshA, false)
+}
+
+# Draws one instance of a mesh. (px, py, pz) is the base relative to the camera. The vertex colour
+# class is the top byte of the template colour: 255 plain, 1 foliage (seasonal tint, snow, flutter),
+# 2 window (lit at night), 3 bark, 4 lamp (glows at night). Templates flagged for sway (bit 0)
+# bend by height squared in the wind.
+function rr_inst_mesh(th: i32, tpl: ptr<RrTemplate>, px: f32, py: f32, pz: f32, yaw: f32, ssx: f32, ssy: f32, ssz: f32, tr: f32, tg: f32, tb: f32, fade: i32, amb: f32, sunl: f32) -> void {
+    let cy: f32 = cosf(yaw)
+    let sy: f32 = sinf(yaw)
+    let nv: i32 = tpl.nv
+    if nv > RR_SCR {
+        return
+    }
+    let vx: ptr<f32> = &rr_scr[th * RR_SCR * 4]
+    let vy: ptr<f32> = &rr_scr[th * RR_SCR * 4 + RR_SCR]
+    let vz: ptr<f32> = &rr_scr[th * RR_SCR * 4 + RR_SCR * 2]
+    let vc: ptr<u32> = &rr_scrc[th * RR_SCR]
+    let sway: bool = (tpl.flags & 1) != 0 and rr_p[RP_WINDK] > 0.0
+    let two: bool = (tpl.flags & 2) != 0
+    let hscale: f32 = rr_maxf(tpl.billH, 0.5) * 0.1
+    let tm: f32 = rr_p[RP_TIME]
+    let wsx: f32 = rr_p[RP_WINDX]
+    let wsz: f32 = rr_p[RP_WINDZ]
+    let wk: f32 = rr_p[RP_WINDK]
+    let night: f32 = rr_p[RP_NIGHT]
+    let seR: f32 = rr_p[RP_SEAS_R]
+    let seG: f32 = rr_p[RP_SEAS_G]
+    let seB: f32 = rr_p[RP_SEAS_B]
+    let tsnow: f32 = rr_p[RP_TREESNOW]
+    let wxw: f32 = rr_p[RP_CAMX] + px
+    let wzw: f32 = rr_p[RP_CAMZ] + pz
+    let invH: f32 = 1.0 / rr_maxf(tpl.billH, 1.0)
+    let mut gust: f32 = 0.0
+    if sway {
+        gust = 0.55 + 0.45 * sinf(tm * 1.3 + wxw * 0.045 + wzw * 0.037) + 0.22 * sinf(tm * 3.1 + wxw * 0.11 - wzw * 0.09)
+    }
+    let litK: f32 = rr_maxf(0.0, rr_minf(1.0, (sinf(yaw * 91.7 + px * 0.13) * 0.5 + 0.5) * 2.2 - 0.35))
+    for v in 0 to nv {
+        let lx: f32 = tpl.pos[v * 3] * ssx
+        let ly: f32 = tpl.pos[v * 3 + 1] * ssy
+        let lz: f32 = tpl.pos[v * 3 + 2] * ssz
+        let mut wx: f32 = px + lx * cy + lz * sy
+        let wy: f32 = py + ly
+        let mut wz: f32 = pz - lx * sy + lz * cy
+        let base: u32 = tpl.col[v]
+        let cls: u32 = base >> 24
+        if sway {
+            let hf: f32 = rr_minf(1.0, ly * invH / ssy)
+            let bend: f32 = wk * hscale * hf * hf * gust
+            let flut: f32 = (sinf(tm * 7.0 + (v as f32) * 1.9) * 0.05 * hf) * wk * hscale
+            wx = wx + wsx * bend + flut
+            wz = wz + wsz * bend - flut
+        }
+        vx[v] = wx * rr_rx + wy * rr_ry + wz * rr_rz
+        vy[v] = wx * rr_ux + wy * rr_uy + wz * rr_uz
+        vz[v] = wx * rr_fx + wy * rr_fy + wz * rr_fz
+        let nx0: f32 = tpl.nrm[v * 3]
+        let nz0: f32 = tpl.nrm[v * 3 + 2]
+        let ny: f32 = tpl.nrm[v * 3 + 1]
+        let nx: f32 = nx0 * cy + nz0 * sy
+        let nz: f32 = -nx0 * sy + nz0 * cy
+        let ndl: f32 = rr_maxf(0.0, nx * rr_lx + ny * rr_ly + nz * rr_lz)
+        let lit: f32 = amb + sunl * ndl
+        let mut r: f32 = rr_cr(base) * tr
+        let mut g: f32 = rr_cg(base) * tg
+        let mut b: f32 = rr_cb(base) * tb
+        if cls == 1 {
+            r = r * seR
+            g = g * seG
+            b = b * seB
+            if tsnow > 0.0 {
+                let sf: f32 = tsnow * rr_clamp01(ny * 1.7 - 0.15)
+                r = r + (235.0 - r) * sf
+                g = g + (240.0 - g) * sf
+                b = b + (248.0 - b) * sf
+            }
+        }
+        let mut lr: f32 = lit * (rr_ambr / amb)
+        let mut lg: f32 = lit * (rr_ambg / amb)
+        let mut lb: f32 = lit * (rr_ambb / amb)
+        if cls == 2 or cls == 4 {
+            let mut k: f32 = night
+            if cls == 2 {
+                k = night * litK
+            }
+            lr = lr * (1.0 - k)
+            lg = lg * (1.0 - k)
+            lb = lb * (1.0 - k)
+            if cls == 2 {
+                r = r + (290.0 - r) * k
+                g = g + (215.0 - g) * k
+                b = b + (120.0 - b) * k
+            } else {
+                r = r + (330.0 - r) * k
+                g = g + (270.0 - g) * k
+                b = b + (170.0 - b) * k
+            }
+            lr = lr + k
+            lg = lg + k
+            lb = lb + k
+        }
+        vc[v] = rr_pack255(r * lr, g * lg, b * lb, 255)
+    }
+    rr_curfade[th * 16] = fade
+    for t in 0 to tpl.nt {
+        let a: i32 = tpl.idx[t * 3]
+        let b: i32 = tpl.idx[t * 3 + 1]
+        let c: i32 = tpl.idx[t * 3 + 2]
+        rr_emit_view(th, 0, two, vx[a], vy[a], vz[a], vc[a], vx[b], vy[b], vz[b], vc[b], vx[c], vy[c], vz[c], vc[c])
+    }
+    rr_curfade[th * 16] = 0
+}
+
+# Instances: nine floats each, x y z (tile-local, y absolute), yaw, sx, sy, sz, and a tint word
+# stored in the ninth slot (128 is 1.0 per channel).
+#
+# Level of detail and fade by distance d from the camera, for an item with a mesh radius dfull and
+# an impostor radius dbill (d0, d1):
+#   mesh      opaque to dfull (1 - h), fades out to dfull (1 + h), h = 0.15
+#   impostor  fades in over the same band with the complementary screen-door pattern, opaque to
+#             0.8 dbill, fades out to dbill
+#   thinning  from item.step to item.oy every second impostor fades out and the others grow by the
+#             square root of two, so the forest density changes without a step
+# An item without an impostor (dbill within 1.3 dfull) fades the mesh out over 0.85 dfull to dfull.
+# Impostors under about 1.6 pixels wide are drawn that wide at the matching lower opacity, which
+# keeps a far tree from blinking as it crosses pixel centres.
+function rr_do_inst(it: ptr<RrItem>, th: i32) -> void {
+    let tpl: ptr<RrTemplate> = it.tpl
+    let inst: ptr<f32> = it.f0
+    let instu: ptr<u32> = it.f0 as ptr<u32>
+    let dfull: f32 = it.d0
+    let dbill: f32 = it.d1
+    let dmax: f32 = it.d2
+    let thinA: f32 = it.step
+    let thinB: f32 = it.oy
+    let stride: i32 = it.stride
+    let tanx: f32 = rr_tanx
+    let tany: f32 = rr_tany
+    let secx: f32 = sqrtf(1.0 + tanx * tanx)
+    let secy: f32 = sqrtf(1.0 + tany * tany)
+    let rh: f32 = sqrtf(rr_rx * rr_rx + rr_rz * rr_rz)
+    let bxr: f32 = rr_rx / rh
+    let bzr: f32 = rr_rz / rh
+    let amb: f32 = (rr_ambr + rr_ambg + rr_ambb) * 0.3333
+    let sunl: f32 = (rr_sunr + rr_sung + rr_sunb) * 0.3333
+    let hasBill: bool = dbill > dfull * 1.3
+    let mut m0: f32 = dfull * 0.85
+    let mut m1: f32 = dfull
+    if hasBill {
+        m0 = dfull * 0.85
+        m1 = dfull * 1.15
+    }
+    let fe0: f32 = dbill * 0.8
+    let mut k: i32 = 0
+    while k < it.n {
+        let o: i32 = k * 9
+        let kk: i32 = k
+        let px: f32 = inst[o] + it.ox
+        let py: f32 = inst[o + 1] - rr_camy
+        let pz: f32 = inst[o + 2] + it.oz
+        let yaw: f32 = inst[o + 3]
+        let ssx: f32 = inst[o + 4]
+        let ssy: f32 = inst[o + 5]
+        let ssz: f32 = inst[o + 6]
+        let tint: u32 = instu[o + 7]
+        let k0: i32 = k
+        k = k + stride
+        let zc: f32 = px * rr_fx + py * rr_fy + pz * rr_fz
+        let sc: f32 = rr_maxf(ssx, rr_maxf(ssy, ssz))
+        let rad: f32 = tpl.radius * sc
+        if zc + rad < rr_near or zc - rad > dmax {
+            continue
+        }
+        let xc: f32 = px * rr_rx + py * rr_ry + pz * rr_rz
+        let yc: f32 = px * rr_ux + py * rr_uy + pz * rr_uz + rad * 0.5
+        if xc - zc * tanx > rad * secx or -xc - zc * tanx > rad * secx {
+            continue
+        }
+        if yc - zc * tany > rad * secy * 1.5 or -yc - zc * tany > rad * secy * 1.5 {
+            continue
+        }
+        let d2: f32 = px * px + py * py + pz * pz
+        let d: f32 = sqrtf(d2)
+        let tr: f32 = rr_cr(tint) * (1.0 / 128.0)
+        let tg: f32 = rr_cg(tint) * (1.0 / 128.0)
+        let tb: f32 = rr_cb(tint) * (1.0 / 128.0)
+        # mesh opacity: 1 inside m0, 0 beyond m1
+        let mut meshA: f32 = 1.0 - rr_smooth01(m0, m1, d)
+        if d >= m1 {
+            meshA = 0.0
+        }
+        if meshA > 0.0 {
+            let lod1: ptr<RrTemplate> = tpl.lod1
+            let mut near: f32 = 1.0
+            if lod1 != null {
+                near = 1.0 - rr_smooth01(tpl.lodNear * 0.85, tpl.lodNear * 1.15, d)
+            }
+            let mut drawn: bool = false
+            if near > 0.0 {
+                let mut fc: i32 = rr_fade_code(meshA * near, false)
+                rr_inst_mesh(th, tpl, px, py, pz, yaw, ssx, ssy, ssz, tr, tg, tb, fc, amb, sunl)
+                drawn = true
+            }
+            if lod1 != null and near < 1.0 {
+                let fc: i32 = rr_fade_code(near, true)
+                rr_inst_mesh(th, lod1, px, py, pz, yaw, ssx, ssy, ssz, tr, tg, tb, rr_fade_merge(fc, meshA), amb, sunl)
+            }
+            if rr_logOn {
+                rr_log((inst as i64) + (k0 as i64) * 36, 0.0, meshA, tpl.billH * ssy * rr_fpy / rr_maxf(zc, 1.0), xc / (rr_maxf(zc, 1.0) * tanx))
+            }
+            # Blob shadow on the ground under the object.
+            if tpl.billW > 0.0 and d2 < 90.0 * 90.0 {
+                let sr: f32 = tpl.billW * 0.5 * ssx
+                let sh: u32 = 120 + 4278190080
+                let gy: f32 = py + 0.18
+                let c0x: f32 = px + rr_lx * -sr * 0.5
+                let c0z: f32 = pz + rr_lz * -sr * 0.5
+                rr_shade_diamond(th, c0x, gy, c0z, sr, sh)
+            }
+        }
+        if hasBill and d > m0 and d < dbill {
+            # impostor opacity: in over the mesh band (inverted pattern), out over the last fifth
+            let mut inA: f32 = rr_smooth01(m0, m1, d)
+            let mut outA: f32 = 1.0 - rr_smooth01(fe0, dbill, d)
+            let mut thin: f32 = 1.0
+            let mut grow: f32 = 1.0
+            if thinB > thinA {
+                let w: f32 = rr_smooth01(thinA, thinB, d)
+                grow = 1.0 + 0.41421356 * w
+                if (kk & 1) == 1 {
+                    thin = 1.0 - w
+                }
+            }
+            if thin <= 0.0 or outA <= 0.0 {
+                continue
+            }
+            let mut wd: f32 = tpl.billW * ssx * grow
+            let mut ht: f32 = tpl.billH * ssy * grow
+            let mut cover: f32 = 1.0
+            let wpx: f32 = wd * rr_fpx / rr_maxf(zc, 1.0)
+            if wpx < 1.6 {
+                let g: f32 = 1.6 / rr_maxf(wpx, 0.05)
+                wd = wd * g
+                ht = ht * g
+                cover = 1.0 / (g * g)
+            }
+            # Give the camera-facing canopy a response to sun direction and sky fill instead of
+            # lighting every tree impostor with the same flat scalar.
+            let faceLight: f32 = rr_maxf(0.0, 0.0 - rr_lx * rr_fx - rr_lz * rr_fz)
+            let topLight: f32 = rr_maxf(0.0, rr_ly)
+            let l: f32 = amb + sunl * (0.20 + 0.45 * faceLight + 0.35 * topLight)
+            let c0: u32 = rr_pack255(rr_cr(tpl.bc0) * tr * l, rr_cg(tpl.bc0) * tg * l, rr_cb(tpl.bc0) * tb * l, 255)
+            let c1: u32 = rr_pack255(rr_cr(tpl.bc1) * tr * l, rr_cg(tpl.bc1) * tg * l, rr_cb(tpl.bc1) * tb * l, 255)
+            let hx: f32 = bxr * wd * 0.5
+            let hz: f32 = bzr * wd * 0.5
+            # bottom-left, bottom-right, apex in world, then to view space
+            let ax: f32 = px - hx
+            let az: f32 = pz - hz
+            let bx: f32 = px + hx
+            let bz: f32 = pz + hz
+            let farA: f32 = outA * thin * cover
+            if d < m1 {
+                # cross-fade band: the impostor takes the pixels the mesh leaves
+                rr_curfade[th * 16] = rr_fade_code(1.0 - inA, true)
+            } else {
+                rr_curfade[th * 16] = rr_fade_code(farA, false)
+            }
+            let wpx2: f32 = wd * rr_fpx / rr_maxf(zc, 1.0)
+            if tpl.bill == 1 and wpx2 >= 4.0 {
+                # a trunk and a crown polygon: eight sides when it is big on screen, four when it is small, for broadleaf trees and shrubs
+                let clo: f32 = tpl.crownLo
+                let crownH: f32 = ht * (1.0 - clo)
+                let cyc: f32 = py + ht * clo + crownH * 0.5
+                let rw: f32 = wd * 0.5 * tpl.crownW
+                let rh2: f32 = crownH * 0.5
+                let cm: u32 = rr_pack255((rr_cr(c0) + rr_cr(c1)) * 0.5, (rr_cg(c0) + rr_cg(c1)) * 0.5, (rr_cb(c0) + rr_cb(c1)) * 0.5, 255)
+                let bark: u32 = rr_pack255(rr_cr(c0) * 0.7 + 30.0, rr_cg(c0) * 0.5 + 18.0, rr_cb(c0) * 0.4 + 10.0, 255)
+                let tw: f32 = wd * 0.03
+                if wpx2 >= 10.0 {
+                    rr_view_tri(th, px - bxr * tw, py, pz - bzr * tw, bark, px + bxr * tw, py, pz + bzr * tw, bark, px, py + ht * clo + crownH * 0.3, pz, bark)
+                }
+                let mut nsd: i32 = 8
+                let mut stp: f32 = 0.7853982
+                if wpx2 < 7.0 {
+                    nsd = 4
+                    stp = 1.5707964
+                }
+                for q in 0 to nsd {
+                    let a0: f32 = (q as f32) * stp
+                    let a1: f32 = ((q + 1) as f32) * stp
+                    let x0: f32 = px + bxr * rw * cosf(a0)
+                    let z0: f32 = pz + bzr * rw * cosf(a0)
+                    let y0: f32 = cyc + rh2 * sinf(a0)
+                    let x1: f32 = px + bxr * rw * cosf(a1)
+                    let z1: f32 = pz + bzr * rw * cosf(a1)
+                    let y1: f32 = cyc + rh2 * sinf(a1)
+                    let k0c: u32 = rr_pack255(rr_cr(cm) + (rr_cr(c1) - rr_cr(cm)) * sinf(a0), rr_cg(cm) + (rr_cg(c1) - rr_cg(cm)) * sinf(a0), rr_cb(cm) + (rr_cb(c1) - rr_cb(cm)) * sinf(a0), 255)
+                    let k1c: u32 = rr_pack255(rr_cr(cm) + (rr_cr(c1) - rr_cr(cm)) * sinf(a1), rr_cg(cm) + (rr_cg(c1) - rr_cg(cm)) * sinf(a1), rr_cb(cm) + (rr_cb(c1) - rr_cb(cm)) * sinf(a1), 255)
+                    rr_view_tri(th, px, cyc, pz, cm, x0, y0, z0, k0c, x1, y1, z1, k1c)
+                }
+            } else {
+                rr_emit_view(th, 0, true,
+                             ax * rr_rx + py * rr_ry + az * rr_rz, ax * rr_ux + py * rr_uy + az * rr_uz, ax * rr_fx + py * rr_fy + az * rr_fz, c0,
+                             bx * rr_rx + py * rr_ry + bz * rr_rz, bx * rr_ux + py * rr_uy + bz * rr_uz, bx * rr_fx + py * rr_fy + bz * rr_fz, c0,
+                             px * rr_rx + (py + ht) * rr_ry + pz * rr_rz, px * rr_ux + (py + ht) * rr_uy + pz * rr_uz,
+                             px * rr_fx + (py + ht) * rr_fy + pz * rr_fz, c1)
+            }
+            rr_curfade[th * 16] = 0
+            if rr_logOn {
+                let mut vis: f32 = farA
+                if d < m1 {
+                    vis = inA
+                }
+                rr_log((inst as i64) + (k0 as i64) * 36, 1.0, vis, ht * rr_fpy / rr_maxf(zc, 1.0), xc / (rr_maxf(zc, 1.0) * tanx))
+            }
+        }
+    }
+}
+
+function rr_shade_diamond(th: i32, cx: f32, cy: f32, cz: f32, r: f32, col: u32) -> void {
+    # two nested octagons: the outer one dims a little and the inner one dims again, so the shadow has a
+    # soft edge. col carries the darkness of the whole shadow in its red byte.
+    let k: f32 = ((col & 255) as f32) * (1.0 / 255.0)
+    let kOuter: u32 = ((rr_minf(1.0, 0.5 + 0.5 * k) * 255.0) as u32) | 4278190080
+    let kInner: u32 = ((rr_minf(1.0, 0.5 + 0.5 * k) * 255.0) as u32) | 4278190080
+    let cxv: f32 = cx * rr_rx + cy * rr_ry + cz * rr_rz
+    let cyv: f32 = cx * rr_ux + cy * rr_uy + cz * rr_uz
+    let czv: f32 = cx * rr_fx + cy * rr_fy + cz * rr_fz
+    for ring in 0 to 2 {
+        let rad: f32 = r * (1.0 - 0.45 * (ring as f32))
+        let c2: u32 = kOuter
+        for q in 0 to 8 {
+            let a0: f32 = (q as f32) * 0.7853982
+            let a1: f32 = ((q + 1) as f32) * 0.7853982
+            let x0: f32 = cx + cosf(a0) * rad
+            let z0: f32 = cz + sinf(a0) * rad
+            let x1: f32 = cx + cosf(a1) * rad
+            let z1: f32 = cz + sinf(a1) * rad
+            rr_emit_view(th, 1, true, cxv, cyv, czv, c2,
+                         x0 * rr_rx + cy * rr_ry + z0 * rr_rz, x0 * rr_ux + cy * rr_uy + z0 * rr_uz, x0 * rr_fx + cy * rr_fy + z0 * rr_fz, c2,
+                         x1 * rr_rx + cy * rr_ry + z1 * rr_rz, x1 * rr_ux + cy * rr_uy + z1 * rr_uz, x1 * rr_fx + cy * rr_fy + z1 * rr_fz, c2)
+        }
+    }
+}
+
+function rr_stage_a(arg: ptr<i8>) -> void {
+    let w: ptr<RrWorker> = arg as ptr<RrWorker>
+    let th: i32 = w.id
+    # Items are taken in order of distance, nearest first, so the nearest records are written
+    # first and a band tends to draw near before far, which saves shading hidden pixels.
+    while true {
+        let q: i32 = flow_atomic_fetch_add_i32(&rr_counter[0], 1, 5)
+        if q >= rr_nitems {
+            break
+        }
+        let it: ptr<RrItem> = &rr_items[rr_order[q]]
+        if it.kind == RR_GRID {
+            rr_do_grid(it, th)
+        } elif it.kind == RR_INST {
+            rr_do_inst(it, th)
+        } else {
+            rr_do_soup(it, th)
+        }
+    }
+}
+
+# Orders the items by their sort value, nearest first, with a counting sort on its log. With
+# the sort off the order is the order of submission.
+function rr_sort_items() -> void {
+    let n: i32 = rr_nitems
+    if !rr_sortOn {
+        for i in 0 to n {
+            rr_order[i] = i
+        }
+        return
+    }
+    let mut count: array<i32, 258> = []
+    let mut bucket: array<i32, 16384> = []
+    for i in 0 to n {
+        let k: f32 = rr_items[i].key
+        let mut b: i32 = (logf(1.0 + k) * 24.0) as i32
+        if b > 255 {
+            b = 255
+        }
+        if b < 0 {
+            b = 0
+        }
+        if i < 16384 {
+            bucket[i] = b
+        }
+        count[b + 1] = count[b + 1] + 1
+    }
+    for b in 0 to 256 {
+        count[b + 1] = count[b + 1] + count[b]
+    }
+    for i in 0 to n {
+        let mut b: i32 = 0
+        if i < 16384 {
+            b = bucket[i]
+        }
+        rr_order[count[b]] = i
+        count[b] = count[b] + 1
+    }
+}
+
+export function rr_set_sort(on: bool) -> void {
+    rr_sortOn = on
+}
+
+# ---- stage B: bands ----------------------------------------------------------------
+
+function rr_clear_band(y0: i32, y1: i32) -> void {
+    let rows: i64 = (y1 - y0) as i64
+    let first: i32 = y0 * rr_w
+    memset(&rr_depth[first] as ptr<void>, 0, rows * (rr_w as i64) * 4)
+    # The class of a pixel is only read by the detail pass, which fades out at 280 m, so the buffer
+    # is cleared once per band. That is cheaper than writing a zero from the triangle loop for every
+    # pixel that is covered by a triangle outside the detail range.
+    if rr_detail_on() {
+        memset(&rr_clsbuf[first] as ptr<void>, 0, rows * (rr_w as i64))
+    }
+}
+
+function rr_detail_on() -> bool {
+    return rr_p[RP_DETAIL] > 0.5 and rr_tab[RT_DETAIL] != null
+}
+
+# Bilinear lookup in a 256 x 256 tileable table. (u, v) are in texels.
+function rr_tex2(tb: ptr<f32>, u: f32, v: f32) -> f32 {
+    let fu: f32 = floorf(u)
+    let fv: f32 = floorf(v)
+    let iu: i32 = (fu as i32) & 255
+    let iv: i32 = (fv as i32) & 255
+    let i1: i32 = (iu + 1) & 255
+    let j1: i32 = (iv + 1) & 255
+    let tu: f32 = u - fu
+    let tv: f32 = v - fv
+    let a: f32 = tb[iv * 256 + iu]
+    let b: f32 = tb[iv * 256 + i1]
+    let c: f32 = tb[j1 * 256 + iu]
+    let d: f32 = tb[j1 * 256 + i1]
+    return a + (b - a) * tu + (c - a) * tv + (a - b - c + d) * tu * tv
+}
+
+# The sky look-up tables hold display colours indexed by the sine of the view elevation, with a
+# square-root spacing so the horizon gets most of the rows, and by the angle between the view's
+# horizontal direction and the light's, also with a square-root spacing so the glow around the
+# light is resolved. e is the sine of the elevation, c the cosine of the horizontal angle.
+function rr_lut(tb: ptr<f32>, e: f32, c: f32, out: ptr<f32>) -> void {
+    let mut ee: f32 = e
+    if ee < 0.0 {
+        ee = 0.0
+    }
+    if ee > 1.0 {
+        ee = 1.0
+    }
+    let mut cc: f32 = c
+    if cc > 1.0 {
+        cc = 1.0
+    }
+    if cc < -1.0 {
+        cc = -1.0
+    }
+    let u: f32 = sqrtf(ee) * ((RR_LUTU - 1) as f32) * 0.99999
+    let v: f32 = sqrtf(acosf(cc) * 0.31830988) * ((RR_LUTV - 1) as f32) * 0.99999
+    let iu: i32 = u as i32
+    let iv: i32 = v as i32
+    let tu: f32 = u - (iu as f32)
+    let tv: f32 = v - (iv as f32)
+    let o00: i32 = (iu * RR_LUTV + iv) * 3
+    let o10: i32 = o00 + RR_LUTV * 3
+    for k in 0 to 3 {
+        let a: f32 = tb[o00 + k]
+        let b: f32 = tb[o00 + 3 + k]
+        let c2: f32 = tb[o10 + k]
+        let d: f32 = tb[o10 + 3 + k]
+        out[k] = a + (b - a) * tv + (c2 - a) * tu + (a - b - c2 + d) * tu * tv
+    }
+}
+
+function rr_cloud_density(x: f32, z: f32) -> f32 {
+    let tb: ptr<f32> = rr_tab[RT_CLOUD]
+    return 0.5 * rr_tex2(tb, x * 0.016, z * 0.016) + 0.32 * rr_tex2(tb, x * 0.047 + 91.0, z * 0.047 - 37.0) + 0.18 * rr_tex2(tb, x * 0.141 - 13.0, z * 0.141 + 55.0)
+}
+
+# Cloud layer seen along the direction (dx, dy, dz): colour in out[0..2], opacity in out[3]. The
+# layer is a plane at height RP_CLOUD_H over a noise table, drifted by the wind. The light on a
+# cloud comes from a second sample taken toward the sun: a cloud that is thinner on the sun side
+# is bright, one that is thicker is dark. Thick interiors are darker than thin edges.
+function rr_cloud(dx: f32, dy: f32, dz: f32, out: ptr<f32>) -> void {
+    out[3] = 0.0
+    let cover: f32 = rr_p[RP_CLOUD_COVER]
+    if rr_tab[RT_CLOUD] == null or cover < 0.02 or dy < 0.012 {
+        return
+    }
+    let t: f32 = rr_p[RP_CLOUD_H] / dy
+    let x: f32 = rr_p[RP_CAMX] + dx * t + rr_p[RP_CLOUD_OX]
+    let z: f32 = rr_p[RP_CAMZ] + dz * t + rr_p[RP_CLOUD_OZ]
+    let c: f32 = rr_cloud_density(x, z)
+    let thr: f32 = 0.78 - 0.9 * cover
+    let soft: f32 = 0.10 + 0.30 * cover
+    let mut a: f32 = rr_smooth01(thr, thr + soft, c)
+    a = a * rr_smooth01(0.012, 0.10, dy)
+    if a <= 0.002 {
+        return
+    }
+    let sh: f32 = rr_maxf(0.05, sqrtf(rr_lx * rr_lx + rr_lz * rr_lz))
+    let cs: f32 = rr_cloud_density(x + rr_lx / sh * 420.0, z + rr_lz / sh * 420.0)
+    let mut lit: f32 = rr_clamp01(0.62 + (c - cs) * 3.2)
+    let dark: f32 = rr_clamp01((c - thr) / (soft + 0.45))
+    lit = lit * (1.0 - 0.5 * dark)
+    for k in 0 to 3 {
+        let ls: f32 = rr_p[RP_CLOUD_SHADE + k]
+        let ll: f32 = rr_p[RP_CLOUD_LIT + k]
+        out[k] = ls + (ll - ls) * lit
+    }
+    out[3] = a
+}
+
+# The direction of the ray through pixel position (xf, yf), unit length, in out[0..2].
+function rr_pix_dir(xf: f32, yf: f32, out: ptr<f32>) -> void {
+    let cx0: f32 = (rr_w as f32) * 0.5
+    let cy0: f32 = (rr_h as f32) * 0.5
+    let vy: f32 = (cy0 - yf) / rr_fpy
+    let vx: f32 = (xf - cx0) / rr_fpx
+    let dx: f32 = rr_fx + vx * rr_rx + vy * rr_ux
+    let dy: f32 = rr_fy + vx * rr_ry + vy * rr_uy
+    let dz: f32 = rr_fz + vx * rr_rz + vy * rr_uz
+    let il: f32 = 1.0 / sqrtf(dx * dx + dy * dy + dz * dz)
+    out[0] = dx * il
+    out[1] = dy * il
+    out[2] = dz * il
+}
+
+# Hash of an integer lattice cell to 0..1.
+function rr_h3(a: i32, b: i32, c: i32, k: i32) -> f32 {
+    let mut h: i32 = a * 374761393 + b * 668265263 + c * 1274126177 + k * 69069
+    h = (h ^ (h >> 13)) * 1103515245
+    h = h ^ (h >> 16)
+    return ((h & 65535) as f32) / 65536.0
+}
+
+# Adds the stars, the disc of the moon and the glow of the sun to the colour (r, g, b) in out for
+# the unit direction d. Called for pixels in the sky only.
+function rr_sky_pixel(d: ptr<f32>, out: ptr<f32>, cloudA: f32) -> void {
+    let dx: f32 = d[0]
+    let dy: f32 = d[1]
+    let dz: f32 = d[2]
+    let clear: f32 = 1.0 - cloudA
+    # stars, in the frame that turns with the night
+    let stars: f32 = rr_p[RP_STARS]
+    if stars > 0.01 and dy > 0.0 {
+        let r0: f32 = rr_p[RP_ROT]
+        let rx: f32 = rr_p[RP_ROT] * dx + rr_p[RP_ROT + 1] * dy + rr_p[RP_ROT + 2] * dz
+        let ry: f32 = rr_p[RP_ROT + 3] * dx + rr_p[RP_ROT + 4] * dy + rr_p[RP_ROT + 5] * dz
+        let rz: f32 = rr_p[RP_ROT + 6] * dx + rr_p[RP_ROT + 7] * dy + rr_p[RP_ROT + 8] * dz
+        let kk: f32 = 150.0
+        let ca: i32 = floorf(rx * kk) as i32
+        let cb: i32 = floorf(ry * kk) as i32
+        let cc: i32 = floorf(rz * kk) as i32
+        let hv: f32 = rr_h3(ca, cb, cc, 7)
+        if hv < 0.0075 {
+            let sx0: f32 = ((ca as f32) + 0.3 + 0.4 * rr_h3(ca, cb, cc, 8)) / kk
+            let sy0: f32 = ((cb as f32) + 0.3 + 0.4 * rr_h3(ca, cb, cc, 9)) / kk
+            let sz0: f32 = ((cc as f32) + 0.3 + 0.4 * rr_h3(ca, cb, cc, 10)) / kk
+            let sl: f32 = 1.0 / sqrtf(sx0 * sx0 + sy0 * sy0 + sz0 * sz0)
+            let ex: f32 = rx - sx0 * sl
+            let ey: f32 = ry - sy0 * sl
+            let ez: f32 = rz - sz0 * sl
+            let dpx: f32 = sqrtf(ex * ex + ey * ey + ez * ez) * rr_fpx
+            let mag: f32 = rr_h3(ca, cb, cc, 11)
+            let br: f32 = (0.30 + 2.2 * mag * mag * mag) * stars * clear * expf(-dpx * dpx * 1.6)
+            let tint: f32 = rr_h3(ca, cb, cc, 12)
+            out[0] = out[0] + br * (0.85 + 0.3 * tint)
+            out[1] = out[1] + br * 0.92
+            out[2] = out[2] + br * (1.15 - 0.3 * tint)
+        }
+    }
+    # moon: a disc with a terminator from the sun's direction in the moon's frame
+    let mx: f32 = rr_p[RP_MOONX]
+    let my: f32 = rr_p[RP_MOONY]
+    let mz: f32 = rr_p[RP_MOONZ]
+    let md: f32 = dx * mx + dy * my + dz * mz
+    if md > 0.99985 and rr_p[RP_MOONK] > 0.001 {
+        let mut e1x: f32 = my * 0.0 - mz * 1.0
+        let mut e1y: f32 = mz * 0.0 - mx * 0.0
+        let mut e1z: f32 = mx * 1.0 - my * 0.0
+        let e1l: f32 = 1.0 / sqrtf(e1x * e1x + e1y * e1y + e1z * e1z + 1.0e-9)
+        e1x = e1x * e1l
+        e1y = e1y * e1l
+        e1z = e1z * e1l
+        let e2x: f32 = my * e1z - mz * e1y
+        let e2y: f32 = mz * e1x - mx * e1z
+        let e2z: f32 = mx * e1y - my * e1x
+        let rad: f32 = 0.0112
+        let u: f32 = (dx * e1x + dy * e1y + dz * e1z) / rad
+        let v: f32 = (dx * e2x + dy * e2y + dz * e2z) / rad
+        let q: f32 = u * u + v * v
+        if q < 1.0 {
+            let w: f32 = sqrtf(1.0 - q)
+            let sx: f32 = rr_lx * e1x + rr_ly * e1y + rr_lz * e1z
+            let sy: f32 = rr_lx * e2x + rr_ly * e2y + rr_lz * e2z
+            let sz: f32 = rr_lx * mx + rr_ly * my + rr_lz * mz
+            let ndl: f32 = u * sx + v * sy + w * sz
+            let mut lit: f32 = rr_smooth01(-0.03, 0.06, ndl)
+            lit = lit * (0.55 + 0.45 * w) + 0.03
+            let mut tone: f32 = 1.0
+            if rr_tab[RT_CLOUD] != null {
+                tone = 0.78 + 0.5 * rr_tex2(rr_tab[RT_CLOUD], u * 9.0 + 120.0, v * 9.0 + 80.0) * rr_tex2(rr_tab[RT_CLOUD], u * 3.0 + 5.0, v * 3.0 + 9.0) * 2.0
+            }
+            let edge: f32 = rr_smooth01(1.0, 0.94, q)
+            let k: f32 = lit * tone * 1.15 * clear * edge
+            out[0] = out[0] * (1.0 - edge * clear) + 0.96 * k
+            out[1] = out[1] * (1.0 - edge * clear) + 0.95 * k
+            out[2] = out[2] * (1.0 - edge * clear) + 0.90 * k
+        }
+    }
+    # sun disc, with a bloom around it
+    let sd: f32 = dx * rr_lx + dy * rr_ly + dz * rr_lz
+    if sd > 0.9998 {
+        let disc: f32 = rr_smooth01(0.99991, 0.99996, sd)
+        let kk2: f32 = disc * clear
+        out[0] = out[0] * (1.0 - kk2) + rr_p[RP_SUNDISC] * kk2
+        out[1] = out[1] * (1.0 - kk2) + rr_p[RP_SUNDISC + 1] * kk2
+        out[2] = out[2] * (1.0 - kk2) + rr_p[RP_SUNDISC + 2] * kk2
+    }
+}
+
+# The sky colour for the view direction through the pixel position (xf, yf), in pixels. out gets the
+# colour (0 to 1) in 0..2, the cosine of the angle to the sun or the moon, whichever is nearer, in 3,
+# the cloud opacity in 4 and the elevation sine in 5. full adds what needs every pixel: the sun
+# disc, the moon and the stars.
+function rr_sky_eval(xf: f32, yf: f32, out: ptr<f32>, full: bool) -> void {
+    if rr_p[RP_SKYDEBUG] > 0.5 {
+        out[0] = rr_p[RP_SKYDEBUG + 1]
+        out[1] = rr_p[RP_SKYDEBUG + 2]
+        out[2] = rr_p[RP_SKYDEBUG + 3]
+        out[3] = -1.0
+        out[4] = 0.0
+        out[5] = 0.5
+        return
+    }
+    let mut dd: array<f32, 3> = []
+    let d: ptr<f32> = dd
+    rr_pix_dir(xf, yf, d)
+    let dx: f32 = d[0]
+    let dy: f32 = d[1]
+    let dz: f32 = d[2]
+    let mut tmp: array<f32, 4> = []
+    let t4: ptr<f32> = tmp
+    # the clear sky from the sun table
+    let sh: f32 = sqrtf(rr_lx * rr_lx + rr_lz * rr_lz) + 1.0e-6
+    let dh: f32 = sqrtf(dx * dx + dz * dz) + 1.0e-6
+    let cs: f32 = (dx * rr_lx + dz * rr_lz) / (sh * dh)
+    let sd: f32 = dx * rr_lx + dy * rr_ly + dz * rr_lz
+    if rr_tab[RT_SUNLUT] != null {
+        rr_lut(rr_tab[RT_SUNLUT], dy, cs, t4)
+        out[0] = t4[0]
+        out[1] = t4[1]
+        out[2] = t4[2]
+    } else {
+        let mut t: f32 = dy
+        if t < 0.0 {
+            t = 0.0
+        }
+        t = sqrtf(sqrtf(t))
+        out[0] = rr_horr + (rr_zenr - rr_horr) * t
+        out[1] = rr_horg + (rr_zeng - rr_horg) * t
+        out[2] = rr_horb + (rr_zenb - rr_horb) * t
+    }
+    let mut sdm: f32 = sd
+    if rr_tab[RT_MOONLUT] != null and rr_p[RP_MOONK] > 0.001 {
+        let mh: f32 = sqrtf(rr_p[RP_MOONX] * rr_p[RP_MOONX] + rr_p[RP_MOONZ] * rr_p[RP_MOONZ]) + 1.0e-6
+        let cm: f32 = (dx * rr_p[RP_MOONX] + dz * rr_p[RP_MOONZ]) / (mh * dh)
+        rr_lut(rr_tab[RT_MOONLUT], dy, cm, t4)
+        out[0] = out[0] + t4[0]
+        out[1] = out[1] + t4[1]
+        out[2] = out[2] + t4[2]
+        let md: f32 = dx * rr_p[RP_MOONX] + dy * rr_p[RP_MOONY] + dz * rr_p[RP_MOONZ]
+        if md > sdm {
+            sdm = md
+        }
+    }
+    # bloom around the sun
+    if sd > 0.0 {
+        let g: f32 = 0.55 / (1.0 + (1.0 - sd) * 2600.0) * rr_glow
+        out[0] = out[0] + g * rr_p[RP_SUNDISC]
+        out[1] = out[1] + g * rr_p[RP_SUNDISC + 1]
+        out[2] = out[2] + g * rr_p[RP_SUNDISC + 2]
+    }
+    # the band of the galaxy
+    if rr_p[RP_MILKY] > 0.01 and dy > 0.0 {
+        let rx: f32 = rr_p[RP_ROT] * dx + rr_p[RP_ROT + 1] * dy + rr_p[RP_ROT + 2] * dz
+        let ry: f32 = rr_p[RP_ROT + 3] * dx + rr_p[RP_ROT + 4] * dy + rr_p[RP_ROT + 5] * dz
+        let rz: f32 = rr_p[RP_ROT + 6] * dx + rr_p[RP_ROT + 7] * dy + rr_p[RP_ROT + 8] * dz
+        let b: f32 = (rx * 0.30 + ry * 0.83 + rz * 0.47) / 0.1
+        let mut band: f32 = expf(-b * b)
+        if rr_tab[RT_CLOUD] != null {
+            band = band * (0.35 + 1.1 * rr_tex2(rr_tab[RT_CLOUD], rx * 55.0 + 17.0, rz * 55.0 + 3.0) * rr_tex2(rr_tab[RT_CLOUD], ry * 30.0, rz * 30.0 + 40.0))
+        }
+        band = band * rr_p[RP_MILKY] * rr_smooth01(0.0, 0.15, dy)
+        out[0] = out[0] + band * 0.17
+        out[1] = out[1] + band * 0.19
+        out[2] = out[2] + band * 0.26
+    }
+    # clouds over the sky
+    rr_cloud(dx, dy, dz, t4)
+    let ca: f32 = t4[3]
+    if ca > 0.0 {
+        out[0] = out[0] + (t4[0] - out[0]) * ca
+        out[1] = out[1] + (t4[1] - out[1]) * ca
+        out[2] = out[2] + (t4[2] - out[2]) * ca
+    }
+    if full {
+        rr_sky_pixel(d, out, ca)
+    }
+    out[3] = sdm
+    out[4] = ca
+    out[5] = dy
+}
+
+# Builds one shared coarse sky grid for a frame when it fits the worker scratch allocation.
+function rr_sky_prepare_grid() -> void {
+    rr_skyPrecomputed = false
+    let mut gs: i32 = (rr_p[RP_SKYGRID] + 0.5) as i32
+    if gs < 2 { gs = 2 }
+    if gs > 8 { gs = 8 }
+    let gcols: i32 = (rr_w - 1) / gs + 2
+    let rows: i32 = (rr_h - 1) / gs + 2
+    if rows * gcols * RR_SKYSTRIDE > RR_SKYROWS * RR_SKYCOLS * RR_SKYSTRIDE { return }
+    let scr: ptr<f32> = &rr_skyScr[0]
+    let px: ptr<f32> = &rr_skyPx[0]
+    for gy in 0 to rows {
+        for gx in 0 to gcols {
+            let o: i32 = (gy * RR_SKYCOLS + gx) * RR_SKYSTRIDE
+            rr_sky_eval(((gx * gs) as f32) + 0.5, ((gy * gs) as f32) + 0.5, px, false)
+            scr[o] = px[0]
+            scr[o + 1] = px[1]
+            scr[o + 2] = px[2]
+            scr[o + 3] = px[3]
+            scr[o + 4] = px[4]
+            scr[o + 5] = px[5]
+        }
+    }
+    rr_skyPrecomputed = true
+}
+
+# Paints the sky into the pixels of rows y0 to y1 that no triangle covered. The smooth part of the
+# sky is evaluated on a grid (2 to 8 pixels) and interpolated. Pixels
+# within about 2.5 degrees of the sun or the moon are evaluated at every pixel, and the stars are
+# added at every pixel at night. th selects the scratch of the thread.
+function rr_sky_rows(y0: i32, y1: i32, th: i32) -> void {
+    let skyT0: f64 = rr_now_ms()
+    let w: i32 = rr_w
+    let mut gs: i32 = (rr_p[RP_SKYGRID] + 0.5) as i32
+    if gs < 2 {
+        gs = 2
+    }
+    if gs > 8 {
+        gs = 8
+    }
+    let inv: f32 = 1.0 / (gs as f32)
+    let gcols: i32 = (w - 1) / gs + 2
+    let gy0: i32 = y0 / gs
+    let gy1: i32 = (y1 - 1) / gs + 1
+    let scr: ptr<f32> = if rr_skyPrecomputed { &rr_skyScr[0] } else { &rr_skyScr[th * RR_SKYROWS * RR_SKYCOLS * RR_SKYSTRIDE] }
+    let px: ptr<f32> = &rr_skyPx[th * 8]
+    let stars: bool = rr_p[RP_STARS] > 0.01
+    let mut dd: array<f32, 3> = []
+    let dp: ptr<f32> = dd
+    if !rr_skyPrecomputed {
+        # A grid point costs a cloud lookup. Most of the image is ground, so mark the points that a
+        # pixel with no triangle on it will interpolate from, and evaluate those alone.
+        let need: ptr<u8> = &rr_skyNeed[th * RR_SKYROWS * RR_SKYCOLS]
+        for gy in gy0 to gy1 + 1 {
+            for gx in 0 to gcols {
+                need[(gy - gy0) * RR_SKYCOLS + gx] = 0
+            }
+        }
+        for y in y0 to y1 {
+            let nrow: i32 = (y / gs - gy0) * RR_SKYCOLS
+            let drow: i32 = y * w
+            let mut cx: i32 = 0
+            while cx * gs < w {
+                if (need[nrow + cx] & 2) == 0 {
+                    let mut xe: i32 = cx * gs + gs
+                    if xe > w {
+                        xe = w
+                    }
+                    let mut sky: bool = false
+                    for x in cx * gs to xe {
+                        if rr_depth[drow + x] <= 0.0 {
+                            sky = true
+                        }
+                    }
+                    if sky {
+                        # bit 1: a sky pixel interpolates from this point. bit 2: this cell holds a sky pixel.
+                        need[nrow + cx] = need[nrow + cx] | 3
+                        need[nrow + cx + 1] = need[nrow + cx + 1] | 1
+                        need[nrow + RR_SKYCOLS + cx] = need[nrow + RR_SKYCOLS + cx] | 1
+                        need[nrow + RR_SKYCOLS + cx + 1] = need[nrow + RR_SKYCOLS + cx + 1] | 1
+                    }
+                }
+                cx = cx + 1
+            }
+        }
+        for gy in gy0 to gy1 + 1 {
+            for gx in 0 to gcols {
+                if need[(gy - gy0) * RR_SKYCOLS + gx] == 0 {
+                    continue
+                }
+                let o: i32 = ((gy - gy0) * RR_SKYCOLS + gx) * RR_SKYSTRIDE
+                rr_sky_eval(((gx * gs) as f32) + 0.5, ((gy * gs) as f32) + 0.5, px, false)
+                scr[o] = px[0]
+                scr[o + 1] = px[1]
+                scr[o + 2] = px[2]
+                scr[o + 3] = px[3]
+                scr[o + 4] = px[4]
+                scr[o + 5] = px[5]
+            }
+        }
+    }
+    for y in y0 to y1 {
+        let row: i32 = y * w
+        let gy: i32 = y / gs
+        let v: f32 = ((y - gy * gs) as f32) * inv
+        let ra: i32 = (if rr_skyPrecomputed { gy } else { gy - gy0 }) * RR_SKYCOLS
+        let rb: i32 = (if rr_skyPrecomputed { gy + 1 } else { gy + 1 - gy0 }) * RR_SKYCOLS
+        let cells: ptr<u8> = &rr_skyNeed[th * RR_SKYROWS * RR_SKYCOLS + (gy - gy0) * RR_SKYCOLS]
+        let mut gx: i32 = 0
+        while gx * gs < w {
+            # a cell with no sky pixel in any of its rows has nothing to paint
+            if !rr_skyPrecomputed and (cells[gx] & 2) == 0 {
+                gx = gx + 1
+                continue
+            }
+            let x0: i32 = gx * gs
+            let mut x1: i32 = x0 + gs
+            if x1 > w {
+                x1 = w
+            }
+            let a: i32 = (ra + gx) * RR_SKYSTRIDE
+            let b: i32 = (ra + gx + 1) * RR_SKYSTRIDE
+            let c: i32 = (rb + gx) * RR_SKYSTRIDE
+            let d: i32 = (rb + gx + 1) * RR_SKYSTRIDE
+            let mut sdm: f32 = scr[a + 3]
+            if scr[b + 3] > sdm {
+                sdm = scr[b + 3]
+            }
+            if scr[c + 3] > sdm {
+                sdm = scr[c + 3]
+            }
+            if scr[d + 3] > sdm {
+                sdm = scr[d + 3]
+            }
+            for x in x0 to x1 {
+                if rr_depth[row + x] > 0.0 {
+                    continue
+                }
+                if sdm > 0.998 {
+                    rr_sky_eval((x as f32) + 0.5, (y as f32) + 0.5, px, true)
+                    rr_color[row + x] = rr_pack(px[0], px[1], px[2])
+                } else {
+                    let u: f32 = ((x - x0) as f32) * inv
+                    let w00: f32 = (1.0 - u) * (1.0 - v)
+                    let w10: f32 = u * (1.0 - v)
+                    let w01: f32 = (1.0 - u) * v
+                    let w11: f32 = u * v
+                    px[0] = scr[a] * w00 + scr[b] * w10 + scr[c] * w01 + scr[d] * w11
+                    px[1] = scr[a + 1] * w00 + scr[b + 1] * w10 + scr[c + 1] * w01 + scr[d + 1] * w11
+                    px[2] = scr[a + 2] * w00 + scr[b + 2] * w10 + scr[c + 2] * w01 + scr[d + 2] * w11
+                    if stars {
+                        let el: f32 = scr[a + 5] * w00 + scr[b + 5] * w10 + scr[c + 5] * w01 + scr[d + 5] * w11
+                        if el > 0.0 {
+                            let ca: f32 = scr[a + 4] * w00 + scr[b + 4] * w10 + scr[c + 4] * w01 + scr[d + 4] * w11
+                            rr_pix_dir((x as f32) + 0.5, (y as f32) + 0.5, dp)
+                            rr_sky_pixel(dp, px, ca)
+                        }
+                    }
+                    rr_color[row + x] = rr_pack(px[0], px[1], px[2])
+                }
+            }
+            gx = gx + 1
+        }
+    }
+    rr_skyTime[th] = rr_skyTime[th] + (rr_now_ms() - skyT0)
+}
+
+# Sky for rows y0 to y1 in pieces of at most 64 rows, the most the scratch holds.
+function rr_sky_band(y0: i32, y1: i32, th: i32) -> void {
+    let mut ys: i32 = y0
+    while ys < y1 {
+        let mut ye: i32 = ys + 64
+        if ye > y1 {
+            ye = y1
+        }
+        rr_sky_rows(ys, ye, th)
+        ys = ye
+    }
+}
+
+# Draws one record into the rows y0..y1 of the image.
+# Ordered 8 x 8 Bayer index of a pixel, 0 to 63.
+function rr_bayer4(x: i32, y: i32) -> i32 {
+    let xr: i32 = (x ^ y) & 3
+    let yy: i32 = y & 3
+    return ((yy & 1) << 3) | ((xr & 1) << 2) | (((yy >> 1) & 1) << 1) | ((xr >> 1) & 1)
+}
+
+# True when the pixel stays under a 4x4 screen-door fade (inverted: stays above it).
+function rr_dither_keep(x: i32, y: i32, thr: i32, inv: bool) -> bool {
+    let b: i32 = rr_bayer4(x, y)
+    if inv {
+        return b >= thr
+    }
+    return b < thr
+}
+
+# Bilinear lookup of the four packed channels of the 1024 x 1024 detail table at texel coordinates (u, v).
+function rr_tex_bil(tb: ptr<u32>, u: f32, v: f32) -> u32 {
+    let fu: f32 = floorf(u)
+    let fv: f32 = floorf(v)
+    let iu: i32 = (fu as i32) & 1023
+    let iv: i32 = (fv as i32) & 1023
+    let i1: i32 = (iu + 1) & 1023
+    let j1: i32 = (iv + 1) & 1023
+    let tu: f32 = u - fu
+    let tv: f32 = v - fv
+    let a: u32 = tb[iv * 1024 + iu]
+    let b: u32 = tb[iv * 1024 + i1]
+    let c: u32 = tb[j1 * 1024 + iu]
+    let d: u32 = tb[j1 * 1024 + i1]
+    let w00: f32 = (1.0 - tu) * (1.0 - tv)
+    let w10: f32 = tu * (1.0 - tv)
+    let w01: f32 = (1.0 - tu) * tv
+    let w11: f32 = tu * tv
+    let mut out: u32 = 0
+    for k in 0 to 4 {
+        let sh: u32 = (k * 8) as u32
+        let m: f32 = (((a >> sh) & 255) as f32) * w00 + (((b >> sh) & 255) as f32) * w10 + (((c >> sh) & 255) as f32) * w01 + (((d >> sh) & 255) as f32) * w11
+        out = out | (((m + 0.5) as u32) << sh)
+    }
+    return out
+}
+
+# Per-pixel detail. cls is the class of the triangle, (wx, wy, wz) the world position of the pixel
+# and z its depth. The result is a multiplier for each colour channel, written to out. The detail
+# comes from the table RT_DETAIL, 1024 x 1024 words of four channels: smooth noise, white noise, the
+# distance to the edge of a cellular pattern (cracks) and ridged noise. Three scales are read, a
+# fine one (texel 2 cm), a middle one (33 cm) and a coarse one (2.9 m). The amplitude of each fades
+# out when its texel is smaller than a pixel, so the far ground has no shimmer and no cost.
+function rr_detail(cls: i32, wx: f32, wy: f32, wz: f32, z: f32, out: ptr<f32>) -> void {
+    out[0] = 1.0
+    out[1] = 1.0
+    out[2] = 1.0
+    let tb: ptr<u32> = rr_tab[RT_DETAIL] as ptr<u32>
+    let fp: f32 = z / rr_fpy
+    let lvl: f32 = rr_p[RP_DETAIL]
+    let fA: f32 = rr_clamp01((0.06 - fp) * 28.6) * rr_clamp01(lvl - 1.0)
+    let fB: f32 = rr_clamp01((0.34 - fp) * 4.55)
+    let fC: f32 = rr_clamp01((1.4 - fp) * 1.11)
+    let mut tA: u32 = 0
+    if fA > 0.0 {
+        if z < 5.0 {
+            # near the camera a finer table scale, with bilinear reads so the grain is not square
+            tA = rr_tex_bil(tb, wx * 114.0, wz * 114.0)
+        } else {
+            tA = tb[(((wz * 50.0) as i32) & 1023) * 1024 + (((wx * 50.0) as i32) & 1023)]
+        }
+    }
+    let mut tB: u32 = 2155905152
+    if fB > 0.0 {
+        if z < 12.0 {
+            tB = rr_tex_bil(tb, wx * 6.2 + 14.0, wz * 6.2 + 38.0)
+        } else {
+            tB = tb[(((wz * 6.2 + 38.0) as i32) & 1023) * 1024 + (((wx * 6.2 + 14.0) as i32) & 1023)]
+        }
+    }
+    let tC: u32 = tb[(((wz * 0.68 + 202.0) as i32) & 1023) * 1024 + (((wx * 0.68 + 106.0) as i32) & 1023)]
+    let k: f32 = 1.0 / 255.0
+    let nA: f32 = ((tA & 255) as f32) * k
+    let gA: f32 = (((tA >> 8) & 255) as f32) * k
+    let cA: f32 = (((tA >> 16) & 255) as f32) * k
+    let nB: f32 = ((tB & 255) as f32) * k
+    let gB: f32 = (((tB >> 8) & 255) as f32) * k
+    let cB: f32 = (((tB >> 16) & 255) as f32) * k
+    let rB: f32 = (((tB >> 24) & 255) as f32) * k
+    let nC: f32 = ((tC & 255) as f32) * k
+    let rC: f32 = (((tC >> 24) & 255) as f32) * k
+    let mut lum: f32 = 1.0
+    if cls == 1 {
+        # grass: blades and clumps, patches of dry grass, a drift from green to yellow
+        lum = 1.0 + 0.34 * (gA - 0.5) * fA + 0.55 * (nB - 0.5) * fB + 0.32 * (nC - 0.5) * fC + 0.22 * (rB - 0.5) * fB
+        let dry: f32 = rr_clamp01((nC - 0.55) * 3.3) * fC
+        out[0] = lum * (1.0 + 0.30 * dry + 0.10 * (nB - 0.5) * fB)
+        out[1] = lum * (1.0 - 0.04 * dry)
+        out[2] = lum * (1.0 - 0.30 * dry)
+        return
+    }
+    if cls == 5 {
+        # rock: strata from the world height, cracks, grain. The strata follow world y, so a cliff
+        # shows layers whichever way it faces.
+        let band: f32 = sinf(wy * 2.9 + (nC - 0.5) * 9.0) * 0.5 + sinf(wy * 9.7 + (gB - 0.5) * 7.0) * 0.28 + sinf(wy * 0.7 + nC * 6.0) * 0.3
+        let mut sideB: u32 = 0
+        if z < 14.0 {
+            sideB = rr_tex_bil(tb, wx * 3.4 + wz * 3.4, wy * 4.8 + 10.0)
+        } else {
+            sideB = tb[(((wy * 4.8 + 10.0) as i32) & 1023) * 1024 + (((wx * 3.4 + wz * 3.4) as i32) & 1023)]
+        }
+        let sB: f32 = ((sideB & 255) as f32) * k
+        let crack: f32 = rr_clamp01(1.0 - (((sideB >> 16) & 255) as f32) * k * 10.0)
+        lum = 1.0 + 0.17 * band * fB + 0.30 * (sB - 0.5) * fB + 0.30 * (gA - 0.5) * fA + 0.20 * (nC - 0.5) * fC - 0.38 * crack * fB
+        out[0] = lum * (1.0 + 0.05 * band * fC)
+        out[1] = lum
+        out[2] = lum * (1.0 - 0.05 * band * fC)
+        return
+    }
+    if cls == 6 {
+        # snow: wind-blown ripples along the wind, a faint blue in the troughs, sparkle
+        let ua: f32 = wx * 1.8 + wz * 0.9
+        let va: f32 = wz * 5.2 - wx * 2.4
+        let rp: u32 = tb[(((va + 31.0) as i32) & 1023) * 1024 + (((ua + 9.0) as i32) & 1023)]
+        let rv: f32 = (((rp >> 24) & 255) as f32) * k
+        lum = 1.0 + 0.07 * (rv - 0.5) * fB + 0.05 * (nC - 0.5) * fC + 0.10 * (gA - 0.5) * fA
+        let mut sp: f32 = 0.0
+        if gA > 0.97 {
+            sp = 0.18 * fA
+        }
+        out[0] = lum + sp - 0.02 * (0.5 - rv) * fB
+        out[1] = lum + sp
+        out[2] = lum + sp + 0.035 * (0.5 - rv) * fB
+        return
+    }
+    if cls == 7 {
+        # asphalt: aggregate, hairline cracks, patches
+        let crack: f32 = rr_clamp01(1.0 - cB * 20.0) * rr_clamp01((nC - 0.50) * 8.3)
+        lum = 1.0 + 0.24 * (gA - 0.5) * fA + 0.12 * (nA - 0.5) * fA + 0.10 * (nB - 0.5) * fB + 0.12 * (nC - 0.5) * fC - 0.45 * crack * fB
+        out[0] = lum
+        out[1] = lum
+        out[2] = lum * 1.01
+        return
+    }
+    if cls == 2 {
+        # sand: ripples and grain
+        let rip: f32 = sinf((wx * 0.8 + wz * 0.5) * 7.0 + nB * 6.0) * 0.5
+        lum = 1.0 + 0.05 * rip * fB + 0.16 * (gA - 0.5) * fA + 0.10 * (nC - 0.5) * fC
+        out[0] = lum
+        out[1] = lum
+        out[2] = lum
+        return
+    }
+    # dirt and gravel: pebbles and clods
+    let peb: f32 = (gA - 0.5) * 0.45 * fA + (cB - 0.4) * 0.14 * fB
+    lum = 1.0 + peb + 0.30 * (nB - 0.5) * fB + 0.20 * (nC - 0.5) * fC
+    out[0] = lum * (1.0 + 0.05 * (rB - 0.5))
+    out[1] = lum
+    out[2] = lum * (1.0 - 0.06 * (rB - 0.5))
+}
+
+# Water. The colour (r, g, b in 0..255) of a water pixel: the body colour of the vertices (which carries
+# the depth), a Fresnel mix with the sky in the mirror direction, a sun glint, and small ripples that
+# drift with the animation time. (ddx, ddy, ddz) is the unnormalised view direction of the pixel.
+# The mirror image is the sky table, so clouds and the sun disc do not show in it.
+function rr_water(ddx: f32, ddy: f32, ddz: f32, wx: f32, wz: f32, r: f32, g: f32, b: f32, out: ptr<f32>, far: bool) -> void {
+    let il: f32 = 1.0 / sqrtf(ddx * ddx + ddy * ddy + ddz * ddz)
+    if far {
+        # beyond about 3 km the ripples are smaller than a pixel: the body colour and the horizon in the mirror
+        let mut c0: f32 = -ddy * il
+        if c0 < 0.02 {
+            c0 = 0.02
+        }
+        let o0: f32 = 1.0 - c0
+        let mut f0: f32 = 0.02 + 0.98 * o0 * o0 * o0 * o0 * o0
+        if f0 > 0.82 {
+            f0 = 0.82
+        }
+        out[0] = r * (1.0 - f0) + rr_horr * 255.0 * f0
+        out[1] = g * (1.0 - f0) + rr_horg * 255.0 * f0
+        out[2] = b * (1.0 - f0) + rr_horb * 255.0 * f0
+        return
+    }
+    let dx: f32 = ddx * il
+    let dy: f32 = ddy * il
+    let dz: f32 = ddz * il
+    let tb: ptr<u32> = rr_tab[RT_DETAIL] as ptr<u32>
+    let tm: f32 = rr_p[RP_TIME]
+    let u1: i32 = ((wx * 3.8 + tm * 1.1) as i32) & 1023
+    let v1: i32 = ((wz * 3.8 + 62.0) as i32) & 1023
+    let u2: i32 = ((wx * 2.6 + 114.0) as i32) & 1023
+    let v2: i32 = ((wz * 3.4 - tm * 0.8) as i32) & 1023
+    let n1: f32 = ((tb[v1 * 1024 + u1] & 255) as f32) * (1.0 / 255.0)
+    let n2: f32 = ((tb[v2 * 1024 + u2] & 255) as f32) * (1.0 / 255.0)
+    let n3: f32 = (((tb[(((wz * 12.6 + tm * 2.2) as i32) & 1023) * 1024 + (((wx * 12.2 + 6.0) as i32) & 1023)] >> 8) & 255) as f32) * (1.0 / 255.0)
+    # the mirror direction, tilted by the ripples
+    let mut mx: f32 = dx + (n1 - 0.5) * 0.10 + (n3 - 0.5) * 0.03
+    let my: f32 = -dy
+    let mut mz: f32 = dz + (n2 - 0.5) * 0.10 + (n3 - 0.5) * 0.03
+    let ml: f32 = 1.0 / sqrtf(mx * mx + my * my + mz * mz)
+    mx = mx * ml
+    mz = mz * ml
+    let mut cs: f32 = -dy
+    if cs < 0.02 {
+        cs = 0.02
+    }
+    let om: f32 = 1.0 - cs
+    let mut fr: f32 = 0.02 + 0.98 * om * om * om * om * om
+    if fr > 0.82 {
+        fr = 0.82
+    }
+    let mut sky: array<f32, 3> = [rr_horr, rr_horg, rr_horb]
+    if rr_tab[RT_SUNLUT] != null {
+        let sh: f32 = sqrtf(rr_lx * rr_lx + rr_lz * rr_lz) + 1.0e-6
+        let mh: f32 = sqrtf(mx * mx + mz * mz) + 1.0e-6
+        let cc: f32 = (mx * rr_lx + mz * rr_lz) / (sh * mh)
+        rr_lut(rr_tab[RT_SUNLUT], my * ml, cc, sky)
+        sky[0] = sky[0] * 255.0
+        sky[1] = sky[1] * 255.0
+        sky[2] = sky[2] * 255.0
+    } else {
+        sky[0] = rr_horr * 255.0
+        sky[1] = rr_horg * 255.0
+        sky[2] = rr_horb * 255.0
+    }
+    let mut glint: f32 = 0.0
+    let sd: f32 = mx * rr_lx + my * ml * rr_ly + mz * rr_lz
+    if sd > 0.9 {
+        let s2: f32 = sd * sd
+        let s4: f32 = s2 * s2
+        let s8: f32 = s4 * s4
+        let s16: f32 = s8 * s8
+        let s32: f32 = s16 * s16
+        glint = s32 * s32 * s16 * (1.0 - 0.5 * rr_p[RP_CLOUD_COVER]) * 255.0 * 0.9
+    }
+    let rip: f32 = 1.0 + (n1 - 0.5) * 0.12 + (n3 - 0.5) * 0.06
+    out[0] = r * rip * (1.0 - fr) + sky[0] * fr + glint * rr_p[RP_SUNDISC]
+    out[1] = g * rip * (1.0 - fr) + sky[1] * fr + glint * rr_p[RP_SUNDISC + 1]
+    out[2] = b * rip * (1.0 - fr) + sky[2] * fr + glint * rr_p[RP_SUNDISC + 2]
+}
+
+function rr_band_tri(rec: ptr<f32>, o: i32, y0: i32, y1: i32) -> void {
+    let w: i32 = rr_w
+    let recu: ptr<u32> = rec as ptr<u32>
+    let xa: f32 = rec[o]
+    let ya: f32 = rec[o + 1]
+    let xb: f32 = rec[o + 4]
+    let yb: f32 = rec[o + 5]
+    let xc: f32 = rec[o + 8]
+    let yc: f32 = rec[o + 9]
+    let area: f32 = (xb - xa) * (yc - ya) - (yb - ya) * (xc - xa)
+    if area <= 0.0 {
+        return
+    }
+    let inv: f32 = 1.0 / area
+    # Edge functions E = A x + B y + C, positive inside. ab, bc, ca.
+    let a0: f32 = ya - yb
+    let b0: f32 = xb - xa
+    let a1: f32 = yb - yc
+    let b1: f32 = xc - xb
+    let a2: f32 = yc - ya
+    let b2: f32 = xa - xc
+    let c0: f32 = -(a0 * xa + b0 * ya)
+    let c1: f32 = -(a1 * xb + b1 * yb)
+    let c2: f32 = -(a2 * xc + b2 * yc)
+    # Attribute planes. Weight of a is E_bc / area, of b is E_ca / area, of c is E_ab / area.
+    let ia: f32 = rec[o + 2]
+    let ib: f32 = rec[o + 6]
+    let ic: f32 = rec[o + 10]
+    let ca: u32 = recu[o + 3]
+    let cb: u32 = recu[o + 7]
+    let cc: u32 = recu[o + 11]
+    let ra: f32 = (ca & 255) as f32
+    let ga: f32 = ((ca >> 8) & 255) as f32
+    let ba: f32 = ((ca >> 16) & 255) as f32
+    let rb: f32 = (cb & 255) as f32
+    let gb: f32 = ((cb >> 8) & 255) as f32
+    let bb: f32 = ((cb >> 16) & 255) as f32
+    let rc: f32 = (cc & 255) as f32
+    let gc: f32 = ((cc >> 8) & 255) as f32
+    let bc: f32 = ((cc >> 16) & 255) as f32
+    let diwx: f32 = (a1 * ia + a2 * ib + a0 * ic) * inv
+    let diwy: f32 = (b1 * ia + b2 * ib + b0 * ic) * inv
+    let drx: f32 = (a1 * ra + a2 * rb + a0 * rc) * inv
+    let dry: f32 = (b1 * ra + b2 * rb + b0 * rc) * inv
+    let dgx: f32 = (a1 * ga + a2 * gb + a0 * gc) * inv
+    let dgy: f32 = (b1 * ga + b2 * gb + b0 * gc) * inv
+    let dbx: f32 = (a1 * ba + a2 * bb + a0 * bc) * inv
+    let dby: f32 = (b1 * ba + b2 * bb + b0 * bc) * inv
+    let mut ys: i32 = recu[o + 12] as i32
+    let mut ye: i32 = recu[o + 13] as i32
+    if ys < y0 {
+        ys = y0
+    }
+    if ye > y1 - 1 {
+        ye = y1 - 1
+    }
+    let fogscale: f32 = ((RR_FOGN - 1) as f32) / rr_fogmax
+    let fcr: f32 = rr_horr * 255.0
+    let fcg: f32 = rr_horg * 255.0
+    let fcb: f32 = rr_horb * 255.0
+    # screen-door fade: 0 is opaque, otherwise threshold + 1 in the low byte and bit 8 inverts
+    let fadeWord: i32 = (recu[o + 14]) as i32
+    let cls: i32 = (recu[o + 15]) as i32
+    let detOn: bool = cls > 0 and cls < 8 and rr_p[RP_DETAIL] > 0.5 and rr_tab[RT_DETAIL] != null
+    let watOn: bool = cls == 8 and rr_p[RP_DETAIL] > 0.5 and rr_tab[RT_DETAIL] != null
+    let cxd: f32 = (w as f32) * 0.5
+    let cyd: f32 = (rr_h as f32) * 0.5
+    let ifpx: f32 = 1.0 / rr_fpx
+    let ifpy: f32 = 1.0 / rr_fpy
+    let camwx: f32 = rr_p[RP_CAMX]
+    let camwz: f32 = rr_p[RP_CAMZ]
+    let mut dtmp3: array<f32, 4> = []
+    let dscr3: ptr<f32> = dtmp3
+    let dith: bool = fadeWord != 0
+    let dthr: i32 = (fadeWord & 255) - 1
+    let dinv: bool = (fadeWord & 256) != 0
+    # The x where each edge crosses a scanline moves by a constant step per row, so the row loop
+    # needs no division. h holds the edge value of a horizontal edge, which has no crossing.
+    let nb0: f32 = if a0 != 0.0 { -b0 / a0 } else { 0.0 }
+    let nc0: f32 = if a0 != 0.0 { -c0 / a0 } else { 0.0 }
+    let nb1: f32 = if a1 != 0.0 { -b1 / a1 } else { 0.0 }
+    let nc1: f32 = if a1 != 0.0 { -c1 / a1 } else { 0.0 }
+    let nb2: f32 = if a2 != 0.0 { -b2 / a2 } else { 0.0 }
+    let nc2: f32 = if a2 != 0.0 { -c2 / a2 } else { 0.0 }
+    let yfirst: f32 = (ys as f32) + 0.5
+    let mut t0: f32 = nb0 * yfirst + nc0
+    let mut t1: f32 = nb1 * yfirst + nc1
+    let mut t2: f32 = nb2 * yfirst + nc2
+    let mut h0: f32 = b0 * yfirst + c0
+    let mut h1: f32 = b1 * yfirst + c1
+    let mut h2: f32 = b2 * yfirst + c2
+    let mut py: i32 = ys
+    while py <= ye {
+        let yc0: f32 = (py as f32) + 0.5
+        let vyp: f32 = (cyd - yc0) * ifpy
+        let mut lo: f32 = -1.0e9
+        let mut hi: f32 = 1.0e9
+        let mut empty: bool = false
+        # constraint from each edge: A x + B y + C >= 0
+        if a0 > 0.0 {
+            if t0 > lo {
+                lo = t0
+            }
+        } elif a0 < 0.0 {
+            if t0 < hi {
+                hi = t0
+            }
+        } elif h0 < 0.0 {
+            empty = true
+        }
+        if a1 > 0.0 {
+            if t1 > lo {
+                lo = t1
+            }
+        } elif a1 < 0.0 {
+            if t1 < hi {
+                hi = t1
+            }
+        } elif h1 < 0.0 {
+            empty = true
+        }
+        if a2 > 0.0 {
+            if t2 > lo {
+                lo = t2
+            }
+        } elif a2 < 0.0 {
+            if t2 < hi {
+                hi = t2
+            }
+        } elif h2 < 0.0 {
+            empty = true
+        }
+        t0 = t0 + nb0
+        t1 = t1 + nb1
+        t2 = t2 + nb2
+        h0 = h0 + b0
+        h1 = h1 + b1
+        h2 = h2 + b2
+        if !empty {
+            let mut xs: i32 = ceilf(lo - 0.5) as i32
+            let mut xe: i32 = floorf(hi - 0.5) as i32
+            if xs < 0 {
+                xs = 0
+            }
+            if xe > w - 1 {
+                xe = w - 1
+            }
+            if xs <= xe {
+                let dy: f32 = yc0 - ya
+                let dx0: f32 = ((xs as f32) + 0.5) - xa
+                let mut iw: f32 = ia + diwx * dx0 + diwy * dy
+                let mut r: f32 = ra + drx * dx0 + dry * dy
+                let mut g: f32 = ga + dgx * dx0 + dgy * dy
+                let mut b: f32 = ba + dbx * dx0 + dby * dy
+                let row: i32 = py * w
+                let mut px: i32 = xs
+                while px <= xe {
+                    let di: i32 = row + px
+                    if iw > rr_depth[di] and (!dith or rr_dither_keep(px, py, dthr, dinv)) {
+                        rr_depth[di] = iw
+                        let zz: f32 = 1.0 / iw
+                        let mut fi: i32 = (zz * fogscale) as i32
+                        if fi > RR_FOGN - 1 {
+                            fi = RR_FOGN - 1
+                        }
+                        let mut cr: f32 = r
+                        let mut cg: f32 = g
+                        let mut cb: f32 = b
+                        if detOn and zz < 280.0 {
+                            rr_clsbuf[di] = cls as u8
+                        } elif rr_clsStale {
+                            rr_clsbuf[di] = 0
+                        }
+                        if watOn and zz < 60000.0 {
+                            let vxp: f32 = (((px as f32) + 0.5) - cxd) * ifpx
+                            let ddx: f32 = rr_fx + vxp * rr_rx + vyp * rr_ux
+                            let ddy: f32 = rr_fy + vxp * rr_ry + vyp * rr_uy
+                            let ddz: f32 = rr_fz + vxp * rr_rz + vyp * rr_uz
+                            rr_water(ddx, ddy, ddz, camwx + zz * ddx, camwz + zz * ddz, cr, cg, cb, dscr3, zz > 3000.0)
+                            cr = rr_minf(255.0, dscr3[0])
+                            cg = rr_minf(255.0, dscr3[1])
+                            cb = rr_minf(255.0, dscr3[2])
+                        }
+                        let fr: f32 = rr_fog3[fi * 3]
+                        let fg: f32 = rr_fog3[fi * 3 + 1]
+                        let fb: f32 = rr_fog3[fi * 3 + 2]
+                        let ro: f32 = cr + (fcr - cr) * fr
+                        let go: f32 = cg + (fcg - cg) * fg
+                        let bo: f32 = cb + (fcb - cb) * fb
+                        # Interpolated colours stay between the vertex colours, so the values are
+                        # in 0..255 up to rounding. The mask keeps a rounding overshoot in range.
+                        let ri: i32 = (ro as i32) & 255
+                        let gi: i32 = (go as i32) & 255
+                        let bi: i32 = (bo as i32) & 255
+                        rr_color[di] = (ri as u32) | ((gi as u32) << 8) | ((bi as u32) << 16) | 4278190080
+                    }
+                    iw = iw + diwx
+                    r = r + drx
+                    g = g + dgx
+                    b = b + dbx
+                    px = px + 1
+                }
+            }
+        }
+        py = py + 1
+    }
+}
+
+# Shade triangle: multiplies the colour where the triangle is at or in front of the surface.
+function rr_band_shade(rec: ptr<f32>, o: i32, y0: i32, y1: i32) -> void {
+    let w: i32 = rr_w
+    let recu: ptr<u32> = rec as ptr<u32>
+    let xa: f32 = rec[o]
+    let ya: f32 = rec[o + 1]
+    let xb: f32 = rec[o + 4]
+    let yb: f32 = rec[o + 5]
+    let xc: f32 = rec[o + 8]
+    let yc: f32 = rec[o + 9]
+    let area: f32 = (xb - xa) * (yc - ya) - (yb - ya) * (xc - xa)
+    if area <= 0.0 {
+        return
+    }
+    let inv: f32 = 1.0 / area
+    let a0: f32 = ya - yb
+    let b0: f32 = xb - xa
+    let a1: f32 = yb - yc
+    let b1: f32 = xc - xb
+    let a2: f32 = yc - ya
+    let b2: f32 = xa - xc
+    let ia: f32 = rec[o + 2]
+    let ib: f32 = rec[o + 6]
+    let ic: f32 = rec[o + 10]
+    let k: f32 = ((recu[o + 3] & 255) as f32) * (1.0 / 255.0)
+    let addMode: bool = (recu[o + 14] as i32) == 2
+    let ca3: u32 = recu[o + 3]
+    let cb3: u32 = recu[o + 7]
+    let cc3: u32 = recu[o + 11]
+    # Skip transparent triangles that lie entirely beyond the detail range: their per-pixel material
+    # is sub-pixel there, so the base colour (already fogged) is sufficient and the bounding-box
+    # loop can be avoided.
+    let maxIw: f32 = rr_maxf(ia, rr_maxf(ib, ic))
+    if maxIw < 0.0083333 {
+        return
+    }
+    let mut ys: i32 = recu[o + 12] as i32
+    let mut ye: i32 = recu[o + 13] as i32
+    if ys < y0 {
+        ys = y0
+    }
+    if ye > y1 - 1 {
+        ye = y1 - 1
+    }
+    # Triangle x bounds stay constant across scanlines. Compute them once.
+    let mnx: f32 = rr_minf(xa, rr_minf(xb, xc))
+    let mxx: f32 = rr_maxf(xa, rr_maxf(xb, xc))
+    let mut xs: i32 = (ceilf(mnx - 0.5)) as i32
+    let mut xe: i32 = (floorf(mxx - 0.5)) as i32
+    if xs < 0 { xs = 0 }
+    if xe > w - 1 { xe = w - 1 }
+    let mut py: i32 = ys
+    while py <= ye and xs <= xe {
+        let yc0: f32 = (py as f32) + 0.5
+        let mut px: i32 = xs
+        let xc0: f32 = (xs as f32) + 0.5
+        let mut e0: f32 = a0 * xc0 + b0 * yc0 - (a0 * xa + b0 * ya)
+        let mut e1: f32 = a1 * xc0 + b1 * yc0 - (a1 * xb + b1 * yb)
+        let mut e2: f32 = a2 * xc0 + b2 * yc0 - (a2 * xc + b2 * yc)
+        while px <= xe {
+            if e0 >= 0.0 and e1 >= 0.0 and e2 >= 0.0 {
+                let iw: f32 = (e1 * ia + e2 * ib + e0 * ic) * inv
+                let di: i32 = py * w + px
+                if iw >= rr_depth[di] * 0.995 and addMode {
+                    let c: u32 = rr_color[di]
+                    let wa: f32 = e1 * inv
+                    let wb: f32 = e2 * inv
+                    let wc: f32 = e0 * inv
+                    let ar: f32 = (rr_cr(ca3) * wa + rr_cr(cb3) * wb + rr_cr(cc3) * wc) + ((c & 255) as f32)
+                    let ag: f32 = (rr_cg(ca3) * wa + rr_cg(cb3) * wb + rr_cg(cc3) * wc) + (((c >> 8) & 255) as f32)
+                    let ab: f32 = (rr_cb(ca3) * wa + rr_cb(cb3) * wb + rr_cb(cc3) * wc) + (((c >> 16) & 255) as f32)
+                    rr_color[di] = rr_pack255(ar, ag, ab, 255)
+                } elif iw >= rr_depth[di] * 0.995 {
+                    let c: u32 = rr_color[di]
+                    let r: u32 = (((c & 255) as f32) * k) as u32
+                    let g: u32 = ((((c >> 8) & 255) as f32) * k) as u32
+                    let b: u32 = ((((c >> 16) & 255) as f32) * k) as u32
+                    rr_color[di] = r | (g << 8) | (b << 16) | 4278190080
+                }
+            }
+            e0 = e0 + a0
+            e1 = e1 + a1
+            e2 = e2 + a2
+            px = px + 1
+        }
+        py = py + 1
+    }
+}
+
+# The ground detail, applied once per visible pixel after the triangles of a band are drawn. The triangle
+# loop stores the class of each pixel it writes in rr_clsbuf, and this pass reads the depth and the class,
+# works out the world position and multiplies the colour. Doing it here and not in the triangle loop means a
+# pixel that is overdrawn by a nearer triangle is not shaded twice. The colour already has the fog in it, so the
+# multiplier acts on the part that is not fog: c * (1 + (m - 1) (1 - f)). The detail ends at 280 m and fades
+# over the last 80 m. The coarse scale of the colour is in the vertices, and beyond that distance one texel of
+# the middle scale is smaller than a pixel.
+function rr_detail_pass(y0: i32, y1: i32) -> void {
+    if rr_metalDetailFrame {
+        return
+    }
+    if rr_p[RP_DETAIL] < 0.5 or rr_tab[RT_DETAIL] == null {
+        return
+    }
+    let w: i32 = rr_w
+    let cxd: f32 = (w as f32) * 0.5
+    let cyd: f32 = (rr_h as f32) * 0.5
+    let ifpx: f32 = 1.0 / rr_fpx
+    let ifpy: f32 = 1.0 / rr_fpy
+    let camwx: f32 = rr_p[RP_CAMX]
+    let camwz: f32 = rr_p[RP_CAMZ]
+    let fogscale: f32 = ((RR_FOGN - 1) as f32) / rr_fogmax
+    let mut dtmp: array<f32, 4> = []
+    let dscr: ptr<f32> = dtmp
+    for y in y0 to y1 {
+        let vyp: f32 = (cyd - ((y as f32) + 0.5)) * ifpy
+        let ox: f32 = rr_fx + vyp * rr_ux
+        let oy: f32 = rr_fy + vyp * rr_uy
+        let oz: f32 = rr_fz + vyp * rr_uz
+        let row: i32 = y * w
+        for x in 0 to w {
+            let di: i32 = row + x
+            let cls: i32 = rr_clsbuf[di] as i32
+            if cls == 0 or cls == 8 {
+                continue
+            }
+            let iw: f32 = rr_depth[di]
+            if iw <= 0.0 {
+                continue
+            }
+            let zz: f32 = 1.0 / iw
+            let vxp: f32 = (((x as f32) + 0.5) - cxd) * ifpx
+            let ddx: f32 = ox + vxp * rr_rx
+            let ddy: f32 = oy + vxp * rr_ry
+            let ddz: f32 = oz + vxp * rr_rz
+            rr_detail(cls, camwx + zz * ddx, rr_camy + zz * ddy, camwz + zz * ddz, zz, dscr)
+            let mut fi: i32 = (zz * fogscale) as i32
+            if fi > RR_FOGN - 1 {
+                fi = RR_FOGN - 1
+            }
+            let mut k: f32 = 1.0 - rr_fog[fi]
+            if zz > 200.0 {
+                k = k * (280.0 - zz) * 0.0125
+            }
+            let c: u32 = rr_color[di]
+            let r: f32 = ((c & 255) as f32) * (1.0 + (dscr[0] - 1.0) * k)
+            let g: f32 = (((c >> 8) & 255) as f32) * (1.0 + (dscr[1] - 1.0) * k)
+            let b: f32 = (((c >> 16) & 255) as f32) * (1.0 + (dscr[2] - 1.0) * k)
+            rr_color[di] = rr_pack255(r, g, b, 255)
+        }
+    }
+}
+
+# Scatter pass: each thread lists its own records into the per-band index.
+function rr_stage_a3(arg: ptr<i8>) -> void {
+    let w: ptr<RrWorker> = arg as ptr<RrWorker>
+    let t: i32 = w.id
+    let buf: ptr<f32> = &rr_recs[t * rr_cap * RR_REC]
+    let bi: ptr<i32> = buf as ptr<i32>
+    let n: i32 = rr_cnt[t * 16]
+    let bh: i32 = rr_bandh
+    for k in 0 to n {
+        let o: i32 = k * RR_REC
+        let b1: i32 = bi[o + 13] / bh
+        let mut b: i32 = bi[o + 12] / bh
+        while b <= b1 {
+            let q: i32 = rr_boff[t * RR_NBMAX + b]
+            rr_bidx[q] = t * rr_cap + k
+            rr_boff[t * RR_NBMAX + b] = q + 1
+            b = b + 1
+        }
+    }
+}
+
+# Lists transparent records by band while keeping each worker's original submission order.
+function rr_stage_ov_a3(arg: ptr<i8>) -> void {
+    let t: i32 = (arg as ptr<RrWorker>).id
+    let buf: ptr<f32> = &rr_ovs[t * RR_OVCAP * RR_REC]
+    let bi: ptr<i32> = buf as ptr<i32>
+    let n: i32 = rr_ovcnt[t * 16]
+    let bh: i32 = rr_bandh
+    for k in 0 to n {
+        let o: i32 = k * RR_REC
+        let b1: i32 = bi[o + 13] / bh
+        let mut b: i32 = bi[o + 12] / bh
+        while b <= b1 {
+            let q: i32 = rr_ovboff[t * RR_NBMAX + b]
+            rr_ovbidx[q] = t * RR_OVCAP + k
+            rr_ovboff[t * RR_NBMAX + b] = q + 1
+            b = b + 1
+        }
+    }
+}
+
+function rr_stage_b(arg: ptr<i8>) -> void {
+    let worker: i32 = (arg as ptr<RrWorker>).id
+    let bandh: i32 = rr_bandh
+    let nb: i32 = (rr_h + bandh - 1) / bandh
+    while true {
+        let b: i32 = flow_atomic_fetch_add_i32(&rr_counter[1], 1, 5)
+        if b >= nb {
+            break
+        }
+        let y0: i32 = b * bandh
+        let mut y1: i32 = y0 + bandh
+        if y1 > rr_h {
+            y1 = rr_h
+        }
+        if !rr_metalFrame { rr_clear_band(y0, y1) }
+        if rr_metalFrame {
+            # Water retains its existing material shader until that pass moves to Metal.
+            let waterStart: f64 = rr_now_ms()
+            for q in 0 to rr_waterN {
+                let id: i32 = rr_waterIds[q]
+                let t: i32 = id / rr_cap
+                let k: i32 = id - t * rr_cap
+                let buf: ptr<f32> = &rr_recs[t * rr_cap * RR_REC]
+                let bi: ptr<i32> = buf as ptr<i32>
+                let o: i32 = k * RR_REC
+                if bi[o + 13] >= y0 and bi[o + 12] < y1 {
+                    rr_band_tri(buf, o, y0, y1)
+                }
+            }
+            rr_waterTime[worker] = rr_waterTime[worker] + (rr_now_ms() - waterStart)
+        } elif rr_binned {
+            for q in rr_bstart[b] to rr_bstart[b + 1] {
+                let id: i32 = rr_bidx[q]
+                let t: i32 = id / rr_cap
+                let k: i32 = id - t * rr_cap
+                let buf: ptr<f32> = &rr_recs[t * rr_cap * RR_REC]
+                let bi: ptr<i32> = buf as ptr<i32>
+                let o: i32 = k * RR_REC
+                rr_band_tri(buf, o, y0, y1)
+            }
+        } else {
+            for t in 0 to rr_nth {
+                let buf: ptr<f32> = &rr_recs[t * rr_cap * RR_REC]
+                let bi: ptr<i32> = buf as ptr<i32>
+                let n: i32 = rr_cnt[t * 16]
+                for k in 0 to n {
+                    let o: i32 = k * RR_REC
+                    if bi[o + 13] >= y0 and bi[o + 12] < y1 {
+                        rr_band_tri(buf, o, y0, y1)
+                    }
+                }
+            }
+        }
+        if rr_bandDetail[b] != 0 {
+            rr_detail_pass(y0, y1)
+        }
+        if rr_ovbinned {
+            for q in rr_ovbstart[b] to rr_ovbstart[b + 1] {
+                let id: i32 = rr_ovbidx[q]
+                let t: i32 = id / RR_OVCAP
+                let k: i32 = id - t * RR_OVCAP
+                let buf: ptr<f32> = &rr_ovs[t * RR_OVCAP * RR_REC]
+                rr_band_shade(buf, k * RR_REC, y0, y1)
+            }
+        } else {
+            for t in 0 to rr_nth {
+                let buf: ptr<f32> = &rr_ovs[t * RR_OVCAP * RR_REC]
+                let bi: ptr<i32> = buf as ptr<i32>
+                let n: i32 = rr_ovcnt[t * 16]
+                for k in 0 to n {
+                    let o: i32 = k * RR_REC
+                    if bi[o + 13] >= y0 and bi[o + 12] < y1 {
+                        rr_band_shade(buf, o, y0, y1)
+                    }
+                }
+            }
+        }
+        rr_sky_band(y0, y1, (arg as ptr<RrWorker>).id)
+    }
+}
+
+function rr_run(f: ptr<i8>) -> void {
+    let nt: i32 = rr_nth
+    if rr_parallel_apply(f, &rr_workers[0] as ptr<i8>, 4, nt) {
+        return
+    }
+    for t in 0 to nt {
+        rr_threads[t] = thread_spawn(f, &rr_workers[t] as ptr<i8>)
+    }
+    for t in 0 to nt {
+        let r: i32 = thread_join(&rr_threads[t])
+    }
+}
+
+# Draws the scene. Returns the number of triangles that reached the band stage.
+export function rr_render() -> i32 {
+    rr_bandh = rr_h / (rr_nth * 4)
+    if rr_bandRows > 0 {
+        rr_bandh = rr_bandRows
+    }
+    if rr_bandh < 8 {
+        rr_bandh = 8
+    }
+    for t in 0 to RR_MAXTH {
+        rr_cnt[t * 16] = 0
+        rr_ovcnt[t * 16] = 0
+        rr_drop[t * 16] = 0
+        rr_waterCounts[t * 16] = 0
+        rr_waterTime[t] = 0.0
+    }
+    rr_counter[0] = 0
+    rr_counter[1] = 0
+    memset(rr_bandDetail as ptr<void>, 0, (RR_NBMAX * 4) as i64)
+    rr_sort_items()
+    rr_nbands = (rr_h + rr_bandh - 1) / rr_bandh
+    if rr_nbands > RR_NBMAX {
+        rr_nbands = RR_NBMAX
+        rr_bandh = (rr_h + RR_NBMAX - 1) / RR_NBMAX
+        rr_nbands = (rr_h + rr_bandh - 1) / rr_bandh
+    }
+    for t in 0 to rr_nth {
+        for b in 0 to rr_nbands {
+            rr_bcnt[t * RR_NBMAX + b] = 0
+        }
+    }
+    let ta: f64 = rr_now_ms()
+    rr_run(rr_stage_a as ptr<i8>)
+    # prefix sums over (band, thread) give each thread its slots in each band's list
+    let mut acc: i32 = 0
+    for b in 0 to rr_nbands {
+        rr_bstart[b] = acc
+        for t in 0 to rr_nth {
+            rr_boff[t * RR_NBMAX + b] = acc
+            acc = acc + rr_bcnt[t * RR_NBMAX + b]
+        }
+    }
+    rr_bstart[rr_nbands] = acc
+    rr_binned = rr_useBins and acc <= rr_bidxCap
+    if rr_binned {
+        rr_run(rr_stage_a3 as ptr<i8>)
+    }
+    rr_ovbinned = false
+    if rr_useBins and rr_ovbcnt != null and rr_ovboff != null and rr_ovbstart != null and rr_ovbidx != null {
+        for t in 0 to rr_nth {
+            for b in 0 to rr_nbands {
+                rr_ovbcnt[t * RR_NBMAX + b] = 0
+            }
+            let buf: ptr<f32> = &rr_ovs[t * RR_OVCAP * RR_REC]
+            let bi: ptr<i32> = buf as ptr<i32>
+            let n: i32 = rr_ovcnt[t * 16]
+            for k in 0 to n {
+                let o: i32 = k * RR_REC
+                let b0: i32 = bi[o + 12] / rr_bandh
+                let b1: i32 = bi[o + 13] / rr_bandh
+                for b in b0 to b1 + 1 {
+                    rr_ovbcnt[t * RR_NBMAX + b] = rr_ovbcnt[t * RR_NBMAX + b] + 1
+                }
+            }
+        }
+        let mut overlayAcc: i32 = 0
+        for b in 0 to rr_nbands {
+            rr_ovbstart[b] = overlayAcc
+            for t in 0 to rr_nth {
+                let q: i32 = t * RR_NBMAX + b
+                rr_ovboff[q] = overlayAcc
+                overlayAcc = overlayAcc + rr_ovbcnt[q]
+            }
+        }
+        rr_ovbstart[rr_nbands] = overlayAcc
+        rr_ovbinned = overlayAcc <= rr_ovbidxCap
+        if rr_ovbinned {
+            rr_run(rr_stage_ov_a3 as ptr<i8>)
+        }
+    }
+    let tb: f64 = rr_now_ms()
+    rr_metalDetailFrame = false
+    rr_metalFrame = rr_metal_draw()
+    rr_clsStale = rr_metalFrame
+    if rr_metalFrame {
+        rr_waterN = 0
+        for t in 0 to rr_nth {
+            let base: i32 = t * rr_cap
+            for k in 0 to rr_waterCounts[t * 16] {
+                rr_waterIds[rr_waterN] = rr_waterIds[base + k]
+                rr_waterN = rr_waterN + 1
+            }
+        }
+    }
+    rr_sky_prepare_grid()
+    for t in 0 to rr_nth {
+        rr_skyTime[t] = 0.0
+    }
+    rr_run(rr_stage_b as ptr<i8>)
+    rr_msSky = 0.0
+    rr_msWater = 0.0
+    for t in 0 to rr_nth {
+        if rr_skyTime[t] > rr_msSky {
+            rr_msSky = rr_skyTime[t]
+        }
+        if rr_waterTime[t] > rr_msWater {
+            rr_msWater = rr_waterTime[t]
+        }
+    }
+    rr_msOverlay = 0.0
+    if rr_overlay != null {
+        let tOverlay: f64 = rr_now_ms()
+        rr_run(rr_overlay)
+        rr_msOverlay = rr_now_ms() - tOverlay
+    }
+    rr_msA = tb - ta
+    rr_msB = rr_now_ms() - tb
+    let mut total: i32 = 0
+    for t in 0 to rr_nth {
+        total = total + rr_cnt[t * 16]
+    }
+    return total
+}
+
+# Wall time in ms of the last frame's transform stage, band stage and resolve stage.
+export function rr_stage_ms(k: i32) -> f64 {
+    if k == 0 {
+        return rr_msA
+    }
+    if k == 1 {
+        return rr_msB
+    }
+    return rr_msC
+}
+
+export function rr_sky_ms() -> f64 {
+    return rr_msSky
+}
+
+export function rr_water_ms() -> f64 {
+    return rr_msWater
+}
+
+export function rr_overlay_ms() -> f64 {
+    return rr_msOverlay
+}
+
+export function rr_metal_detail_used() -> bool {
+    return rr_metalDetailFrame
+}
+
+export function rr_overlay_bin_state() -> i32 {
+    if rr_ovbinned { return 1 }
+    return 0
+}
+
+export function rr_overlay_triangle_count() -> i32 {
+    let mut n: i32 = 0
+    for t in 0 to rr_nth {
+        n = n + rr_ovcnt[t * 16]
+    }
+    return n
+}
+
+export function rr_fxaa_ms() -> f64 {
+    return rr_msFxaa
+}
+
+export function rr_dropped() -> i32 {
+    let mut d: i32 = 0
+    for t in 0 to rr_nth {
+        d = d + rr_drop[t * 16]
+    }
+    return d
+}
+
+# ---- stage C: smoothing and scaling -----------------------------------------------------
+
+function rr_luma(c: u32) -> i32 {
+    let r: i32 = (c & 255) as i32
+    let g: i32 = ((c >> 8) & 255) as i32
+    let b: i32 = ((c >> 16) & 255) as i32
+    return (r * 77 + g * 150 + b * 29) >> 8
+}
+
+function rr_blend_px(a: u32, b: u32, t: f32) -> u32 {
+    let ar: f32 = (a & 255) as f32
+    let ag: f32 = ((a >> 8) & 255) as f32
+    let ab: f32 = ((a >> 16) & 255) as f32
+    let br: f32 = (b & 255) as f32
+    let bg: f32 = ((b >> 8) & 255) as f32
+    let bb: f32 = ((b >> 16) & 255) as f32
+    return rr_pack255(ar + (br - ar) * t, ag + (bg - ag) * t, ab + (bb - ab) * t, 255)
+}
+
+function rr_luma_row(y: i32, dst: ptr<i32>) -> void {
+    let src: ptr<u32> = &rr_color[y * rr_w]
+    for x in 0 to rr_w {
+        let c: u32 = src[x]
+        dst[x] = ((((c & 255) as i32) * 77 + (((c >> 8) & 255) as i32) * 150 + (((c >> 16) & 255) as i32) * 29) >> 8)
+    }
+}
+
+# Edge smoothing on rows y0..y1. The luma of three rows is kept in small buffers, so each pixel's
+# luma is computed once. With direct set the result goes straight to the RGB output, which is
+# the same size as the image, and the scaling stage is skipped.
+function rr_fxaa_rows(y0: i32, y1: i32, th: i32, direct: bool) -> void {
+    let w: i32 = rr_w
+    let h: i32 = rr_h
+    let src: ptr<u32> = rr_color
+    let dst: ptr<u32> = rr_post
+    let out: ptr<u8> = rr_out
+    if rr_fxaa == 0 {
+        if direct {
+            for y in y0 to y1 {
+                let row: i32 = y * w
+                for x in 0 to w {
+                    let c: u32 = src[row + x]
+                    let o: i32 = (row + x) * 3
+                    out[o] = (c & 255) as u8
+                    out[o + 1] = ((c >> 8) & 255) as u8
+                    out[o + 2] = ((c >> 16) & 255) as u8
+                }
+            }
+        } else {
+            for y in y0 to y1 {
+                let row: i32 = y * w
+                for x in 0 to w {
+                    dst[row + x] = src[row + x]
+                }
+            }
+        }
+        return
+    }
+    let base: ptr<i32> = &rr_lscr[th * 3 * rr_maxw]
+    let mut pi: i32 = 0
+    let mut ci: i32 = 1
+    let mut ni: i32 = 2
+    if y0 > 0 {
+        rr_luma_row(y0 - 1, &base[pi * rr_maxw])
+    }
+    rr_luma_row(y0, &base[ci * rr_maxw])
+    for y in y0 to y1 {
+        if y + 1 < h {
+            rr_luma_row(y + 1, &base[ni * rr_maxw])
+        }
+        let lp: ptr<i32> = &base[pi * rr_maxw]
+        let lc: ptr<i32> = &base[ci * rr_maxw]
+        let ln2: ptr<i32> = &base[ni * rr_maxw]
+        for x in 0 to w {
+            let i: i32 = y * w + x
+            let m: u32 = src[i]
+            let mut res: u32 = m
+            if rr_fxaa != 0 and x > 0 and y > 0 and x < w - 1 and y < h - 1 {
+                let lm: i32 = lc[x]
+                let ln: i32 = lp[x]
+                let ls: i32 = ln2[x]
+                let lw: i32 = lc[x - 1]
+                let le: i32 = lc[x + 1]
+                let mut mx: i32 = lm
+                let mut mn: i32 = lm
+                if ln > mx { mx = ln }
+                if ls > mx { mx = ls }
+                if lw > mx { mx = lw }
+                if le > mx { mx = le }
+                if ln < mn { mn = ln }
+                if ls < mn { mn = ls }
+                if lw < mn { mn = lw }
+                if le < mn { mn = le }
+                let range: i32 = mx - mn
+                let mut thr: i32 = mx >> 3
+                if thr < 8 {
+                    thr = 8
+                }
+                if range < thr {
+                    if rr_sharp > 0.0 and range > 0 {
+                        let cn: u32 = src[i - w]
+                        let cs: u32 = src[i + w]
+                        let cw: u32 = src[i - 1]
+                        let ce: u32 = src[i + 1]
+                        let avgr: f32 = (((cn & 255) + (cs & 255) + (cw & 255) + (ce & 255)) as f32) * 0.25
+                        let avgg: f32 = ((((cn >> 8) & 255) + ((cs >> 8) & 255) + ((cw >> 8) & 255) + ((ce >> 8) & 255)) as f32) * 0.25
+                        let avgb: f32 = ((((cn >> 16) & 255) + ((cs >> 16) & 255) + ((cw >> 16) & 255) + ((ce >> 16) & 255)) as f32) * 0.25
+                        let mr: f32 = (m & 255) as f32
+                        let mg: f32 = ((m >> 8) & 255) as f32
+                        let mb: f32 = ((m >> 16) & 255) as f32
+                        res = rr_pack255(mr + rr_sharp * (mr - avgr), mg + rr_sharp * (mg - avgg), mb + rr_sharp * (mb - avgb), 255)
+                    }
+                } else {
+                    let avg: i32 = (ln + ls + lw + le) >> 2
+                    let mut diff: i32 = avg - lm
+                    if diff < 0 {
+                        diff = -diff
+                    }
+                    let mut blend: f32 = (diff as f32) / (range as f32)
+                    if blend > 1.0 {
+                        blend = 1.0
+                    }
+                    let mut vdiff: i32 = ln + ls - 2 * lm
+                    let mut hdiff: i32 = lw + le - 2 * lm
+                    if vdiff < 0 {
+                        vdiff = -vdiff
+                    }
+                    if hdiff < 0 {
+                        hdiff = -hdiff
+                    }
+                    # The edge runs along x when the vertical second difference is larger. Blend
+                    # toward the neighbour across the edge that differs most from the centre.
+                    let mut other: u32 = src[i - w]
+                    if vdiff >= hdiff {
+                        let mut dn: i32 = ln - lm
+                        let mut ds: i32 = ls - lm
+                        if dn < 0 { dn = -dn }
+                        if ds < 0 { ds = -ds }
+                        if ds > dn {
+                            other = src[i + w]
+                        }
+                    } else {
+                        let mut dw: i32 = lw - lm
+                        let mut de: i32 = le - lm
+                        if dw < 0 { dw = -dw }
+                        if de < 0 { de = -de }
+                        if de > dw {
+                            other = src[i + 1]
+                        } else {
+                            other = src[i - 1]
+                        }
+                    }
+                    res = rr_blend_px(m, other, blend * 0.425)
+                }
+            }
+            if direct {
+                let o: i32 = i * 3
+                out[o] = (res & 255) as u8
+                out[o + 1] = ((res >> 8) & 255) as u8
+                out[o + 2] = ((res >> 16) & 255) as u8
+            } else {
+                dst[i] = res
+            }
+        }
+        let t: i32 = pi
+        pi = ci
+        ci = ni
+        ni = t
+    }
+}
+
+function rr_scale_rows(y0: i32, y1: i32) -> void {
+    let w: i32 = rr_w
+    let h: i32 = rr_h
+    let ow: i32 = rr_ow
+    let oh: i32 = rr_oh
+    let src: ptr<u32> = rr_post
+    let out: ptr<u8> = rr_out
+    if ow == w and oh == h {
+        for y in y0 to y1 {
+            for x in 0 to ow {
+                let c: u32 = src[y * w + x]
+                let o: i32 = (y * ow + x) * 3
+                out[o] = (c & 255) as u8
+                out[o + 1] = ((c >> 8) & 255) as u8
+                out[o + 2] = ((c >> 16) & 255) as u8
+            }
+        }
+        return
+    }
+    let ixMap: ptr<i32> = rr_scale_ix
+    let txMap: ptr<f32> = rr_scale_tx
+    let iyMap: ptr<i32> = rr_scale_iy
+    let tyMap: ptr<f32> = rr_scale_ty
+    for y in y0 to y1 {
+        let iy: i32 = iyMap[y]
+        let ty: f32 = tyMap[y]
+        let mut iy1: i32 = iy + 1
+        if iy1 > h - 1 {
+            iy1 = h - 1
+        }
+        if iy > h - 1 {
+            iy = h - 1
+        }
+        for x in 0 to ow {
+            let ix: i32 = ixMap[x]
+            let tx: f32 = txMap[x]
+            let mut ix1: i32 = ix + 1
+            if ix1 > w - 1 {
+                ix1 = w - 1
+            }
+            if ix > w - 1 {
+                ix = w - 1
+            }
+            let c00: u32 = src[iy * w + ix]
+            let c10: u32 = src[iy * w + ix1]
+            let c01: u32 = src[iy1 * w + ix]
+            let c11: u32 = src[iy1 * w + ix1]
+            let w00: f32 = (1.0 - tx) * (1.0 - ty)
+            let w10: f32 = tx * (1.0 - ty)
+            let w01: f32 = (1.0 - tx) * ty
+            let w11: f32 = tx * ty
+            let r: f32 = ((c00 & 255) as f32) * w00 + ((c10 & 255) as f32) * w10 + ((c01 & 255) as f32) * w01 + ((c11 & 255) as f32) * w11
+            let g: f32 = (((c00 >> 8) & 255) as f32) * w00 + (((c10 >> 8) & 255) as f32) * w10 + (((c01 >> 8) & 255) as f32) * w01 + (((c11 >> 8) & 255) as f32) * w11
+            let b: f32 = (((c00 >> 16) & 255) as f32) * w00 + (((c10 >> 16) & 255) as f32) * w10 + (((c01 >> 16) & 255) as f32) * w01 + (((c11 >> 16) & 255) as f32) * w11
+            let o: i32 = (y * ow + x) * 3
+            out[o] = (r + 0.5) as u8
+            out[o + 1] = (g + 0.5) as u8
+            out[o + 2] = (b + 0.5) as u8
+        }
+    }
+}
+
+function rr_stage_c1(arg: ptr<i8>) -> void {
+    let wk: ptr<RrWorker> = arg as ptr<RrWorker>
+    let rows: i32 = 8
+    let nb: i32 = (rr_h + rows - 1) / rows
+    while true {
+        let b: i32 = flow_atomic_fetch_add_i32(&rr_counter[2], 1, 5)
+        if b >= nb {
+            break
+        }
+        let mut y1: i32 = (b + 1) * rows
+        if y1 > rr_h {
+            y1 = rr_h
+        }
+        rr_fxaa_rows(b * rows, y1, wk.id, rr_direct)
+    }
+}
+
+function rr_stage_c2(arg: ptr<i8>) -> void {
+    let rows: i32 = 8
+    let nb: i32 = (rr_oh + rows - 1) / rows
+    while true {
+        let b: i32 = flow_atomic_fetch_add_i32(&rr_counter[3], 1, 5)
+        if b >= nb {
+            break
+        }
+        let mut y1: i32 = (b + 1) * rows
+        if y1 > rr_oh {
+            y1 = rr_oh
+        }
+        rr_scale_rows(b * rows, y1)
+    }
+}
+
+# Filters the image and scales it to ow x oh RGB8 in rr_out_ptr().
+export function rr_resolve(ow: i32, oh: i32) -> void {
+    rr_metalScaleFrame = false
+    rr_ow = ow
+    rr_oh = oh
+    rr_out = rr_outBase
+    if ow != rr_scale_map_w or oh != rr_scale_map_h or rr_w != rr_scale_src_w or rr_h != rr_scale_src_h {
+        let sx: f32 = (rr_w as f32) / (ow as f32)
+        let sy: f32 = (rr_h as f32) / (oh as f32)
+        for x in 0 to ow {
+            let fx: f32 = ((x as f32) + 0.5) * sx - 0.5
+            let mut ix: i32 = floorf(fx) as i32
+            let mut tx: f32 = fx - (ix as f32)
+            if ix < 0 {
+                ix = 0
+                tx = 0.0
+            }
+            if ix > rr_w - 1 { ix = rr_w - 1 }
+            rr_scale_ix[x] = ix
+            rr_scale_tx[x] = tx
+        }
+        for y in 0 to oh {
+            let fy: f32 = ((y as f32) + 0.5) * sy - 0.5
+            let mut iy: i32 = floorf(fy) as i32
+            let mut ty: f32 = fy - (iy as f32)
+            if iy < 0 {
+                iy = 0
+                ty = 0.0
+            }
+            if iy > rr_h - 1 { iy = rr_h - 1 }
+            rr_scale_iy[y] = iy
+            rr_scale_ty[y] = ty
+        }
+        rr_scale_map_w = ow
+        rr_scale_map_h = oh
+        rr_scale_src_w = rr_w
+        rr_scale_src_h = rr_h
+    }
+    rr_counter[2] = 0
+    rr_counter[3] = 0
+    let tc: f64 = rr_now_ms()
+    rr_direct = ow == rr_w and oh == rr_h
+    let tf: f64 = rr_now_ms()
+    let metalScaleReady: bool = !rr_direct and rr_fxaa == 0 and rr_metalScaleSymbol != null
+    if metalScaleReady {
+        rr_msFxaa = 0.0
+    } else {
+        rr_run(rr_stage_c1 as ptr<i8>)
+        rr_msFxaa = rr_now_ms() - tf
+    }
+    if !rr_direct {
+        if rr_metalScaleSymbol != null {
+            let scale: cfn(ptr<u32>, i32, i32, i32, i32) -> ptr<u8> = rr_metalScaleSymbol as cfn(ptr<u32>, i32, i32, i32, i32) -> ptr<u8>
+            let src: ptr<u32> = if metalScaleReady { rr_color } else { rr_post }
+            let scaled: ptr<u8> = scale(src, rr_w, rr_h, ow, oh)
+            if scaled != null {
+                rr_out = scaled
+                rr_metalScaleFrame = true
+            } else {
+                if metalScaleReady { rr_run(rr_stage_c1 as ptr<i8>) }
+                rr_run(rr_stage_c2 as ptr<i8>)
+            }
+        } else {
+            rr_run(rr_stage_c2 as ptr<i8>)
+        }
+    }
+    rr_msC = rr_now_ms() - tc
+}
+
+# Writes the resolved image (rr_out_ptr, ow x oh) as a binary PPM. Used by tests and by the
+# still-image tool. The header is written as bytes so no formatted print is needed.
+export function rr_write_ppm(path: string, ow: i32, oh: i32) -> bool {
+    let f: ptr<void> = fopen(path, "wb")
+    if f == null {
+        return false
+    }
+    let hdr: ptr<u8> = calloc(64, 1) as ptr<u8>
+    let mut n: i32 = 0
+    hdr[0] = 80
+    hdr[1] = 54
+    hdr[2] = 10
+    n = 3
+    n = rr_put_int(hdr, n, ow)
+    hdr[n] = 32
+    n = n + 1
+    n = rr_put_int(hdr, n, oh)
+    hdr[n] = 10
+    n = n + 1
+    hdr[n] = 50
+    hdr[n + 1] = 53
+    hdr[n + 2] = 53
+    hdr[n + 3] = 10
+    n = n + 4
+    let a: i64 = fwrite(hdr as ptr<void>, 1, n as i64, f)
+    let b: i64 = fwrite(rr_out as ptr<void>, 1, ((ow * oh * 3) as i64), f)
+    let c: i32 = fclose(f)
+    return b == ((ow * oh * 3) as i64)
+}
+
+function rr_put_int(buf: ptr<u8>, at: i32, v: i32) -> i32 {
+    let mut digits: i32 = 1
+    let mut t: i32 = v
+    while t >= 10 {
+        t = t / 10
+        digits = digits + 1
+    }
+    let mut x: i32 = v
+    let mut k: i32 = digits - 1
+    while k >= 0 {
+        buf[at + k] = (48 + (x % 10)) as u8
+        x = x / 10
+        k = k - 1
+    }
+    return at + digits
+}

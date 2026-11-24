@@ -1,0 +1,63 @@
+# Road stations, painted markings and vehicle speed share metre and second units.
+
+import world.road { WR_SPACING, ROAD_ASPHALT, ROAD_GRAVEL, ROAD_DIRT, wrHalfWidth, wrBuild, wrRoadStart, wrNodeS, wrNodeX, wrNodeZ }
+import world.scene { WSC_MARK_EVERY_NODES, WSC_MARK_DASH_FRACTION }
+import vehicle.params.sportscar { SP_WHEELBASE, SP_TRACK, SP_TYRE_R }
+
+function near(a: f64, b: f64, eps: f64) -> bool {
+    let d: f64 = a - b
+    return d > -eps and d < eps
+}
+
+function main() -> i32 {
+    # Verify the generated road network preserves the nominal station spacing in its stored
+    # arc-length coordinate and in world-space geometry.
+    wrBuild()
+    let roadStart: i32 = wrRoadStart(0)
+    let stationA: i32 = roadStart + 100
+    let stationB: i32 = stationA + 1
+    let arcStepM: f64 = wrNodeS(stationB) - wrNodeS(stationA)
+    let dx: f64 = wrNodeX(stationB) - wrNodeX(stationA)
+    let dz: f64 = wrNodeZ(stationB) - wrNodeZ(stationA)
+    let worldStepM: f64 = sqrt(dx * dx + dz * dz)
+    let stationM: f64 = WR_SPACING
+    let patternM: f64 = stationM * (WSC_MARK_EVERY_NODES as f64)
+    let dashM: f64 = stationM * WSC_MARK_DASH_FRACTION
+    let speed100KmhMs: f64 = 100.0 / 3.6
+    let distanceInOneSecondM: f64 = speed100KmhMs * 1.0
+    let stationSeconds: f64 = stationM / speed100KmhMs
+    let patternSeconds: f64 = patternM / speed100KmhMs
+    let asphaltWidthM: f64 = 2.0 * wrHalfWidth(ROAD_ASPHALT)
+    let sportsLaneWidthM: f64 = asphaltWidthM * 0.5
+
+    if !near(stationM, 6.0, 1.0e-9) or !near(patternM, 12.0, 1.0e-9) or !near(dashM, 3.6, 1.0e-9) {
+        println("FAIL road presentation scale no longer matches world metres")
+        return 1
+    }
+    if !near(speed100KmhMs, 27.7777777778, 1.0e-8) or !near(stationSeconds, 0.216, 1.0e-6) or !near(patternSeconds, 0.432, 1.0e-6) {
+        println("FAIL road motion timing no longer matches vehicle speed units")
+        return 1
+    }
+    if !near(asphaltWidthM, 8.4, 1.0e-9) or !near(sportsLaneWidthM, 4.2, 1.0e-9) or !near(wrHalfWidth(ROAD_GRAVEL), 3.4, 1.0e-9) or !near(wrHalfWidth(ROAD_DIRT), 2.6, 1.0e-9) {
+        println("FAIL road surface widths no longer use the metre scale")
+        return 1
+    }
+    if !near(SP_WHEELBASE, 2.798, 1.0e-9) or !near(SP_TRACK, 1.958, 1.0e-9) or !near(SP_TYRE_R, 0.384, 1.0e-9) {
+        println("FAIL sports car geometry no longer uses the measured metre scale")
+        return 1
+    }
+    if !near(distanceInOneSecondM, 27.7777777778, 1.0e-8) {
+        println("FAIL one second of 100 km/h travel no longer covers 27.78 m")
+        return 1
+    }
+    if !near(arcStepM, 6.0, 1.0e-6) {
+        println("FAIL generated road arc-length stations no longer advance six metres")
+        return 1
+    }
+    if worldStepM < 5.9999 or worldStepM > 6.0001 {
+        println("FAIL generated road world-space vertices no longer advance six metres")
+        return 1
+    }
+    println("PASS test_scale_calibration")
+    return 0
+}

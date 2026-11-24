@@ -1,0 +1,68 @@
+# The marks in the frame of stdlib/render3d: a dark ribbon over a ground quad must darken the pixels under it
+# and leave the others alone. Run: flow run tests/skid/skid_test_r3d.flow
+import "stdlib/render3d.flow"
+import skid.skid_rec { SkidBuf, SkidSample, skid_new, skid_sample }
+import skid.skid_draw { SkidDraw, SkidView, skid_draw_new, skid_view, skid_collect }
+import skid.skid_r3d { skid_submit_r3d }
+
+function lum(x: i32, y: i32) -> i32 {
+    let p: ptr<u8> = r3d_pixels()
+    let o: i32 = (y * r3d_width() + x) * 3
+    return (p[o] as i32) + (p[o + 1] as i32) + (p[o + 2] as i32)
+}
+
+function main() -> i32 {
+    if !r3d_init(320, 240) {
+        println("init failed")
+        return 1
+    }
+    let mut proj: array<f32, 16> = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+    let mut view: array<f32, 16> = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+    let mut vp: array<f32, 16> = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+    let pproj: ptr<f32> = proj
+    let pview: ptr<f32> = view
+    let pvp: ptr<f32> = vp
+    # camera 6 m above the ground looking at the point (10, 0, 0) from (4, 6, 0)
+    m4_perspective(pproj, r3d_radians(60.0), r3d_aspect(), 0.1, 90.0)
+    m4_look_at(pview, v3(4.0, 6.0, 0.0), v3(10.0, 0.0, 0.0), v3(0.0, 1.0, 0.0))
+    m4_mul(pvp, proj, view)
+    r3d_set_cull(0)
+    r3d_clear(v3(0.5, 0.6, 0.8))
+    let g: V3 = v3(0.5, 0.5, 0.5)
+    r3d_tri(vp, v3(-20.0, 0.0, -20.0), v3(-20.0, 0.0, 20.0), v3(40.0, 0.0, 20.0), g, g, g)
+    r3d_tri(vp, v3(-20.0, 0.0, -20.0), v3(40.0, 0.0, 20.0), v3(40.0, 0.0, -20.0), g, g, g)
+    let before: i32 = lum(160, 170)
+    let b: ptr<SkidBuf> = skid_new(1000)
+    for k in 0 to 80 {
+        let sm: SkidSample = SkidSample { wheel: 0, contact: 1, x: 6.0 + (k as f64) * 0.1, y: 0.0, z: 0.0, slopeX: 0.0, slopeZ: 0.0, halfWidth: 0.3,
+            slipPower: 60000.0, slipSpeed: 8.0, speed: 10.0, temperature: 90.0, markKind: 1, surface: 1, sinkage: 0.0, time: 0.0 }
+        let r: i32 = skid_sample(b, sm, 0.9)
+    }
+    let d: ptr<SkidDraw> = skid_draw_new(2500, 1000)
+    let v: SkidView = skid_view(4.0, 6.0, 0.0, 6.0, -6.0, 0.0, 1.047, 320.0 / 240.0, 80.0, 0.0)
+    let n: i32 = skid_collect(b, d, v)
+    let tris: i32 = skid_submit_r3d(d, vp, 4.0, 0.0, 0.5, 0.5, 0.5)
+    let mut dark: i32 = 1000
+    let mut offLum: i32 = 0
+    for x in 100 to 220 {
+        for y in 100 to 240 {
+            let l: i32 = lum(x, y)
+            if l < dark {
+                dark = l
+            }
+        }
+    }
+    offLum = lum(20, 235)
+    println("segments, triangles, ground luminance before, darkest pixel, luminance far from the ribbon:")
+    println(n)
+    println(tris)
+    println(before)
+    println(dark)
+    println(offLum)
+    if tris < 10 or dark > before / 2 or (offLum - before) * (offLum - before) > 100 {
+        println("FAIL render3d marks")
+        return 1
+    }
+    println("PASS skid_test_r3d")
+    return 0
+}

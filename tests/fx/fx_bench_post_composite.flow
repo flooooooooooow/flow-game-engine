@@ -1,0 +1,74 @@
+# Focused CPU cost of the post composite stage. Each mode adds one thing on top of tone mapping
+# and vignette: 1 bloom, 4 motion blur at 33 m/s, 5 grading and grain, 2 blur with grading and
+# grain, 3 everything. The bloom stage is printed next to the composite for the modes that run it.
+import render.raster { rr_set_size, rr_color_ptr, rr_threads_used, rr_set_threads }
+import world.scene { wscInit }
+import fx.fxcore { FxConfig, fx_init }
+import fx.fxpost { fx_post_init, fx_post_run, fx_ms_post }
+
+extern {
+    function printf(fmt: string, ...) -> i32
+    function calloc(n: i64, size: i64) -> ptr<void>
+}
+
+function benchAt(w: i32, h: i32, mode: i32) -> void {
+    rr_set_size(w, h)
+    let color: ptr<u32> = rr_color_ptr()
+    for y in 0 to h {
+        for x in 0 to w {
+            let r: u32 = ((x * 255) / w) as u32
+            let g: u32 = ((y * 255) / h) as u32
+            let b: u32 = ((x + y) * 255 / (w + h)) as u32
+            color[y * w + x] = r | (g << 8) | (b << 16) | 4278190080
+        }
+    }
+    let c: ptr<FxConfig> = calloc(1, sizeof<FxConfig>()) as ptr<FxConfig>
+    c.post = 1
+    c.tone_map = 1
+    c.vignette = 1
+    c.auto_exposure = 1
+    c.bloom = 0
+    c.flare = 0
+    c.dirt_lens = 0
+    if mode == 1 or mode == 3 {
+        c.bloom = 1
+    }
+    if mode == 2 or mode == 3 or mode == 4 {
+        c.motion_blur = 1
+    }
+    if mode == 2 or mode == 3 {
+        c.grade = 1
+        c.grain = 1
+    }
+    if mode == 5 {
+        c.grade = 1
+        c.grain = 1
+    }
+    let mut total: f64 = 0.0
+    let mut mb: f64 = 0.0
+    let mut bloom: f64 = 0.0
+    for i in 0 to 110 {
+        let sp: f64 = if mode == 2 or mode == 3 or mode == 4 { 33.0 } else { 0.0 }
+        fx_post_run(c, 1.0 / 120.0, sp)
+        if i >= 10 {
+            total = total + fx_ms_post(3)
+            mb = mb + fx_ms_post(4)
+            bloom = bloom + fx_ms_post(1)
+        }
+    }
+    printf("mode %d, %dx%d, 100 samples: composite %.3f ms, presample %.3f ms, bloom stage %.3f ms\n", mode, w, h, total / 100.0, mb / 100.0, bloom / 100.0)
+}
+
+function bench(w: i32, h: i32) -> void {
+    for m in 0 to 6 {
+        benchAt(w, h, m)
+    }
+}
+
+function main() -> i32 {
+    if !wscInit() or !fx_init(5120, 2880) or !fx_post_init(5120, 2880) { return 1 }
+    if rr_threads_used() > 12 { rr_set_threads(12) }
+    bench(1440, 900)
+    bench(2880, 1800)
+    return 0
+}

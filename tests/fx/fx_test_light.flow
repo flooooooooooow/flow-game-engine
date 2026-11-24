@@ -1,0 +1,226 @@
+# Night lighting. A camera on the straight of road 0 looks along the road at 00:30 with two headlight
+# spots in front of it. The lit road is brighter than the unlit road, the extra brightness falls with
+# distance, and in daylight the same lights add almost nothing. A red light behind the camera position
+# changes the red of the pixels it lights.
+import world.terrain { wtHeight }
+import world.scene { wscInit, wscSetDetail, wscBegin }
+import world.weather { wwSet }
+import render.raster { rr_set_size, rr_set_post, rr_render, rr_resolve, rr_color_ptr, rr_depth_ptr, rr_write_ppm, rr_width, rr_height }
+import fx.fxcore { fx_init, fx_light_override, fx_light_clear, fx_light_add, fx_light_from_hours, fx_shadow_begin, fx_scene_prepare, fx_scene_run, fx_terrain_enable, fx_set_shadows, fx_set_haze_gpu_enabled, fx_haze_gpu_used, fx_haze_ptr }
+
+extern {
+    function calloc(n: i64, size: i64) -> ptr<void>
+}
+
+let mut g_w: i32 = 640
+let mut g_h: i32 = 400
+
+function render(hours: f64, headlights: bool, brake: bool, hazeRho: f64) -> void {
+    rr_set_size(g_w, g_h)
+    rr_set_post(0, 0.0)
+    wscSetDetail(2.4, 6000.0, 130.0, 1000.0)
+    let cy: f64 = wtHeight(0.0, 0.0) + 1.3
+    wscBegin(0.0, cy, 0.0, 1.0, -0.03, 0.0, 62.0, hours, 300, 80)
+    rr_render()
+    fx_light_clear()
+    let gy: f64 = wtHeight(6.0, 0.0)
+    if headlights {
+        fx_light_add(1, 2.0, gy + 0.65, -0.7, 1.0, -0.035, 0.0, 0.91, 0.985, 420.0, 395.0, 330.0, 90.0, 1, 0.0, 6.0)
+        fx_light_add(1, 2.0, gy + 0.65, 0.7, 1.0, -0.035, 0.0, 0.91, 0.985, 420.0, 395.0, 330.0, 90.0, 1, 0.0, 6.0)
+    }
+    if brake {
+        fx_light_add(0, -1.5, gy + 0.6, 0.6, 0.0, 0.0, 0.0, 0.0, 0.0, 14.0, 0.5, 0.3, 14.0, 0, 1.0, 1.0)
+        fx_light_add(0, -1.5, gy + 0.6, -0.6, 0.0, 0.0, 0.0, 0.0, 0.0, 14.0, 0.5, 0.3, 14.0, 0, 1.0, 1.0)
+    }
+    fx_light_from_hours(hours)
+    fx_shadow_begin(0.0, cy, 0.0, 1.0, 0.0)
+    fx_scene_prepare(false, hazeRho, false, true)
+    fx_scene_run()
+}
+
+# mean luma (0..255) and mean red/green of road pixels whose view depth is within [z0, z1], central columns
+function band(z0: f64, z1: f64, out: ptr<f64>) -> i32 {
+    let col: ptr<u32> = rr_color_ptr()
+    let dep: ptr<f32> = rr_depth_ptr()
+    let mut n: i32 = 0
+    let mut sl: f64 = 0.0
+    let mut sr: f64 = 0.0
+    let mut sg: f64 = 0.0
+    for y in g_h / 2 to g_h {
+        for x in g_w * 3 / 10 to g_w * 7 / 10 {
+            let d: f64 = dep[y * g_w + x] as f64
+            if d > 0.0 {
+                let z: f64 = 1.0 / d
+                if z >= z0 and z < z1 {
+                    let c: u32 = col[y * g_w + x]
+                    let r: f64 = (c & 255) as f64
+                    let g: f64 = ((c >> 8) & 255) as f64
+                    let b: f64 = ((c >> 16) & 255) as f64
+                    sl = sl + 0.3 * r + 0.59 * g + 0.11 * b
+                    sr = sr + r
+                    sg = sg + g
+                    n = n + 1
+                }
+            }
+        }
+    }
+    if n == 0 {
+        out[0] = 0.0
+        out[1] = 0.0
+        out[2] = 0.0
+        return 0
+    }
+    out[0] = sl / (n as f64)
+    out[1] = sr / (n as f64)
+    out[2] = sg / (n as f64)
+    return n
+}
+
+function main() -> i32 {
+    if !wscInit() or !fx_init(5120, 2880) {
+        println("FAIL init")
+        return 1
+    }
+    fx_terrain_enable(false)
+    wwSet(0, true)
+    let mut fails: i32 = 0
+    let mut a: array<f64, 3> = []
+    let mut b: array<f64, 3> = []
+    let pa: ptr<f64> = a
+    let pb: ptr<f64> = b
+    let zlo: array<f64, 4> = [8.0, 14.0, 24.0, 36.0]
+    let zhi: array<f64, 4> = [12.0, 20.0, 34.0, 60.0]
+    let mut ratio: array<f64, 4> = [0.0, 0.0, 0.0, 0.0]
+    render(0.5, false, false, 0.0)
+    let mut off: array<f64, 4> = [0.0, 0.0, 0.0, 0.0]
+    for i in 0 to 4 {
+        let n: i32 = band(zlo[i], zhi[i], pa)
+        off[i] = pa[0]
+        if n < 50 {
+            println("FAIL too few road pixels in a band")
+            fails = fails + 1
+        }
+    }
+    render(0.5, true, false, 0.0)
+    rr_resolve(g_w, g_h)
+    rr_write_ppm("scratch/fx_light_night.ppm", g_w, g_h)
+    for i in 0 to 4 {
+        band(zlo[i], zhi[i], pb)
+        ratio[i] = pb[0] / (off[i] + 1.0)
+        println("band start (m), luma without lights, with lights, ratio:")
+        println(zlo[i])
+        println(off[i])
+        println(pb[0])
+        println(ratio[i])
+    }
+    if ratio[0] < 3.0 {
+        println("FAIL headlights do not brighten the near road at night")
+        fails = fails + 1
+    }
+    if !(ratio[0] > ratio[1] and ratio[1] > ratio[2] and ratio[2] > ratio[3]) {
+        println("FAIL the gain does not fall with distance")
+        fails = fails + 1
+    }
+    let hazeFrame: ptr<u32> = calloc((g_w * g_h) as i64, 4) as ptr<u32>
+    let baseLight: ptr<u32> = rr_color_ptr()
+    for i in 0 to g_w * g_h {
+        hazeFrame[i] = baseLight[i]
+    }
+    fx_set_haze_gpu_enabled(true)
+    render(0.5, true, false, 0.65)
+    let hazeColor: ptr<u32> = rr_color_ptr()
+    let mut hazeChanged: i32 = 0
+    for i in 0 to g_w * g_h {
+        if hazeColor[i] != hazeFrame[i] {
+            hazeChanged = hazeChanged + 1
+        }
+    }
+    println("headlight haze changed pixels:")
+    println(hazeChanged)
+    if hazeChanged < 10 {
+        println("FAIL headlight haze was culled from the visible scene")
+        fails = fails + 1
+    }
+    let gpuHazeSelected: bool = fx_haze_gpu_used()
+    let gpuImage: ptr<u32> = calloc((g_w * g_h) as i64, 4) as ptr<u32>
+    let gpuField: ptr<f32> = calloc((((g_w + 3) / 4) * ((g_h + 3) / 4) * 3) as i64, 4) as ptr<f32>
+    let sourceField: ptr<f32> = fx_haze_ptr()
+    let fieldValues: i32 = ((g_w + 3) / 4) * ((g_h + 3) / 4) * 3
+    for i in 0 to g_w * g_h {
+        gpuImage[i] = hazeColor[i]
+    }
+    for i in 0 to fieldValues {
+        gpuField[i] = sourceField[i]
+    }
+    fx_set_haze_gpu_enabled(false)
+    render(0.5, true, false, 0.65)
+    let cpuHazeColor: ptr<u32> = rr_color_ptr()
+    let cpuField: ptr<f32> = fx_haze_ptr()
+    let mut hazeMismatch: i32 = 0
+    let mut hazeLargeMismatch: i32 = 0
+    let mut fieldMismatch: i32 = 0
+    for i in 0 to g_w * g_h {
+        if cpuHazeColor[i] != gpuImage[i] {
+            hazeMismatch = hazeMismatch + 1
+            let gc: u32 = gpuImage[i]
+            let cc: u32 = cpuHazeColor[i]
+            let mut dr: i32 = ((gc & 255) as i32) - ((cc & 255) as i32)
+            let mut dg: i32 = (((gc >> 8) & 255) as i32) - (((cc >> 8) & 255) as i32)
+            let mut db: i32 = (((gc >> 16) & 255) as i32) - (((cc >> 16) & 255) as i32)
+            if dr < 0 { dr = -dr }
+            if dg < 0 { dg = -dg }
+            if db < 0 { db = -db }
+            if dr > 2 or dg > 2 or db > 2 {
+                hazeLargeMismatch = hazeLargeMismatch + 1
+            }
+        }
+    }
+    for i in 0 to fieldValues {
+        let mut delta: f64 = (gpuField[i] as f64) - (cpuField[i] as f64)
+        if delta < 0.0 { delta = -delta }
+        if delta > 0.01 { fieldMismatch = fieldMismatch + 1 }
+    }
+    fx_set_haze_gpu_enabled(true)
+    println("Metal haze path selected:")
+    println(gpuHazeSelected)
+    println("CPU and GPU haze pixel mismatches:")
+    println(hazeMismatch)
+    println("CPU and GPU haze pixels differing by more than 2 levels:")
+    println(hazeLargeMismatch)
+    println("CPU and GPU haze field values differing by more than 0.01:")
+    println(fieldMismatch)
+    if gpuHazeSelected and fieldMismatch > 8 {
+        println("FAIL Metal haze field differs from CPU reference")
+        fails = fails + 1
+    }
+    render(12.0, false, false, 0.0)
+    let n0: i32 = band(3.0, 6.0, pa)
+    render(12.0, true, false, 0.0)
+    let n1: i32 = band(3.0, 6.0, pb)
+    println("daylight near band luma without and with headlights:")
+    println(pa[0])
+    println(pb[0])
+    if pb[0] > pa[0] * 1.12 {
+        println("FAIL headlights too strong in daylight")
+        fails = fails + 1
+    }
+    # brake light: the red of the road behind the car (between the camera and the lights) goes up
+    render(0.5, false, false, 0.0)
+    band(2.0, 6.0, pa)
+    render(0.5, false, true, 0.0)
+    band(2.0, 6.0, pb)
+    println("red, green of the road near the camera, brake off and on:")
+    println(pa[1])
+    println(pa[2])
+    println(pb[1])
+    println(pb[2])
+    if pb[1] < pa[1] + 6.0 {
+        println("FAIL brake light does not change the road")
+        fails = fails + 1
+    }
+    if fails == 0 {
+        println("PASS fx_test_light")
+        return 0
+    }
+    return 1
+}

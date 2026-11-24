@@ -1,0 +1,158 @@
+# The road network: banking and crown against the formulas, banking sign from the curvature, the
+# grade near the start, and the width and surface of the carriageway.
+
+import world.terrain { wtInit, wtHeight }
+import world.base { WORLD_HALF }
+import world.road { WR_SPACING, ROAD_ASPHALT, wrRoadCount, wrRoadStart, wrRoadEnd, wrNodeX, wrNodeZ, wrNodeElev, wrNodeHeading, wrNodeBank, wrNodeS, wrHalfWidth, wrCrown, wrNodeKind, wrNodeNear2, wrNearest }
+import world.surface { wsClassify, SURF_ASPHALT, SURF_GRAVEL, SURF_DIRT }
+
+function absf(x: f64) -> f64 {
+    if x < 0.0 {
+        return -x
+    }
+    return x
+}
+
+function main() -> i32 {
+    wtInit()
+    let mut fails: i32 = 0
+    if wrRoadCount() != 4 {
+        println("FAIL expected four roads")
+        fails = fails + 1
+    }
+    let scaleNode: i32 = wrNodeNear2(0, 0.0)
+    let sampleSpacing: f64 = wrNodeS(scaleNode + 1) - wrNodeS(scaleNode)
+    println("road sample spacing and asphalt half width in metres:")
+    println(sampleSpacing)
+    println(wrHalfWidth(ROAD_ASPHALT))
+    if absf(sampleSpacing - WR_SPACING) > 1.0e-9 or absf(wrHalfWidth(ROAD_ASPHALT) - 4.2) > 1.0e-9 {
+        println("FAIL road dimensions lost their metre calibration")
+        fails = fails + 1
+    }
+    # the long straight: no heading change for the first 2.4 km on both sides of the origin
+    let i0: i32 = wrNodeNear2(0, 0.0)
+    let mut dh: f64 = 0.0
+    for k in -380 to 380 {
+        let d: f64 = absf(wrNodeHeading(i0 + k) - wrNodeHeading(i0))
+        if d > dh {
+            dh = d
+        }
+    }
+    println("largest heading change within 2.3 km of the origin (rad):")
+    println(dh)
+    if dh > 0.0001 {
+        println("FAIL the start is not straight")
+        fails = fails + 1
+    }
+    # grade on the straight
+    let mut g: f64 = 0.0
+    for k in -200 to 200 {
+        let a: f64 = absf(wrNodeElev(i0 + k + 1) - wrNodeElev(i0 + k)) / 6.0
+        if a > g {
+            g = a
+        }
+    }
+    println("steepest grade within 1.2 km of the origin:")
+    println(g)
+    if g > 0.06 {
+        println("FAIL the start is too steep")
+        fails = fails + 1
+    }
+    # crown and banking: the height across the carriageway against the formula
+    #   h = elev + crown (1 - (d / hw)^2) - bank d
+    # with d, elev and bank taken from the nearest road point, on curved stretches of road 1
+    let r1: i32 = wrRoadStart(1)
+    let mut tested: i32 = 0
+    let mut worst: f64 = 0.0
+    let mut signBad: i32 = 0
+    let mut buf: array<f64, 8> = []
+    let p: ptr<f64> = buf
+    let offs: array<f64, 5> = [-3.5, -1.0, 0.0, 2.0, 3.9]
+    for i in r1 + 30 to wrRoadEnd(1) - 30 {
+        let e: f64 = wrNodeBank(i)
+        if absf(e) < 0.02 {
+            continue
+        }
+        if tested >= 150 {
+            break
+        }
+        let hd: f64 = wrNodeHeading(i)
+        let nx: f64 = -sin(hd)
+        let nz: f64 = cos(hd)
+        let x: f64 = wrNodeX(i)
+        let z: f64 = wrNodeZ(i)
+        let hw: f64 = wrHalfWidth(0)
+        for q in 0 to 5 {
+            let px: f64 = x + nx * offs[q]
+            let pz: f64 = z + nz * offs[q]
+            if !wrNearest(px, pz, 30.0, p) {
+                continue
+            }
+            let d: f64 = p[0]
+            let mut dm: f64 = absf(d)
+            if dm > hw {
+                dm = hw
+            }
+            let mut dc: f64 = d
+            if dc > hw {
+                dc = hw
+            }
+            if dc < -hw {
+                dc = -hw
+            }
+            let want: f64 = p[2] + wrCrown(0) * (1.0 - (dm / hw) * (dm / hw)) - p[3] * dc
+            let diff: f64 = absf(wtHeight(px, pz) - want)
+            if diff > worst {
+                worst = diff
+            }
+            tested = tested + 1
+        }
+        # the inside of a bend is lower: with a positive bank the +d side is the lower one
+        let hp: f64 = wtHeight(x + nx * 3.0, z + nz * 3.0)
+        let hm: f64 = wtHeight(x - nx * 3.0, z - nz * 3.0)
+        if (e > 0.0 and hm < hp) or (e < 0.0 and hp < hm) {
+            signBad = signBad + 1
+        }
+    }
+    println("cross-section points checked, worst difference from the formula (m):")
+    println(tested)
+    println(worst)
+    if tested < 100 or worst > 1.0e-6 or signBad > 0 {
+        println("FAIL banking or crown")
+        fails = fails + 1
+    }
+    # the carriageway surface and width
+    let x0: f64 = wrNodeX(i0)
+    let z0: f64 = wrNodeZ(i0)
+    if wsClassify(x0, z0 + 3.9) != SURF_ASPHALT {
+        println("FAIL inside the carriageway is not asphalt")
+        fails = fails + 1
+    }
+    if wsClassify(x0, z0 + 12.0) == SURF_ASPHALT {
+        println("FAIL asphalt beyond the carriageway")
+        fails = fails + 1
+    }
+    let g2: i32 = wrRoadStart(2) + 40
+    if wsClassify(wrNodeX(g2), wrNodeZ(g2)) != SURF_GRAVEL {
+        println("FAIL road 2 is not gravel")
+        fails = fails + 1
+    }
+    let g3: i32 = wrRoadStart(3) + 40
+    if wsClassify(wrNodeX(g3), wrNodeZ(g3)) != SURF_DIRT {
+        println("FAIL road 3 is not dirt")
+        fails = fails + 1
+    }
+    # every node is inside the world
+    for r in 0 to wrRoadCount() {
+        for i in wrRoadStart(r) to wrRoadEnd(r) {
+            if absf(wrNodeX(i)) > WORLD_HALF or absf(wrNodeZ(i)) > WORLD_HALF {
+                fails = fails + 1
+            }
+        }
+    }
+    if fails == 0 {
+        println("PASS test_road")
+        return 0
+    }
+    return 1
+}

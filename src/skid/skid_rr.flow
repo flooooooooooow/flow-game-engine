@@ -1,0 +1,24 @@
+# @module skid.skid_rr
+# Submits the quads of skid_draw to the world rasteriser (render.raster) as triangle soups. Call it after the
+# scene is begun (wscBegin) and before wscFinish. Rubber goes in as shade soups (mode 1), tracks on loose
+# ground as opaque soups (mode 0). Each chunk of 256 segments is one soup item.
+
+import render.raster { rr_add_soup }
+import skid.skid_draw { SkidDraw, SD_SV, SD_ST, SD_OV, SD_OT }
+
+export function skid_submit_rr(d: ptr<SkidDraw>) -> i32 {
+    let mut items: i32 = 0
+    for c in 0 to d.sChunks {
+        if d.sNt[c] > 0 {
+            rr_add_soup(&d.sPos[c * SD_SV * 3], &d.sCol[c * SD_SV], &d.sIdx[c * SD_ST * 3], d.sNv[c], d.sNt[c], true, 1)
+            items = items + 1
+        }
+    }
+    for c in 0 to d.oChunks {
+        if d.oNt[c] > 0 {
+            rr_add_soup(&d.oPos[c * SD_OV * 3], &d.oCol[c * SD_OV], &d.oIdx[c * SD_OT * 3], d.oNv[c], d.oNt[c], true, 0)
+            items = items + 1
+        }
+    }
+    return items
+}

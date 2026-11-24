@@ -1,0 +1,44 @@
+# @module skid.skid_r3d
+# Draws the quads of skid_draw into the frame of the standard library renderer (stdlib/render3d.flow). That
+# renderer has no blended triangles, so the colour of a mark is blended against the colour of the ground,
+# which the caller passes: a rubber quad is the ground colour times the shade of the quad, a track quad is
+# the colour it carries. Depth testing uses the lift of the quads over the ground. The caller owns the frame
+# (r3d_clear, the ground, r3d_present).
+
+import "stdlib/render3d.flow"
+import skid.skid_draw { SkidDraw, SD_SV, SD_ST, SD_OV, SD_OT }
+
+function sr3Col(c: u32, mulr: f32, mulg: f32, mulb: f32) -> V3 {
+    let r: f32 = ((c & 255) as f32) / 255.0
+    let g: f32 = (((c >> 8) & 255) as f32) / 255.0
+    let b: f32 = (((c >> 16) & 255) as f32) / 255.0
+    return v3(r * mulr, g * mulg, b * mulb)
+}
+
+function sr3Draw(vp: &[f32], pos: ptr<f32>, col: ptr<u32>, idx: ptr<i32>, nt: i32, vbase: i32, ibase: i32, camx: f32, camz: f32,
+                 gr: f32, gg: f32, gb: f32, shade: bool) -> void {
+    for t in 0 to nt {
+        let ia: i32 = idx[(ibase + t) * 3]
+        let ib: i32 = idx[(ibase + t) * 3 + 1]
+        let ic: i32 = idx[(ibase + t) * 3 + 2]
+        let pa: V3 = v3(pos[(vbase + ia) * 3] + camx, pos[(vbase + ia) * 3 + 1], pos[(vbase + ia) * 3 + 2] + camz)
+        let pb: V3 = v3(pos[(vbase + ib) * 3] + camx, pos[(vbase + ib) * 3 + 1], pos[(vbase + ib) * 3 + 2] + camz)
+        let pc: V3 = v3(pos[(vbase + ic) * 3] + camx, pos[(vbase + ic) * 3 + 1], pos[(vbase + ic) * 3 + 2] + camz)
+        let c: V3 = if shade { sr3Col(col[vbase + ia], gr, gg, gb) } else { sr3Col(col[vbase + ia], 1.0, 1.0, 1.0) }
+        r3d_tri(vp, pa, pb, pc, c, c, c)
+    }
+}
+
+# Returns the number of triangles submitted. camx and camz are the camera position given to skid_view.
+export function skid_submit_r3d(d: ptr<SkidDraw>, vp: &[f32], camx: f64, camz: f64, gr: f32, gg: f32, gb: f32) -> i32 {
+    let mut n: i32 = 0
+    for c in 0 to d.sChunks {
+        sr3Draw(vp, d.sPos, d.sCol, d.sIdx, d.sNt[c], c * SD_SV, c * SD_ST, camx as f32, camz as f32, gr, gg, gb, true)
+        n = n + d.sNt[c]
+    }
+    for c in 0 to d.oChunks {
+        sr3Draw(vp, d.oPos, d.oCol, d.oIdx, d.oNt[c], c * SD_OV, c * SD_OT, camx as f32, camz as f32, gr, gg, gb, false)
+        n = n + d.oNt[c]
+    }
+    return n
+}

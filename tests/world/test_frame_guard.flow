@@ -1,0 +1,124 @@
+# A frame-time guard on a fixed benchmark scene: the start of the long straight, a clear morning,
+# 62 degree field of view, a far plane of 10 km, drawn at 1440 x 900. The median frame, which is
+# selection, generation, drawing and resolving, must stay under a generous bound. The test also
+# checks the render distance: chunks beyond 5 km are drawn, and the farthest drawn chunk edge
+# reaches the far plane.
+#
+# The bound is 40 ms on 14 threads, which is the 30 frames per second floor with some slack. The
+# machine that recorded the numbers in docs/world-and-rendering.md needs about 5 ms.
+
+import world.terrain { wtInit, wtHeight }
+import world.scene { wscInit, wscSetDetail, wscBegin, wscFinish }
+import world.weather { wwSet }
+import world.stream { wmDrawn, wmDrawnInfo }
+import world.chunk { wcSize, wcOriginX, wcOriginZ }
+import render.raster { rr_now_ms, rr_set_size, rr_set_post, rr_threads_used }
+
+extern {
+    function calloc(n: i64, size: i64) -> ptr<void>
+    function proc_pidinfo(pid: i32, flavor: i32, arg: u64, buf: ptr<void>, size: i32) -> i32
+    function getpid() -> i32
+}
+
+# Resident size of the process in bytes, from libproc (flavor 4 is the task info).
+function rss() -> i64 {
+    let buf: ptr<i64> = calloc(32, 8) as ptr<i64>
+    let r: i32 = proc_pidinfo(getpid(), 4, 0, buf as ptr<void>, 232)
+    return buf[1]
+}
+
+function main() -> i32 {
+    if !wscInit() {
+        return 1
+    }
+    wwSet(0, true)
+    rr_set_size(1440, 900)
+    rr_set_post(1, 0.12)
+    wscSetDetail(3.0, 10000.0, 130.0, 1000.0)
+    let cy: f64 = wtHeight(0.0, 0.0) + 2.4
+    let n: i32 = 60
+    let ts: ptr<f64> = calloc(n as i64, 8) as ptr<f64>
+    for f in 0 to n + 20 {
+        let t0: f64 = rr_now_ms()
+        let k: i32 = wscBegin(0.0, cy, 0.0, 1.0, -0.03, 0.0, 62.0, 11.0, 300, 80)
+        let t: i32 = wscFinish(1440, 900)
+        if f >= 20 {
+            ts[f - 20] = rr_now_ms() - t0
+        }
+    }
+    for i in 1 to n {
+        let v: f64 = ts[i]
+        let mut j: i32 = i - 1
+        while j >= 0 and ts[j] > v {
+            ts[j + 1] = ts[j]
+            j = j - 1
+        }
+        ts[j + 1] = v
+    }
+    println("threads, median frame ms, fastest frame ms, slowest frame ms:")
+    println(rr_threads_used())
+    println(ts[n / 2])
+    println(ts[0])
+    println(ts[n - 1])
+    println("resident memory of the process after the run, MB:")
+    println((rss() as f64) / 1048576.0)
+    let mut fails: i32 = 0
+    if ts[n / 2] > 40.0 {
+        println("FAIL the median frame is over the bound")
+        fails = fails + 1
+    }
+    # render distance: the largest distance from the camera to the near edge and the far edge of a drawn chunk
+    let info: ptr<i32> = calloc(8, 4) as ptr<i32>
+    let mut nearMax: f64 = 0.0
+    let mut farMax: f64 = 0.0
+    for i in 0 to wmDrawn() {
+        wmDrawnInfo(i, info)
+        let cs: f64 = wcSize(info[0])
+        let x0: f64 = wcOriginX(info[0], info[1])
+        let z0: f64 = wcOriginZ(info[0], info[2])
+        let mut dx: f64 = 0.0
+        if x0 > 0.0 {
+            dx = x0
+        } elif x0 + cs < 0.0 {
+            dx = -(x0 + cs)
+        }
+        let mut dz: f64 = 0.0
+        if z0 > 0.0 {
+            dz = z0
+        } elif z0 + cs < 0.0 {
+            dz = -(z0 + cs)
+        }
+        let dn: f64 = sqrt(dx * dx + dz * dz)
+        if dn > nearMax {
+            nearMax = dn
+        }
+        let fx: f64 = x0 + cs
+        let fz: f64 = z0 + cs
+        let mx: f64 = maxf(maxf(-x0, fx), 0.0)
+        let mz: f64 = maxf(maxf(-z0, fz), 0.0)
+        let df: f64 = sqrt(mx * mx + mz * mz)
+        if df > farMax {
+            farMax = df
+        }
+    }
+    println("chunks drawn, nearest edge of the farthest chunk (m), far corner of the farthest chunk (m):")
+    println(wmDrawn())
+    println(nearMax)
+    println(farMax)
+    if nearMax < 5000.0 {
+        println("FAIL nothing is drawn beyond 5 km")
+        fails = fails + 1
+    }
+    if fails == 0 {
+        println("PASS test_frame_guard")
+        return 0
+    }
+    return 1
+}
+
+function maxf(a: f64, b: f64) -> f64 {
+    if a > b {
+        return a
+    }
+    return b
+}

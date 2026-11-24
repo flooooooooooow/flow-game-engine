@@ -1,0 +1,283 @@
+# @module world.base
+# The base terrain: rolling lowland, foothills, alpine ranges with sharp ridges, plateaus, river
+# valleys, lake basins and a coast, with no roads. Roads and towns are added on top of this in
+# world.terrain. The world is 16384 m by 16384 m, centred on the origin. Y is up. The player
+# starts on a plain at the origin.
+#
+# Every part is an analytic function of (x, z), so any point can be evaluated on its own, from any
+# thread, in any order. Nothing is stored. That keeps the terrain streamable in chunks and lets the
+# physics, the renderer, the objects and the roads read one height.
+#
+# How the relief is made
+#   Domain warp      the coordinates are bent by two low-frequency fractal fields, which breaks up
+#                    the straight lines of the lattice noise.
+#   Lowland          a derivative-damped fractal. Each octave is divided by 1 + |sum of the gradients
+#                    so far|^2, so steep ground stays smooth and gentle ground keeps its small
+#                    bumps. This imitates the sediment fans and smooth flanks that hydraulic erosion
+#                    leaves (Inigo Quilez, "Elevated", https://iquilezles.org/articles/morenoise/).
+#   Ranges           a ridged multifractal (Musgrave, "Texturing and Modeling", chapter 16): each
+#                    octave is 1 - |noise|, squared, and weighted by the previous octave so that
+#                    crests are sharp and the valleys between them stay smooth. The same
+#                    derivative damping is applied, which gives eroded flanks. A slow mask chooses
+#                    where ranges stand.
+#   Plateaus         mid-altitude benches: the height is pulled toward the nearest step of 90 m
+#                    with flat treads and steep risers, where a noise mask allows it.
+#   Rivers           the valley is carved along the zero set of a warped low-frequency noise, so a
+#                    river is a continuous curve. The water surface follows a smoothed copy of the
+#                    ground. This is an analytic stand-in for flow accumulation: there is no
+#                    drainage grid, so rivers do not merge into larger rivers.
+#   Lakes            basins cut below the water level in the lowland.
+# There is no grid erosion pass. The hydraulic look is the derivative damping and the river
+# valleys. Thermal erosion is represented only in the surface: scree and cliffs are chosen by slope
+# in world.chunk and world.surface.
+
+import world.noise { wnNoise, wnNoiseD, wnFbm, wnSmooth, wnClamp, wnRand }
+
+export const WORLD_HALF: f64 = 8192.0
+export const WORLD_SIZE: f64 = 16384.0
+export const WATER_LEVEL: f64 = 0.0
+export const WORLD_SEED: i32 = 1337
+export const WB_NONE: f64 = -1.0e9
+
+# Eroded rolling hills in [0, 1] at coordinates (x, z) in metres.
+function wbHills(x: f64, z: f64, octaves: i32) -> f64 {
+    let mut px: f64 = x * 0.0009
+    let mut pz: f64 = z * 0.0009
+    let mut g: array<f64, 2> = []
+    let gp: ptr<f64> = g
+    let mut dx: f64 = 0.0
+    let mut dz: f64 = 0.0
+    let mut a: f64 = 0.0
+    let mut b: f64 = 0.5
+    for i in 0 to octaves {
+        let n: f64 = wnNoiseD(px, pz, 300 + i * 17, gp)
+        dx = dx + gp[0]
+        dz = dz + gp[1]
+        a = a + b * n / (1.0 + dx * dx + dz * dz)
+        b = b * 0.5
+        let nx: f64 = px * 1.6 - pz * 1.2
+        let nz: f64 = px * 1.2 + pz * 1.6
+        px = nx
+        pz = nz
+    }
+    return wnClamp(a * 1.5 + 0.5, 0.0, 1.0)
+}
+
+# Ridged multifractal with derivative damping, in [0, 1]. Features start at about 2.4 km.
+function wbPeaks(x: f64, z: f64) -> f64 {
+    let mut px: f64 = x * 0.00042 + 31.0
+    let mut pz: f64 = z * 0.00042 - 17.0
+    let mut g: array<f64, 2> = []
+    let gp: ptr<f64> = g
+    let mut dx: f64 = 0.0
+    let mut dz: f64 = 0.0
+    let mut sum: f64 = 0.0
+    let mut amp: f64 = 0.55
+    let mut w: f64 = 1.0
+    for i in 0 to 7 {
+        let n: f64 = wnNoiseD(px, pz, 500 + i * 13, gp)
+        dx = dx + gp[0] * amp
+        dz = dz + gp[1] * amp
+        let mut r: f64 = 1.0 - sqrt(n * n + 0.002)
+        r = r * r
+        sum = sum + r * amp * w / (1.0 + 0.9 * (dx * dx + dz * dz))
+        w = wnClamp(r * 2.0, 0.0, 1.0)
+        amp = amp * 0.5
+        let nx: f64 = px * 1.6 - pz * 1.2
+        let nz: f64 = px * 1.2 + pz * 1.6
+        px = nx
+        pz = nz
+    }
+    return wnClamp(sum * 1.05, 0.0, 1.0)
+}
+
+
+# Lakes. A list built once, on first use: on a grid of 2.6 km cells a cell may hold a lake at a jittered
+# centre, kept when the ground there is under 190 m and the centre is more than 3.9 km from the start. A lake
+# has a radius of 120 to 450 m, a flat bed 9 m under the water level and banks of about 10 degrees. The height
+# is pulled toward the bowl of a lake, fully out to the radius and less and less over the next 600 m, and only
+# on ground that is not high, so a lake never cuts into a mountain.
+let mut wb_lakeReady: bool = false
+let mut wb_nLakes: i32 = 0
+let mut wb_lakeX: array<f64, 32> = []
+let mut wb_lakeZ: array<f64, 32> = []
+let mut wb_lakeR: array<f64, 32> = []
+
+function wbInitLakes() -> void {
+    wb_lakeReady = true
+    let c: f64 = 2600.0
+    for iz in -4 to 4 {
+        for ix in -4 to 4 {
+            if wnRand(ix, iz, 1501) > 0.9 {
+                continue
+            }
+            let cx: f64 = (((ix as f64) + 0.2 + 0.6 * wnRand(ix, iz, 1502)) * c)
+            let cz: f64 = (((iz as f64) + 0.2 + 0.6 * wnRand(ix, iz, 1503)) * c)
+            if sqrt(cx * cx + cz * cz) < 3900.0 or wbMax(wbAbs(cx), wbAbs(cz)) > 6000.0 {
+                continue
+            }
+            if wbHeightEx(cx, cz, null, false) > 190.0 {
+                continue
+            }
+            if wb_nLakes < 32 {
+                wb_lakeX[wb_nLakes] = cx
+                wb_lakeZ[wb_nLakes] = cz
+                wb_lakeR[wb_nLakes] = 120.0 + 330.0 * wnRand(ix, iz, 1504)
+                wb_nLakes = wb_nLakes + 1
+            }
+        }
+    }
+}
+
+function wbLakes(x: f64, z: f64, h: f64) -> f64 {
+    let mut out: f64 = h
+    for k in 0 to wb_nLakes {
+        let ex: f64 = x - wb_lakeX[k]
+        let ez: f64 = z - wb_lakeZ[k]
+        let rad: f64 = wb_lakeR[k]
+        let d2: f64 = ex * ex + ez * ez
+        let reach: f64 = rad + 650.0
+        if d2 > reach * reach {
+            continue
+        }
+        let d: f64 = sqrt(d2)
+        let mut bowl: f64 = WATER_LEVEL - 9.0
+        if d > rad {
+            bowl = bowl + 0.17 * (d - rad)
+        }
+        if bowl < out {
+            let w: f64 = (1.0 - wnSmooth(d, rad + 60.0, rad + 650.0)) * (1.0 - wnSmooth(out, 120.0, 320.0))
+            out = out + (bowl - out) * w
+        }
+    }
+    return out
+}
+
+# The number of lakes and the centre and radius of one, for the tests and the stills.
+export function wbLakeCount() -> i32 {
+    if !wb_lakeReady {
+        wbInitLakes()
+    }
+    return wb_nLakes
+}
+
+export function wbLakeX(k: i32) -> f64 {
+    return wb_lakeX[k]
+}
+
+export function wbLakeZ(k: i32) -> f64 {
+    return wb_lakeZ[k]
+}
+
+export function wbLakeRadius(k: i32) -> f64 {
+    return wb_lakeR[k]
+}
+
+# Terrain height in metres without roads. out receives, when it is not null:
+#   0  the water surface of a river at the point, or WB_NONE when there is none
+#   1  the range factor in [0, 1] (how much of the height comes from the ridged peaks)
+#   2  the river channel weight in [0, 1]
+export function wbHeightEx(x: f64, z: f64, out: ptr<f64>, lakes: bool) -> f64 {
+    let r: f64 = sqrt(x * x + z * z)
+    let plain: f64 = wnSmooth(r, 1500.0, 4600.0)
+    let wx: f64 = x + 240.0 * wnFbm(x * 0.0006 + 11.3, z * 0.0006 + 4.7, 3, 101)
+    let wz: f64 = z + 240.0 * wnFbm(x * 0.0006 - 7.1, z * 0.0006 + 19.2, 3, 202)
+    let region: f64 = wnSmooth(wnFbm(wx * 0.00022 + 3.0, wz * 0.00022, 3, 404), -0.38, 0.12)
+    let mut h: f64 = 16.0
+    let mut pk: f64 = 0.0
+    let mut riverS: f64 = WB_NONE
+    let mut chan: f64 = 0.0
+    if plain > 0.0 {
+        let hills: f64 = wbHills(wx, wz, 6)
+        h = 16.0 + plain * (40.0 + 150.0 * hills)
+        let rp: f64 = region * plain
+        if rp > 0.002 {
+            pk = wbPeaks(wx, wz)
+            let peaks: f64 = pk * sqrt(pk) * (0.55 + 0.45 * pk)
+            h = h + rp * (90.0 * hills + 1550.0 * peaks * plain)
+        }
+        # plateaus: benches of 90 m with flat treads, in the middle altitudes
+        let pm: f64 = wnSmooth(wnFbm(wx * 0.00035 + 77.0, wz * 0.00035, 2, 1301), 0.05, 0.4) * wnSmooth(h, 110.0, 240.0) * (1.0 - wnSmooth(h, 650.0, 900.0)) * (1.0 - wnSmooth(pk, 0.05, 0.25))
+        if pm > 0.0 {
+            let t: f64 = h / 90.0
+            let fl: f64 = floor(t)
+            let ht: f64 = 90.0 * (fl + wnSmooth(t - fl, 0.3, 0.7))
+            h = h + (ht - h) * pm * 0.85
+        }
+        # rivers in the lowland, a valley along the zero set of a warped noise
+        let low: f64 = (1.0 - wnSmooth(h, 230.0, 430.0)) * wnSmooth(r, 2200.0, 3600.0)
+        if low > 0.0 {
+            let mut g: array<f64, 2> = []
+            let gp: ptr<f64> = g
+            let nn: f64 = wnNoiseD(wx * 0.00048 + 9.1, wz * 0.00048 - 3.3, 1201, gp)
+            let v: f64 = sqrt(nn * nn + 0.0004) + 0.035 * wnNoise(wx * 0.004, wz * 0.004, 1202)
+            let c: f64 = 1.0 - wnSmooth(v, 0.015, 0.075)
+            if c > 0.0 {
+                let depth: f64 = 8.0 * low
+                chan = c * low
+                let coarse: f64 = 16.0 + plain * (40.0 + 150.0 * wbHills(wx, wz, 2))
+                h = h - depth * c * sqrt(c)
+                riverS = coarse - 0.3 * depth - 0.4
+                if riverS < WATER_LEVEL + 0.6 {
+                    riverS = WATER_LEVEL + 0.6
+                }
+            }
+        }
+    }
+    let detail: f64 = wnFbm(x * 0.035, z * 0.035, 4, 606) * 1.8 + wnNoise(x * 0.31, z * 0.31, 707) * 0.12
+    # crags: rough rock on the ranges
+    let crag: f64 = pk * (wnFbm(x * 0.012 + 3.0, z * 0.012, 3, 611) * 7.0 + wnNoise(x * 0.09, z * 0.09, 612) * 1.3)
+    h = h + detail * (0.35 + 0.65 * plain) + crag * region
+    # lakes: a bowl with a flat bed 9 m under the water level and banks of about 10 degrees, cut into the
+    # ground wherever the ground is higher than the bowl. The ground is lowered by a soft minimum, so the
+    # bank has no cliff however high the ground around the lake is.
+    if lakes and r > 2300.0 {
+        if !wb_lakeReady {
+            wbInitLakes()
+        }
+        h = wbLakes(x, z, h)
+    }
+    # the coast: the land falls into the sea near the edge of the world
+    let edge: f64 = wbMax(wbAbs(x), wbAbs(z))
+    h = h - wnSmooth(edge, 6300.0, 7900.0) * 900.0
+    if out != null {
+        out[0] = riverS
+        out[1] = region * pk
+        out[2] = chan
+    }
+    return h
+}
+
+export function wbHeight(x: f64, z: f64) -> f64 {
+    return wbHeightEx(x, z, null, true)
+}
+
+# The surface height of a river at (x, z), or WB_NONE. It costs about ten noise calls, and the
+# chunk generator and the surface classifier ask only where the ground is low.
+export function wbRiverSurface(x: f64, z: f64) -> f64 {
+    let mut o: array<f64, 3> = []
+    let op: ptr<f64> = o
+    wbHeightEx(x, z, op, true)
+    return op[0]
+}
+
+export function wbAbs(x: f64) -> f64 {
+    if x < 0.0 {
+        return -x
+    }
+    return x
+}
+
+export function wbMax(a: f64, b: f64) -> f64 {
+    if a > b {
+        return a
+    }
+    return b
+}
+
+export function wbMin(a: f64, b: f64) -> f64 {
+    if a < b {
+        return a
+    }
+    return b
+}

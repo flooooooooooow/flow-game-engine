@@ -1,0 +1,75 @@
+# Renders a fixed set of views of the world to PPM files, headless: mountain ranges at three distances, a
+# snowy peak, the forest road at four times of day and in a storm, a lake, a town by day and by night,
+# the sky at dawn, dusk and night, and the aerial view. Used for the pictures in docs/media and for looking
+# at the terrain, sky and trees while they are built.
+#
+#   flow run examples/world/nature_stills.flow
+#
+# Output goes to scratch/nature_frames/<name>.ppm at 1440 x 900. Convert with tools/nature_media.py.
+
+import world.terrain { wtInit, wtHeight }
+import world.scene { wscInit, wscSetDetail, wscBegin, wscFinish, wscSetSeason }
+import world.weather { wwSet }
+import world.road { wrNodeX, wrNodeZ, wrNodeHeading, wrRoadStart, wrNodeNear2 }
+import world.base { wbLakeCount, wbLakeX, wbLakeZ, wbLakeRadius }
+import render.raster { rr_set_size, rr_set_post, rr_write_ppm }
+
+const OW: i32 = 1440
+const OH: i32 = 900
+
+# yaw in degrees in the (x, z) plane, pitch in degrees, up in metres above the ground
+function shot(name: string, cx: f64, cz: f64, up: f64, yawDeg: f64, pitchDeg: f64, fov: f64, hours: f64, weather: i32, far: f64, season: i32) -> void {
+    wwSet(weather, true)
+    wscSetSeason(season)
+    rr_set_size(OW, OH)
+    rr_set_post(1, 0.12)
+    wscSetDetail(3.0, far, 150.0, 1600.0)
+    let yaw: f64 = yawDeg * 0.017453292519943295
+    let pit: f64 = pitchDeg * 0.017453292519943295
+    let cy: f64 = wtHeight(cx, cz) + up
+    # several frames so chunk and tile generation settle
+    for f in 0 to 10 {
+        wscBegin(cx, cy, cz, cos(yaw) * cos(pit), sin(pit), sin(yaw) * cos(pit), fov, hours, 400, 400)
+        wscFinish(OW, OH)
+    }
+    rr_write_ppm(name, OW, OH)
+}
+
+function main() -> i32 {
+    if !wscInit() {
+        println("renderer init failed")
+        return 1
+    }
+    let r1: i32 = wrRoadStart(1) + 260
+    let rx: f64 = wrNodeX(r1)
+    let rz: f64 = wrNodeZ(r1)
+    let rh: f64 = wrNodeHeading(r1) * 57.29577951308232
+    let dir: string = "scratch/nature_frames/"
+    shot("scratch/nature_frames/mountains_far.ppm", -1500.0, -2600.0, 60.0, 90.0, 5.0, 55.0, 17.5, 0, 24000.0, 1)
+    shot("scratch/nature_frames/mountains_mid.ppm", -1500.0, 1500.0, 60.0, 90.0, 6.0, 62.0, 16.0, 0, 20000.0, 1)
+    shot("scratch/nature_frames/mountains_near.ppm", -1500.0, 4300.0, 40.0, 90.0, 12.0, 62.0, 15.0, 0, 20000.0, 1)
+    shot("scratch/nature_frames/peak_snow.ppm", -1300.0, 5000.0, 80.0, 90.0, 12.0, 50.0, 11.0, 0, 20000.0, 1)
+    shot("scratch/nature_frames/forest_morning.ppm", rx, rz, 2.4, rh, -1.5, 62.0, 8.0, 0, 12000.0, 1)
+    shot("scratch/nature_frames/forest_noon.ppm", rx, rz, 2.4, rh, -1.5, 62.0, 12.5, 0, 12000.0, 1)
+    shot("scratch/nature_frames/forest_sunset.ppm", rx, rz, 2.4, rh, -1.0, 62.0, 19.7, 0, 12000.0, 1)
+    shot("scratch/nature_frames/forest_night.ppm", rx, rz, 2.4, rh, -1.5, 62.0, 23.4, 0, 12000.0, 1)
+    shot("scratch/nature_frames/forest_storm.ppm", rx, rz, 2.4, rh, -1.5, 62.0, 15.0, 3, 12000.0, 1)
+    shot("scratch/nature_frames/forest_autumn.ppm", rx, rz, 2.4, rh, -1.5, 62.0, 16.0, 0, 12000.0, 2)
+    shot("scratch/nature_frames/forest_winter.ppm", rx, rz, 2.4, rh, -1.5, 62.0, 12.0, 5, 12000.0, 3)
+    # the largest lake, seen from its east bank
+    let mut lk: i32 = 0
+    for k in 0 to wbLakeCount() {
+        if wbLakeRadius(k) > wbLakeRadius(lk) {
+            lk = k
+        }
+    }
+    shot("scratch/nature_frames/lake.ppm", wbLakeX(lk) + wbLakeRadius(lk) + 230.0, wbLakeZ(lk), 7.0, 180.0, -3.5, 62.0, 9.5, 0, 14000.0, 1)
+    let t0: i32 = wrNodeNear2(0, 2000.0) - 14
+    shot("scratch/nature_frames/town_day.ppm", wrNodeX(t0), wrNodeZ(t0), 2.0, wrNodeHeading(t0) * 57.29577951308232, -1.0, 62.0, 13.0, 0, 12000.0, 1)
+    shot("scratch/nature_frames/town_night.ppm", wrNodeX(t0), wrNodeZ(t0), 2.0, wrNodeHeading(t0) * 57.29577951308232, -1.0, 62.0, 22.2, 0, 12000.0, 1)
+    shot("scratch/nature_frames/sky_dawn.ppm", 0.0, 0.0, 2.4, 90.0, 8.0, 70.0, 4.2, 0, 12000.0, 1)
+    shot("scratch/nature_frames/sky_dusk.ppm", 0.0, 0.0, 2.4, 180.0, 14.0, 70.0, 20.6, 0, 12000.0, 1)
+    shot("scratch/nature_frames/sky_night.ppm", 0.0, 0.0, 2.4, 180.0, 30.0, 70.0, 23.5, 0, 12000.0, 1)
+    shot("scratch/nature_frames/aerial.ppm", -1500.0, -13500.0, 9800.0 - wtHeight(-1500.0, -13500.0), 90.0, -45.0, 50.0, 12.0, 0, 60000.0, 1)
+    return 0
+}

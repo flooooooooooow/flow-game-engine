@@ -1,0 +1,252 @@
+# The sky: the sun and the moon against known geometry, the colour of the clear sky at noon and at
+# sunset, the night, the lamp rule and the cost of skyColor.
+
+import render.raster { rr_init, rr_now_ms }
+import sky.sky { skyAstro, skyInit, skySetClock, skySetDay, skySetLatitude, skySetSpeed, skyUpdate, skyColor, skySunElevation, skyMoonElevation, skyMoonPhase, skyLampLevel, skyNight, skySunLight, skyAmbient, skyBuilds, skyMoonDir, skySunDir, skySetPaused }
+
+function near(a: f64, b: f64, tol: f64) -> bool {
+    let mut d: f64 = a - b
+    if d < 0.0 {
+        d = -d
+    }
+    return d <= tol
+}
+
+function settle(h: f64) -> void {
+    skySetClock(h)
+    for i in 0 to 20 {
+        skyUpdate(0.01, 0.1, 0.0, 0.0001, 3.0, 0.5, 0.0, 10.0, 0.0, 1.0, 0.0)
+    }
+}
+
+function main() -> i32 {
+    rr_init(64, 64, 1)
+    skyInit()
+    skySetPaused(true)
+    let mut fails: i32 = 0
+    let mut c: array<f64, 3> = []
+    let cp: ptr<f64> = c
+    # 1. the sun at noon on the June solstice at 52 degrees north is 61.4 degrees up (90 - 52 + 23.4)
+    skySetLatitude(52.0)
+    skySetDay(172.0)
+    settle(12.0)
+    let el: f64 = asin(skySunElevation()) * 57.29577951308232
+    println("noon elevation at 52 N on day 172 (expected 61.4 degrees):")
+    println(el)
+    if !near(el, 61.4, 0.4) {
+        println("FAIL noon elevation")
+        fails = fails + 1
+    }
+    # 2. on the equinox at the equator the sun is overhead at noon and the day is 12 hours
+    skySetLatitude(0.0)
+    skySetDay(80.0)
+    settle(12.0)
+    println("noon elevation on the equator at the equinox (degrees):")
+    println(asin(skySunElevation()) * 57.29577951308232)
+    if skySunElevation() < 0.995 {
+        println("FAIL sun overhead at the equator")
+        fails = fails + 1
+    }
+    let mut up: i32 = 0
+    for i in 0 to 240 {
+        skySetClock((i as f64) * 0.1)
+        skyAstro()
+        if skySunElevation() > 0.0 {
+            up = up + 1
+        }
+    }
+    println("hours of daylight at the equator on the equinox:")
+    println((up as f64) * 0.1)
+    if !near((up as f64) * 0.1, 12.0, 0.3) {
+        println("FAIL day length")
+        fails = fails + 1
+    }
+    # 3. the moon: new moon is near the sun, full moon opposite it, and moonrise is later each day
+    skySetLatitude(52.0)
+    skySetDay(172.0)
+    let mut minPh: f64 = 2.0
+    let mut maxPh: f64 = -1.0
+    for d in 0 to 30 {
+        skySetDay(172.0 + (d as f64))
+        skySetClock(12.0)
+        skyAstro()
+        let ph: f64 = skyMoonPhase()
+        if ph < minPh {
+            minPh = ph
+        }
+        if ph > maxPh {
+            maxPh = ph
+        }
+    }
+    println("lit fraction of the moon over 30 days, smallest and largest:")
+    println(minPh)
+    println(maxPh)
+    if minPh > 0.03 or maxPh < 0.97 {
+        println("FAIL moon phase range")
+        fails = fails + 1
+    }
+    # Moonrise delay from one day to the next, averaged over a week, on the equator. There the delay is the
+    # 12.2 degrees that the moon falls behind the sun each day divided by 15 degrees an hour, 49 minutes. At 52
+    # degrees north it is much shorter in some seasons (the harvest moon effect), so the equator is the test.
+    skySetLatitude(0.0)
+    let mut firstRise: f64 = -1.0
+    let mut lastRise: f64 = -1.0
+    let mut nRise: i32 = 0
+    let mut unwrap: f64 = 0.0
+    let mut prevRise: f64 = -1.0
+    for dd in 0 to 8 {
+        skySetDay(190.0 + (dd as f64))
+        let mut prev: f64 = -2.0
+        let mut found: bool = false
+        for i in 0 to 2880 {
+            let h: f64 = (i as f64) / 120.0
+            skySetClock(h)
+            skyAstro()
+            let m: f64 = skyMoonElevation()
+            if !found and prev < 0.0 and m >= 0.0 and prev > -1.5 and i > 0 {
+                found = true
+                if prevRise >= 0.0 and h < prevRise {
+                    unwrap = unwrap + 24.0
+                }
+                prevRise = h
+                if nRise == 0 {
+                    firstRise = h + unwrap
+                }
+                lastRise = h + unwrap
+                nRise = nRise + 1
+            }
+            prev = m
+        }
+    }
+    let delay: f64 = (lastRise - firstRise) * 60.0 / ((nRise - 1) as f64)
+    println("moonrises found in 8 days, mean daily delay (minutes, expected near 50):")
+    println(nRise)
+    println(delay)
+    if nRise < 6 or delay < 42.0 or delay > 58.0 {
+        println("FAIL moonrise delay")
+        fails = fails + 1
+    }
+    skySetLatitude(52.0)
+    # 4. the clear sky: blue at the zenith at noon, red at the horizon at sunset
+    skySetDay(172.0)
+    settle(12.5)
+    skyColor(0.0, 1.0, 0.0, cp)
+    println("zenith at noon, r g b:")
+    println(cp[0])
+    println(cp[1])
+    println(cp[2])
+    if cp[2] < cp[0] + 0.25 or cp[2] < 0.55 {
+        println("FAIL a blue zenith")
+        fails = fails + 1
+    }
+    # toward the sun at sunset: look along the sun's horizontal direction
+    skySetDay(172.0)
+    settle(19.9)
+    let mut sd: array<f64, 3> = []
+    let sp: ptr<f64> = sd
+    skySunDir(sp)
+    let hl: f64 = sqrt(sp[0] * sp[0] + sp[2] * sp[2])
+    skyColor(sp[0] / hl * 0.998, 0.06, sp[2] / hl * 0.998, cp)
+    println("sky near the setting sun, r g b (red over blue expected):")
+    println(cp[0])
+    println(cp[1])
+    println(cp[2])
+    if cp[0] < cp[2] * 1.3 {
+        println("FAIL a red sunset")
+        fails = fails + 1
+    }
+    # sunlight is redder at sunset than at noon
+    let mut sl: array<f64, 3> = []
+    let slp: ptr<f64> = sl
+    skySunLight(slp)
+    let sunsetRatio: f64 = slp[2] / (slp[0] + 1.0e-9)
+    settle(12.5)
+    skySunLight(slp)
+    let noonRatio: f64 = slp[2] / (slp[0] + 1.0e-9)
+    println("blue over red of the sunlight, sunset then noon:")
+    println(sunsetRatio)
+    println(noonRatio)
+    if sunsetRatio > noonRatio * 0.8 {
+        println("FAIL sunlight does not redden")
+        fails = fails + 1
+    }
+    # 5. the night is dark, the lamps are on, and the ambient light never falls to zero
+    settle(1.0)
+    skyColor(0.0, 1.0, 0.0, cp)
+    println("zenith at night, lamp level, night:")
+    println(cp[2])
+    println(skyLampLevel())
+    println(skyNight())
+    if cp[0] + cp[1] + cp[2] > 0.25 {
+        println("FAIL the night sky is bright")
+        fails = fails + 1
+    }
+    if skyLampLevel() < 0.99 {
+        println("FAIL lamps at night")
+        fails = fails + 1
+    }
+    let mut am: array<f64, 3> = []
+    let ap: ptr<f64> = am
+    skyAmbient(ap)
+    if ap[2] < 0.02 {
+        println("FAIL night ambient")
+        fails = fails + 1
+    }
+    settle(12.0)
+    if skyLampLevel() > 0.01 {
+        println("FAIL lamps at noon")
+        fails = fails + 1
+    }
+    # lamps come on as the sun goes down and never switch off again before the morning
+    let mut last: f64 = 0.0
+    let mut mono: bool = true
+    for i in 0 to 80 {
+        skySetClock(17.0 + (i as f64) * 0.1)
+        skyUpdate(0.001, 0.1, 0.0, 0.0001, 3.0, 0.5, 0.0, 10.0, 0.0, 1.0, 0.0)
+        let l: f64 = skyLampLevel()
+        if l < last - 1.0e-9 {
+            mono = false
+        }
+        last = l
+    }
+    if !mono or last < 0.99 {
+        println("FAIL lamp ramp")
+        fails = fails + 1
+    }
+    # Normal clock advancement must not trigger a full sun and moon table rebuild per frame.
+    settle(12.0)
+    skySetPaused(false)
+    skySetSpeed(1.0 / 3600.0)
+    let buildsBefore: i32 = skyBuilds()
+    for i in 0 to 120 {
+        skyUpdate(1.0 / 120.0, 0.1, 0.0, 0.0001, 3.0, 0.5, 0.0, 10.0, 0.0, 1.0, 0.0)
+    }
+    let buildsAfter: i32 = skyBuilds()
+    if buildsAfter != buildsBefore {
+        println("FAIL ordinary clock advance rebuilt the sky tables")
+        fails = fails + 1
+    }
+    skySetPaused(true)
+    skySetSpeed(0.0)
+    # 6. the cost of skyColor
+    settle(12.0)
+    let t0: f64 = rr_now_ms()
+    let mut s: f64 = 0.0
+    for i in 0 to 200000 {
+        let a: f64 = (i as f64) * 0.001
+        skyColor(cos(a) * 0.9, 0.3 + 0.2 * sin(a), sin(a) * 0.9, cp)
+        s = s + cp[0]
+    }
+    let ns: f64 = (rr_now_ms() - t0) * 1000000.0 / 200000.0
+    println("skyColor, ns per call:")
+    println(ns)
+    if ns > 400.0 {
+        println("FAIL skyColor is slow")
+        fails = fails + 1
+    }
+    if fails > 0 {
+        return 1
+    }
+    println("PASS nature_test_sky")
+    return 0
+}

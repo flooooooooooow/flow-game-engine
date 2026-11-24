@@ -1,0 +1,1257 @@
+# @module nature.assets
+# Procedural meshes and textures for the world. Nothing here is loaded from a file.
+#
+# Trees are built from branching geometry: a tapered trunk with a flared foot, a hierarchy of
+# branches that split with a spread, bend toward the light and sag under gravity like the EZ-Tree
+# growth rules, and clusters of leaves. A cluster is a lumpy low-poly blob, ringed by smaller
+# satellites, whose vertex colours carry a baked ambient occlusion (darker toward the inside and
+# the underside) and a variation between neighbours. The generators follow the idea of an L-system
+# (Prusinkiewicz and Lindenmayer, "The Algorithmic Beauty of Plants", 1990): a rule that turns one
+# segment into its successors, here with a seeded random choice of angles and lengths. Each tree
+# has a full mesh and a simplified one (the trunk and a few clusters), and the renderer draws a
+# billboard whose two colours are measured from the model after that.
+#
+# Vertex colours carry a class in the top byte: 255 plain, 1 foliage (takes the seasonal tint and
+# the snow), 2 window (lit at night), 4 lamp (glows at night). Template flags: bit 0 sway in the
+# wind, bit 1 two-sided.
+
+import world.noise { wnRand, wnClamp, wnSmooth }
+import render.raster { RrTemplate }
+
+extern {
+    function calloc(n: i64, size: i64) -> ptr<void>
+}
+
+export const NK_SPRUCE: i32 = 0
+export const NK_PINE: i32 = 1
+export const NK_OAK: i32 = 2
+export const NK_BIRCH: i32 = 3
+export const NK_POPLAR: i32 = 4
+export const NK_DEAD: i32 = 5
+export const NK_SHRUB: i32 = 6
+export const NK_GRASS: i32 = 7
+export const NK_FERN: i32 = 8
+export const NK_FLOWERS: i32 = 9
+export const NK_BOULDER: i32 = 10
+export const NK_SLAB: i32 = 11
+export const NK_STONES: i32 = 12
+export const NK_POST: i32 = 13
+export const NK_SIGN30: i32 = 14
+export const NK_SIGN50: i32 = 15
+export const NK_SIGN80: i32 = 16
+export const NK_CHEV_L: i32 = 17
+export const NK_CHEV_R: i32 = 18
+export const NK_LAMP: i32 = 19
+export const NK_MILE: i32 = 20
+export const NK_RAIL: i32 = 21
+export const NK_HOUSE_A: i32 = 22
+export const NK_HOUSE_B: i32 = 23
+export const NK_HOUSE_C: i32 = 24
+export const NK_COUNT: i32 = 25
+
+const NA_MAXV: i32 = 4200
+const NA_MAXT: i32 = 5200
+
+let mut na_ready: bool = false
+let mut na_tpl: ptr<ptr<RrTemplate>> = null
+let mut na_v: ptr<f32> = null
+let mut na_n: ptr<f32> = null
+let mut na_c: ptr<u32> = null
+let mut na_i: ptr<i32> = null
+let mut na_nv: i32 = 0
+let mut na_nt: i32 = 0
+let mut na_rad: f32 = 0.0
+let mut na_maxy: f32 = 0.0
+let mut na_maxr: f32 = 0.0
+let mut na_seed: i32 = 1
+# unit icosahedron, subdivided once: 42 vertices, 80 faces; and the plain one with 12 and 20
+let mut na_icoV: ptr<f64> = null
+let mut na_icoF: ptr<i32> = null
+let mut na_icoNV: i32 = 0
+let mut na_icoNF: i32 = 0
+let mut na_ico0V: ptr<f64> = null
+let mut na_ico0F: ptr<i32> = null
+let mut na_detail: ptr<u32> = null
+
+# ---- colour and random helpers ----------------------------------------------------------------
+
+function naRgb(r: f64, g: f64, b: f64, cls: u32) -> u32 {
+    let mut ri: i32 = (r * 255.0 + 0.5) as i32
+    let mut gi: i32 = (g * 255.0 + 0.5) as i32
+    let mut bi: i32 = (b * 255.0 + 0.5) as i32
+    if ri < 0 { ri = 0 }
+    if gi < 0 { gi = 0 }
+    if bi < 0 { bi = 0 }
+    if ri > 255 { ri = 255 }
+    if gi > 255 { gi = 255 }
+    if bi > 255 { bi = 255 }
+    return (ri as u32) | ((gi as u32) << 8) | ((bi as u32) << 16) | (cls << 24)
+}
+
+function naR(a: i32, b: i32) -> f64 {
+    return wnRand(a + na_seed * 131, b, 5000 + na_seed)
+}
+
+function naCr(c: u32) -> f64 {
+    return ((c & 255) as f64) / 255.0
+}
+
+function naCg(c: u32) -> f64 {
+    return (((c >> 8) & 255) as f64) / 255.0
+}
+
+function naCb(c: u32) -> f64 {
+    return (((c >> 16) & 255) as f64) / 255.0
+}
+
+# Scales the colour by k and keeps the class.
+function naShade(c: u32, k: f64) -> u32 {
+    return naRgb(naCr(c) * k, naCg(c) * k, naCb(c) * k, c >> 24)
+}
+
+function naMix(a: u32, b: u32, t: f64) -> u32 {
+    return naRgb(naCr(a) + (naCr(b) - naCr(a)) * t, naCg(a) + (naCg(b) - naCg(a)) * t, naCb(a) + (naCb(b) - naCb(a)) * t, a >> 24)
+}
+
+# ---- mesh builder -----------------------------------------------------------------------------------
+
+function naBegin() -> void {
+    if na_v == null {
+        na_v = calloc((NA_MAXV * 3) as i64, 4) as ptr<f32>
+        na_n = calloc((NA_MAXV * 3) as i64, 4) as ptr<f32>
+        na_c = calloc(NA_MAXV as i64, 4) as ptr<u32>
+        na_i = calloc((NA_MAXT * 3) as i64, 4) as ptr<i32>
+    }
+    na_nv = 0
+    na_nt = 0
+    na_rad = 0.0
+    na_maxy = 0.0
+    na_maxr = 0.0
+}
+
+function naVert(x: f64, y: f64, z: f64, nx: f64, ny: f64, nz: f64, col: u32) -> i32 {
+    if na_nv >= NA_MAXV - 1 {
+        return na_nv - 1
+    }
+    let mut l: f64 = sqrt(nx * nx + ny * ny + nz * nz)
+    if l < 1.0e-9 {
+        l = 1.0
+    }
+    let k: i32 = na_nv
+    na_v[k * 3] = x as f32
+    na_v[k * 3 + 1] = y as f32
+    na_v[k * 3 + 2] = z as f32
+    na_n[k * 3] = (nx / l) as f32
+    na_n[k * 3 + 1] = (ny / l) as f32
+    na_n[k * 3 + 2] = (nz / l) as f32
+    na_c[k] = col
+    na_nv = k + 1
+    let r: f32 = sqrt(x * x + y * y + z * z) as f32
+    if r > na_rad {
+        na_rad = r
+    }
+    let hr: f32 = sqrt(x * x + z * z) as f32
+    if hr > na_maxr {
+        na_maxr = hr
+    }
+    if (y as f32) > na_maxy {
+        na_maxy = y as f32
+    }
+    return k
+}
+
+# A triangle, wound so that its geometric normal agrees with the vertex normals.
+function naTri(a: i32, b: i32, c: i32) -> void {
+    if na_nt >= NA_MAXT - 1 {
+        return
+    }
+    let ax: f32 = na_v[a * 3]
+    let ay: f32 = na_v[a * 3 + 1]
+    let az: f32 = na_v[a * 3 + 2]
+    let ux: f32 = na_v[b * 3] - ax
+    let uy: f32 = na_v[b * 3 + 1] - ay
+    let uz: f32 = na_v[b * 3 + 2] - az
+    let vx: f32 = na_v[c * 3] - ax
+    let vy: f32 = na_v[c * 3 + 1] - ay
+    let vz: f32 = na_v[c * 3 + 2] - az
+    let gx: f32 = uy * vz - uz * vy
+    let gy: f32 = uz * vx - ux * vz
+    let gz: f32 = ux * vy - uy * vx
+    let sx: f32 = na_n[a * 3] + na_n[b * 3] + na_n[c * 3]
+    let sy: f32 = na_n[a * 3 + 1] + na_n[b * 3 + 1] + na_n[c * 3 + 1]
+    let sz: f32 = na_n[a * 3 + 2] + na_n[b * 3 + 2] + na_n[c * 3 + 2]
+    let t: i32 = na_nt
+    if gx * sx + gy * sy + gz * sz >= 0.0 {
+        na_i[t * 3] = a
+        na_i[t * 3 + 1] = b
+        na_i[t * 3 + 2] = c
+    } else {
+        na_i[t * 3] = a
+        na_i[t * 3 + 1] = c
+        na_i[t * 3 + 2] = b
+    }
+    na_nt = t + 1
+}
+
+function naFinish(lod1: ptr<RrTemplate>, lodNear: f64, flags: i32, bill: i32, crownLo: f64, crownW: f64) -> ptr<RrTemplate> {
+    let t: ptr<RrTemplate> = calloc(1, 128) as ptr<RrTemplate>
+    let nv: i32 = na_nv
+    let nt: i32 = na_nt
+    t.nv = nv
+    t.nt = nt
+    t.pos = calloc((nv * 3) as i64, 4) as ptr<f32>
+    t.nrm = calloc((nv * 3) as i64, 4) as ptr<f32>
+    t.col = calloc(nv as i64, 4) as ptr<u32>
+    t.idx = calloc((nt * 3) as i64, 4) as ptr<i32>
+    for i in 0 to nv * 3 {
+        t.pos[i] = na_v[i]
+        t.nrm[i] = na_n[i]
+    }
+    for i in 0 to nv {
+        t.col[i] = na_c[i]
+    }
+    for i in 0 to nt * 3 {
+        t.idx[i] = na_i[i]
+    }
+    t.radius = na_rad
+    t.billW = na_maxr * 2.0
+    t.billH = na_maxy
+    # The billboard takes the mean colour of the lower third and of the upper third of the model,
+    # measured from the vertices of the model itself.
+    let mut lr: f64 = 0.0
+    let mut lg: f64 = 0.0
+    let mut lb: f64 = 0.0
+    let mut ln: f64 = 0.0
+    let mut hr: f64 = 0.0
+    let mut hg: f64 = 0.0
+    let mut hb: f64 = 0.0
+    let mut hn: f64 = 0.0
+    # With foliage, the two colours are the mean of the lower and of the upper half of the leaves.
+    # Without it (rocks, posts) they are the lower and the upper part of the whole model.
+    let mut fy0: f64 = 1.0e9
+    let mut fy1: f64 = -1.0e9
+    let mut nf: i32 = 0
+    for i in 0 to nv {
+        if (na_c[i] >> 24) == 1 {
+            let y: f64 = na_v[i * 3 + 1] as f64
+            if y < fy0 {
+                fy0 = y
+            }
+            if y > fy1 {
+                fy1 = y
+            }
+            nf = nf + 1
+        }
+    }
+    let ymid: f64 = 0.5 * (fy0 + fy1)
+    for i in 0 to nv {
+        let y: f64 = na_v[i * 3 + 1] as f64
+        let c: u32 = na_c[i]
+        let mut low: bool = y < (na_maxy as f64) * 0.45
+        let mut high: bool = y > (na_maxy as f64) * 0.6
+        if nf > 0 {
+            if (c >> 24) != 1 {
+                continue
+            }
+            low = y <= ymid
+            high = y > ymid
+        }
+        if low {
+            lr = lr + naCr(c)
+            lg = lg + naCg(c)
+            lb = lb + naCb(c)
+            ln = ln + 1.0
+        }
+        if high {
+            hr = hr + naCr(c)
+            hg = hg + naCg(c)
+            hb = hb + naCb(c)
+            hn = hn + 1.0
+        }
+    }
+    if ln < 1.0 {
+        ln = 1.0
+    }
+    if hn < 1.0 {
+        hn = 1.0
+    }
+    t.bc0 = naRgb(lr / ln * 0.9, lg / ln * 0.9, lb / ln * 0.9, 255)
+    t.bc1 = naRgb(hr / hn * 1.05, hg / hn * 1.05, hb / hn * 1.05, 255)
+    t.lod1 = lod1
+    t.lodNear = lodNear as f32
+    t.flags = flags
+    t.bill = bill
+    t.crownLo = crownLo as f32
+    t.crownW = crownW as f32
+    return t
+}
+
+# ---- primitives ---------------------------------------------------------------------------------------
+
+# A tapered tube from (x0, y0, z0) with radius r0 to (x1, y1, z1) with radius r1.
+function naTube(x0: f64, y0: f64, z0: f64, r0: f64, x1: f64, y1: f64, z1: f64, r1: f64, sides: i32, c0: u32, c1: u32) -> void {
+    let mut ax: f64 = x1 - x0
+    let mut ay: f64 = y1 - y0
+    let mut az: f64 = z1 - z0
+    let al: f64 = sqrt(ax * ax + ay * ay + az * az)
+    if al < 1.0e-6 {
+        return
+    }
+    ax = ax / al
+    ay = ay / al
+    az = az / al
+    let mut rx: f64 = 0.0
+    let mut ry: f64 = 0.0
+    let mut rz: f64 = 1.0
+    if az > 0.9 or az < -0.9 {
+        rx = 1.0
+        rz = 0.0
+    }
+    let mut ux: f64 = ay * rz - az * ry
+    let mut uy: f64 = az * rx - ax * rz
+    let mut uz: f64 = ax * ry - ay * rx
+    let ul: f64 = sqrt(ux * ux + uy * uy + uz * uz)
+    ux = ux / ul
+    uy = uy / ul
+    uz = uz / ul
+    let vx: f64 = ay * uz - az * uy
+    let vy: f64 = az * ux - ax * uz
+    let vz: f64 = ax * uy - ay * ux
+    let slope: f64 = (r0 - r1) / al
+    let first: i32 = na_nv
+    for k in 0 to sides + 1 {
+        let a: f64 = 6.283185307179586 * (k as f64) / (sides as f64)
+        let ca: f64 = cos(a)
+        let sa: f64 = sin(a)
+        let nx: f64 = ca * ux + sa * vx + slope * ax
+        let ny: f64 = ca * uy + sa * vy + slope * ay
+        let nz: f64 = ca * uz + sa * vz + slope * az
+        naVert(x0 + r0 * (ca * ux + sa * vx), y0 + r0 * (ca * uy + sa * vy), z0 + r0 * (ca * uz + sa * vz), nx, ny, nz, c0)
+        naVert(x1 + r1 * (ca * ux + sa * vx), y1 + r1 * (ca * uy + sa * vy), z1 + r1 * (ca * uz + sa * vz), nx, ny, nz, c1)
+    }
+    for k in 0 to sides {
+        let a: i32 = first + k * 2
+        naTri(a, a + 2, a + 1)
+        naTri(a + 1, a + 2, a + 3)
+    }
+}
+
+function naBuildIco() -> void {
+    na_ico0V = calloc(12 * 3, 8) as ptr<f64>
+    na_ico0F = calloc(20 * 3, 4) as ptr<i32>
+    let t: f64 = (1.0 + sqrt(5.0)) * 0.5
+    let raw: array<f64, 36> = [-1.0, t, 0.0, 1.0, t, 0.0, -1.0, -t, 0.0, 1.0, -t, 0.0, 0.0, -1.0, t, 0.0, 1.0, t, 0.0, -1.0, -t, 0.0, 1.0, -t, t, 0.0, -1.0, t, 0.0, 1.0, -t, 0.0, -1.0, -t, 0.0, 1.0]
+    for i in 0 to 12 {
+        let x: f64 = raw[i * 3]
+        let y: f64 = raw[i * 3 + 1]
+        let z: f64 = raw[i * 3 + 2]
+        let l: f64 = sqrt(x * x + y * y + z * z)
+        na_ico0V[i * 3] = x / l
+        na_ico0V[i * 3 + 1] = y / l
+        na_ico0V[i * 3 + 2] = z / l
+    }
+    let fr: array<i32, 60> = [0, 11, 5, 0, 5, 1, 0, 1, 7, 0, 7, 10, 0, 10, 11, 1, 5, 9, 5, 11, 4, 11, 10, 2, 10, 7, 6, 7, 1, 8, 3, 9, 4, 3, 4, 2, 3, 2, 6, 3, 6, 8, 3, 8, 9, 4, 9, 5, 2, 4, 11, 6, 2, 10, 8, 6, 7, 9, 8, 1]
+    for i in 0 to 60 {
+        na_ico0F[i] = fr[i]
+    }
+    # one subdivision: a vertex at the middle of every edge, pushed to the sphere
+    na_icoV = calloc(42 * 3, 8) as ptr<f64>
+    na_icoF = calloc(80 * 3, 4) as ptr<i32>
+    for i in 0 to 36 {
+        na_icoV[i] = na_ico0V[i]
+    }
+    na_icoNV = 12
+    na_icoNF = 0
+    let mut mid: array<i32, 144> = []
+    for i in 0 to 144 {
+        mid[i] = -1
+    }
+    for f in 0 to 20 {
+        let a: i32 = na_ico0F[f * 3]
+        let b: i32 = na_ico0F[f * 3 + 1]
+        let c: i32 = na_ico0F[f * 3 + 2]
+        let ab: i32 = naMidpoint(a, b, mid)
+        let bc: i32 = naMidpoint(b, c, mid)
+        let ca: i32 = naMidpoint(c, a, mid)
+        naAddF(a, ab, ca)
+        naAddF(b, bc, ab)
+        naAddF(c, ca, bc)
+        naAddF(ab, bc, ca)
+    }
+}
+
+function naAddF(a: i32, b: i32, c: i32) -> void {
+    na_icoF[na_icoNF * 3] = a
+    na_icoF[na_icoNF * 3 + 1] = b
+    na_icoF[na_icoNF * 3 + 2] = c
+    na_icoNF = na_icoNF + 1
+}
+
+function naMidpoint(a: i32, b: i32, mid: ptr<i32>) -> i32 {
+    let mut lo: i32 = a
+    let mut hi: i32 = b
+    if a > b {
+        lo = b
+        hi = a
+    }
+    let key: i32 = lo * 12 + hi
+    if mid[key] >= 0 {
+        return mid[key]
+    }
+    let x: f64 = na_icoV[a * 3] + na_icoV[b * 3]
+    let y: f64 = na_icoV[a * 3 + 1] + na_icoV[b * 3 + 1]
+    let z: f64 = na_icoV[a * 3 + 2] + na_icoV[b * 3 + 2]
+    let l: f64 = sqrt(x * x + y * y + z * z)
+    let k: i32 = na_icoNV
+    na_icoV[k * 3] = x / l
+    na_icoV[k * 3 + 1] = y / l
+    na_icoV[k * 3 + 2] = z / l
+    na_icoNV = k + 1
+    mid[key] = k
+    return k
+}
+
+# A lumpy ellipsoid centred at (cx, cy, cz) with radii (rx, ry, rz). detail 0 is an octahedron
+# (8 triangles), 1 an icosahedron (20), 2 its subdivision (80). Vertices are pushed in or out by
+# lump, the colour darkens toward the underside and the inside (baked occlusion) and varies from
+# vertex to vertex. cls is the colour class.
+function naBlob(cx: f64, cy: f64, cz: f64, rx: f64, ry: f64, rz: f64, detail: i32, lump: f64, col: u32, ao: f64, seed: i32) -> void {
+    let first: i32 = na_nv
+    let mut nvv: i32 = 12
+    let mut nff: i32 = 20
+    let mut vv: ptr<f64> = na_ico0V
+    let mut ff: ptr<i32> = na_ico0F
+    if detail >= 2 {
+        nvv = na_icoNV
+        nff = na_icoNF
+        vv = na_icoV
+        ff = na_icoF
+    }
+    if detail == 0 {
+        # octahedron
+        let ov: array<f64, 18> = [1.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, -1.0]
+        let of: array<i32, 24> = [0, 2, 4, 2, 1, 4, 1, 3, 4, 3, 0, 4, 2, 0, 5, 1, 2, 5, 3, 1, 5, 0, 3, 5]
+        for i in 0 to 6 {
+            let dx: f64 = ov[i * 3]
+            let dy: f64 = ov[i * 3 + 1]
+            let dz: f64 = ov[i * 3 + 2]
+            let f: f64 = 1.0 + lump * (naR(seed, i) - 0.5)
+            let sh: f64 = 1.0 - ao * (0.5 - 0.5 * dy) + 0.1 * (naR(seed + 9, i) - 0.5)
+            naVert(cx + rx * dx * f, cy + ry * dy * f, cz + rz * dz * f, dx / rx, dy / ry, dz / rz, naShade(col, sh))
+        }
+        for t in 0 to 8 {
+            naTri(first + of[t * 3], first + of[t * 3 + 1], first + of[t * 3 + 2])
+        }
+        return
+    }
+    for i in 0 to nvv {
+        let dx: f64 = vv[i * 3]
+        let dy: f64 = vv[i * 3 + 1]
+        let dz: f64 = vv[i * 3 + 2]
+        let f: f64 = 1.0 + lump * (naR(seed, i) - 0.5) * 2.0
+        let sh: f64 = 1.0 - ao * (0.5 - 0.5 * dy) + 0.16 * (naR(seed + 9, i) - 0.5)
+        naVert(cx + rx * dx * f, cy + ry * dy * f, cz + rz * dz * f, dx / rx, dy / ry, dz / rz, naShade(col, sh))
+    }
+    for t in 0 to nff {
+        naTri(first + ff[t * 3], first + ff[t * 3 + 1], first + ff[t * 3 + 2])
+    }
+}
+
+# A flat-shaded faceted ellipsoid for rocks: each face has its own vertices and normal. Radii are
+# noisy per vertex direction, like a boulder that has split along planes. The top is tinted with
+# moss by the slope of the face.
+function naRockBody(rx: f64, ry: f64, rz: f64, lump: f64, base: u32, moss: u32, mossAmt: f64, seed: i32, detail: i32) -> void {
+    let mut nff: i32 = 20
+    let mut vv: ptr<f64> = na_ico0V
+    let mut ff: ptr<i32> = na_ico0F
+    if detail >= 1 {
+        nff = na_icoNF
+        vv = na_icoV
+        ff = na_icoF
+    }
+    for t in 0 to nff {
+        let mut px: array<f64, 3> = []
+        let mut py: array<f64, 3> = []
+        let mut pz: array<f64, 3> = []
+        for k in 0 to 3 {
+            let i: i32 = ff[t * 3 + k]
+            let dx: f64 = vv[i * 3]
+            let dy: f64 = vv[i * 3 + 1]
+            let dz: f64 = vv[i * 3 + 2]
+            let f: f64 = 1.0 + lump * (naR(seed, i) - 0.5) * 2.0
+            px[k] = rx * dx * f
+            py[k] = ry * dy * f
+            pz[k] = rz * dz * f
+            if py[k] < -ry * 0.25 {
+                py[k] = -ry * 0.25
+            }
+        }
+        let ux: f64 = px[1] - px[0]
+        let uy: f64 = py[1] - py[0]
+        let uz: f64 = pz[1] - pz[0]
+        let vx: f64 = px[2] - px[0]
+        let vy: f64 = py[2] - py[0]
+        let vz: f64 = pz[2] - pz[0]
+        let mut nx: f64 = uy * vz - uz * vy
+        let mut ny: f64 = uz * vx - ux * vz
+        let mut nz: f64 = ux * vy - uy * vx
+        let cxm: f64 = px[0] + px[1] + px[2]
+        let cym: f64 = py[0] + py[1] + py[2]
+        let czm: f64 = pz[0] + pz[1] + pz[2]
+        if nx * cxm + ny * cym + nz * czm < 0.0 {
+            nx = -nx
+            ny = -ny
+            nz = -nz
+        }
+        let nl: f64 = sqrt(nx * nx + ny * ny + nz * nz) + 1.0e-9
+        let ndy: f64 = ny / nl
+        let tone: f64 = 0.82 + 0.36 * naR(seed + 3, t)
+        let mut col: u32 = naShade(base, tone)
+        let m: f64 = wnClamp(ndy * 1.6 - 0.35, 0.0, 1.0) * mossAmt
+        col = naMix(col, naShade(moss, 0.8 + 0.4 * naR(seed + 4, t)), m)
+        let a: i32 = naVert(px[0], py[0], pz[0], nx, ny, nz, col)
+        let b: i32 = naVert(px[1], py[1], pz[1], nx, ny, nz, col)
+        let c: i32 = naVert(px[2], py[2], pz[2], nx, ny, nz, col)
+        naTri(a, b, c)
+    }
+}
+
+# An axis-aligned box with flat normals.
+function naBox(x0: f64, y0: f64, z0: f64, x1: f64, y1: f64, z1: f64, col: u32, top: u32) -> void {
+    naQuadN(x1, y0, z1, x1, y0, z0, x1, y1, z0, x1, y1, z1, 1.0, 0.0, 0.0, col)
+    naQuadN(x0, y0, z0, x0, y0, z1, x0, y1, z1, x0, y1, z0, -1.0, 0.0, 0.0, col)
+    naQuadN(x0, y0, z1, x1, y0, z1, x1, y1, z1, x0, y1, z1, 0.0, 0.0, 1.0, col)
+    naQuadN(x1, y0, z0, x0, y0, z0, x0, y1, z0, x1, y1, z0, 0.0, 0.0, -1.0, col)
+    naQuadN(x0, y1, z1, x1, y1, z1, x1, y1, z0, x0, y1, z0, 0.0, 1.0, 0.0, top)
+}
+
+function naQuadN(ax: f64, ay: f64, az: f64, bx: f64, by: f64, bz: f64, cx: f64, cy: f64, cz: f64, dx: f64, dy: f64, dz: f64, nx: f64, ny: f64, nz: f64, col: u32) -> void {
+    let a: i32 = naVert(ax, ay, az, nx, ny, nz, col)
+    let b: i32 = naVert(bx, by, bz, nx, ny, nz, col)
+    let c: i32 = naVert(cx, cy, cz, nx, ny, nz, col)
+    let d: i32 = naVert(dx, dy, dz, nx, ny, nz, col)
+    naTri(a, b, c)
+    naTri(a, c, d)
+}
+
+# ---- trees ----------------------------------------------------------------------------------------------
+
+# A leaf cluster: one clump with a few small satellites around it, so the crown breaks up into
+# separate masses instead of a single balloon. lod 1 uses one blob to stay cheap.
+function naLeafClump(cx: f64, cy: f64, cz: f64, r: f64, col: u32, seed: i32, lod: i32) -> void {
+    naBlob(cx, cy, cz, r, r * 0.85, r, 1, 0.26, naShade(col, 0.88 + 0.26 * naR(seed, 3)), 0.5, seed * 7 + 1)
+    if lod != 0 {
+        return
+    }
+    let n: i32 = 3
+    for i in 0 to n {
+        let a: f64 = 6.283185307179586 * (i as f64) / (n as f64) + 1.3 * naR(seed, 60 + i)
+        let off: f64 = r * (0.6 + 0.35 * naR(seed, 70 + i))
+        let rr: f64 = r * (0.48 + 0.22 * naR(seed, 80 + i))
+        naBlob(cx + cos(a) * off, cy + r * 0.3 * (naR(seed, 90 + i) - 0.3), cz + sin(a) * off, rr, rr * 0.8, rr, 0, 0.3, naShade(col, 0.82 + 0.34 * naR(seed, 95 + i)), 0.42, seed * 7 + i + 2)
+    }
+}
+
+# One branch and its successors. A segment goes from (x, y, z) along (dx, dy, dz). It ends in a
+# leaf cluster when the depth is spent, otherwise it splits into children that spread around the
+# axis and bend toward the light. lod 0 is the full tree and lod 1 the simplified one.
+function naBranch(x: f64, y: f64, z: f64, dx: f64, dy: f64, dz: f64, len: f64, rad: f64, depth: i32, kids: i32, spread: f64, bark: u32, leaf: u32, clump: f64, seed: i32, lod: i32) -> void {
+    let ex: f64 = x + dx * len
+    let ey: f64 = y + dy * len
+    let ez: f64 = z + dz * len
+    let r1: f64 = rad * 0.62
+    if lod == 0 {
+        naTube(x, y, z, rad, ex, ey, ez, r1, 5 - (3 - depth) / 2, naShade(bark, 0.9 + 0.2 * naR(seed, 1)), naShade(bark, 0.9 + 0.2 * naR(seed, 2)))
+    }
+    if depth <= 0 {
+        naLeafClump(ex, ey + clump * 0.15, ez, clump, leaf, seed, lod)
+        return
+    }
+    let mut k: i32 = 0
+    while k < kids {
+        let a: f64 = 6.283185307179586 * (k as f64) / (kids as f64) + 6.28 * naR(seed, 10 + k)
+        let sp: f64 = spread * (0.75 + 0.5 * naR(seed, 20 + k))
+        # a child leaves the axis by the spread angle, in the direction a around it, and bends up
+        let mut px: f64 = 0.0
+        let mut py: f64 = 0.0
+        let mut pz: f64 = 1.0
+        if dz > 0.9 or dz < -0.9 {
+            px = 1.0
+            pz = 0.0
+        }
+        let mut ux: f64 = dy * pz - dz * py
+        let mut uy: f64 = dz * px - dx * pz
+        let mut uz: f64 = dx * py - dy * px
+        let ul: f64 = sqrt(ux * ux + uy * uy + uz * uz)
+        ux = ux / ul
+        uy = uy / ul
+        uz = uz / ul
+        let vx: f64 = dy * uz - dz * uy
+        let vy: f64 = dz * ux - dx * uz
+        let vz: f64 = dx * uy - dy * ux
+        let ca: f64 = cos(a)
+        let sa: f64 = sin(a)
+        let ss: f64 = sin(sp)
+        let cs: f64 = cos(sp)
+        let mut cx: f64 = dx * cs + ss * (ca * ux + sa * vx)
+        # EZ-Tree style growth rules: branches near the trunk rise toward the light, the outer twigs
+        # sag under gravity, and a small random gnarl keeps the silhouette from reading as a wire
+        # frame. depth is the levels still to come, so it is large near the trunk and one at a twig.
+        let lift: f64 = 0.18 * ((depth as f64) / 2.0)
+        let sag: f64 = 0.05 + 0.07 * (2.0 - (depth as f64))
+        let gnarl: f64 = 0.10 * (naR(seed, 40 + k) - 0.5)
+        let mut cy: f64 = dy * cs + ss * (ca * uy + sa * vy) + lift - sag + gnarl
+        let mut cz: f64 = dz * cs + ss * (ca * uz + sa * vz)
+        let cl: f64 = sqrt(cx * cx + cy * cy + cz * cz)
+        cx = cx / cl
+        cy = cy / cl
+        cz = cz / cl
+        naBranch(ex, ey, ez, cx, cy, cz, len * (0.62 + 0.18 * naR(seed, 30 + k)), r1 * 0.8, depth - 1, kids, spread, bark, leaf, clump, seed * 3 + k + 11, lod)
+        k = k + 1
+    }
+}
+
+# Fills the builder with one species at one level of detail.
+function naSpecies(sp: i32, lod: i32) -> void {
+    naBegin()
+    na_seed = 11 + sp * 17
+    if sp == NK_OAK {
+        let bark: u32 = naRgb(0.26, 0.19, 0.13, 255)
+        let leaf: u32 = naRgb(0.20, 0.36, 0.09, 1)
+        if lod == 0 {
+            # trunk with a flared foot, bent a little
+            naTube(0.0, -0.25, 0.0, 0.62, 0.0, 0.6, 0.0, 0.36, 6, naShade(bark, 0.7), bark)
+            naTube(0.0, 0.6, 0.0, 0.36, 0.12, 2.3, 0.05, 0.27, 6, bark, naShade(bark, 1.1))
+            naTube(0.12, 2.3, 0.05, 0.27, 0.05, 3.9, -0.1, 0.20, 5, naShade(bark, 1.1), bark)
+            for m in 0 to 5 {
+                let a: f64 = 1.2566370614359172 * (m as f64) + 0.5 * naR(m, 50)
+                let el: f64 = 0.75 + 0.35 * naR(m, 51)
+                naBranch(0.07, 2.4 + 0.35 * (m as f64), 0.0, sin(el) * cos(a), cos(el), sin(el) * sin(a), 1.9 + 0.8 * naR(m, 52), 0.15, 2, 2, 0.6, bark, leaf, 1.35 + 0.3 * naR(m, 53), 100 + m, 0)
+            }
+            naBlob(0.0, 4.9, -0.1, 2.0, 1.6, 2.0, 1, 0.2, naShade(leaf, 1.1), 0.45, 77)
+        } else {
+            naTube(0.0, -0.2, 0.0, 0.5, 0.0, 3.0, 0.0, 0.26, 4, naShade(bark, 0.8), bark)
+            naBlob(0.0, 5.6, 0.0, 3.4, 2.6, 3.4, 0, 0.25, naShade(leaf, 1.05), 0.5, 21)
+            naBlob(2.4, 4.2, 0.7, 2.2, 1.7, 2.2, 0, 0.25, leaf, 0.5, 22)
+            naBlob(-2.3, 4.4, -0.9, 2.2, 1.7, 2.2, 0, 0.25, naShade(leaf, 0.9), 0.5, 23)
+            naBlob(0.3, 4.0, 2.4, 2.0, 1.5, 2.0, 0, 0.25, naShade(leaf, 0.95), 0.5, 24)
+        }
+        return
+    }
+    if sp == NK_BIRCH {
+        let white: u32 = naRgb(0.86, 0.85, 0.80, 255)
+        let dark: u32 = naRgb(0.12, 0.11, 0.10, 255)
+        let leaf: u32 = naRgb(0.34, 0.52, 0.14, 1)
+        if lod == 0 {
+            # a white trunk with dark bands, slightly curved
+            let mut y: f64 = -0.1
+            let mut x: f64 = 0.0
+            let mut z: f64 = 0.0
+            let mut seg: i32 = 0
+            while seg < 14 {
+                let y2: f64 = y + 0.34
+                let x2: f64 = x + 0.025 * sin((seg as f64) * 0.7)
+                let z2: f64 = z + 0.02 * cos((seg as f64) * 0.5)
+                let r0: f64 = 0.17 - 0.008 * (seg as f64)
+                let mut c: u32 = white
+                if (seg % 3) == 1 and naR(seg, 70) > 0.35 {
+                    c = naMix(white, dark, 0.8)
+                }
+                naTube(x, y, z, r0, x2, y2, z2, r0 - 0.008, 5, c, c)
+                x = x2
+                y = y2
+                z = z2
+                seg = seg + 1
+            }
+            for m in 0 to 6 {
+                let a: f64 = 1.0471975511965976 * (m as f64) + 0.4 * naR(m, 71)
+                let el: f64 = 0.45 + 0.25 * naR(m, 72)
+                naBranch(x * 0.3, 2.6 + 0.45 * (m as f64), z * 0.3, sin(el) * cos(a), cos(el), sin(el) * sin(a), 1.7 + 0.8 * naR(m, 73), 0.055, 1, 2, 0.55, white, leaf, 0.95 + 0.25 * naR(m, 74), 200 + m, 0)
+            }
+            naBlob(x, y + 0.7, z, 1.3, 1.5, 1.3, 1, 0.22, naShade(leaf, 1.1), 0.4, 78)
+        } else {
+            naTube(0.0, -0.1, 0.0, 0.17, 0.0, 5.0, 0.0, 0.09, 4, white, white)
+            naBlob(0.0, 6.2, 0.0, 1.9, 2.4, 1.9, 0, 0.25, naShade(leaf, 1.05), 0.5, 31)
+            naBlob(1.2, 4.6, 0.4, 1.4, 1.5, 1.4, 0, 0.25, leaf, 0.5, 32)
+            naBlob(-1.1, 4.9, -0.5, 1.4, 1.6, 1.4, 0, 0.25, naShade(leaf, 0.92), 0.5, 33)
+        }
+        return
+    }
+    if sp == NK_SPRUCE {
+        let bark: u32 = naRgb(0.24, 0.17, 0.12, 255)
+        let needle: u32 = naRgb(0.06, 0.20, 0.09, 1)
+        if lod == 0 {
+            naTube(0.0, -0.2, 0.0, 0.42, 0.0, 1.6, 0.0, 0.26, 6, naShade(bark, 0.8), bark)
+            naTube(0.0, 1.6, 0.0, 0.26, 0.0, 11.4, 0.0, 0.03, 5, bark, bark)
+            let tiers: i32 = 12
+            for i in 0 to tiers {
+                let t: f64 = (i as f64) / ((tiers - 1) as f64)
+                let y: f64 = 1.3 + 8.9 * t
+                let r: f64 = 0.30 + 2.35 * pow(1.0 - t, 0.85) * (0.92 + 0.16 * naR(i, 80))
+                let rot: f64 = 6.28 * naR(i, 81)
+                let m: i32 = 10
+                let top: i32 = naVert(0.0, y + 1.15 + 0.35 * (1.0 - t), 0.0, 0.0, 1.0, 0.0, naShade(needle, 1.15 + 0.1 * naR(i, 82)))
+                let first: i32 = na_nv
+                for k in 0 to m {
+                    let a: f64 = rot + 6.283185307179586 * (k as f64) / (m as f64)
+                    let rk: f64 = r * (1.0 - 0.24 * ((k % 2) as f64)) * (0.9 + 0.2 * naR(i * 13 + k, 83))
+                    # outer edge droops below the tier
+                    let col: u32 = naShade(needle, 0.62 + 0.30 * t + 0.14 * naR(i * 13 + k, 84))
+                    naVert(rk * cos(a), y - 0.42 * (0.4 + 0.6 * (1.0 - t)), rk * sin(a), cos(a) * 0.8, 0.55, sin(a) * 0.8, col)
+                }
+                let under: i32 = naVert(0.0, y - 0.2, 0.0, 0.0, -1.0, 0.0, naShade(needle, 0.4))
+                for k in 0 to m {
+                    naTri(top, first + k, first + (k + 1) % m)
+                    naTri(under, first + (k + 1) % m, first + k)
+                }
+            }
+        } else {
+            naTube(0.0, -0.2, 0.0, 0.4, 0.0, 9.0, 0.0, 0.05, 4, bark, bark)
+            for i in 0 to 4 {
+                let t: f64 = (i as f64) / 3.0
+                let y: f64 = 1.4 + 6.0 * t
+                let r: f64 = 0.4 + 2.2 * (1.0 - t)
+                let top: i32 = naVert(0.0, y + 3.0 - 1.2 * t, 0.0, 0.0, 1.0, 0.0, naShade(needle, 1.15))
+                let first: i32 = na_nv
+                for k in 0 to 7 {
+                    let a: f64 = 0.4 + 6.283185307179586 * (k as f64) / 7.0
+                    naVert(r * cos(a), y - 0.3, r * sin(a), cos(a) * 0.8, 0.5, sin(a) * 0.8, naShade(needle, 0.62 + 0.3 * t))
+                }
+                for k in 0 to 7 {
+                    naTri(top, first + k, first + (k + 1) % 7)
+                }
+            }
+        }
+        return
+    }
+    if sp == NK_PINE {
+        let bark: u32 = naRgb(0.34, 0.20, 0.12, 255)
+        let barkHi: u32 = naRgb(0.62, 0.36, 0.20, 255)
+        let needle: u32 = naRgb(0.14, 0.27, 0.12, 1)
+        if lod == 0 {
+            naTube(0.0, -0.25, 0.0, 0.50, 0.05, 1.5, 0.0, 0.30, 6, naShade(bark, 0.7), bark)
+            naTube(0.05, 1.5, 0.0, 0.30, 0.25, 6.5, 0.1, 0.22, 6, bark, naMix(bark, barkHi, 0.5))
+            naTube(0.25, 6.5, 0.1, 0.22, 0.1, 11.2, -0.2, 0.10, 5, naMix(bark, barkHi, 0.5), barkHi)
+            for m in 0 to 5 {
+                let a: f64 = 1.2566370614359172 * (m as f64) + 0.7 * naR(m, 90)
+                let y0: f64 = 7.0 + 0.8 * (m as f64)
+                let len: f64 = 2.2 + 0.8 * naR(m, 91)
+                let ex: f64 = 0.2 + cos(a) * len
+                let ez: f64 = sin(a) * len
+                naTube(0.2, y0, 0.0, 0.09, ex, y0 + 0.9, ez, 0.05, 4, bark, bark)
+                naLeafClump(ex, y0 + 1.05, ez, 1.0, needle, 300 + m, 0)
+            }
+            naLeafClump(0.1, 11.3, -0.2, 1.1, needle, 331, 0)
+            naTube(0.2, 3.0, 0.0, 0.05, 1.0, 3.5, 0.5, 0.02, 3, bark, bark)
+        } else {
+            naTube(0.0, -0.2, 0.0, 0.4, 0.15, 11.0, 0.0, 0.12, 4, bark, barkHi)
+            naBlob(0.8, 9.0, 0.5, 2.4, 1.0, 2.4, 0, 0.3, needle, 0.5, 41)
+            naBlob(-0.9, 10.4, -0.4, 2.0, 0.9, 2.0, 0, 0.3, naShade(needle, 1.1), 0.5, 42)
+            naBlob(0.1, 11.4, 0.1, 1.5, 0.8, 1.5, 0, 0.3, naShade(needle, 1.2), 0.5, 43)
+        }
+        return
+    }
+    if sp == NK_POPLAR {
+        let bark: u32 = naRgb(0.30, 0.25, 0.18, 255)
+        let leaf: u32 = naRgb(0.26, 0.42, 0.10, 1)
+        if lod == 0 {
+            naTube(0.0, -0.2, 0.0, 0.40, 0.0, 3.0, 0.0, 0.20, 5, naShade(bark, 0.8), bark)
+            let n: i32 = 7
+            for i in 0 to n {
+                let t: f64 = (i as f64) / ((n - 1) as f64)
+                let r: f64 = 1.05 - 0.45 * t * t
+                let jx: f64 = 0.25 * (naR(i, 95) - 0.5)
+                let jz: f64 = 0.25 * (naR(i, 96) - 0.5)
+                naBlob(jx, 3.6 + 9.4 * t, jz, r, 2.0, r, 1, 0.24, naShade(leaf, 0.85 + 0.35 * t), 0.5, 400 + i)
+            }
+        } else {
+            naTube(0.0, -0.2, 0.0, 0.35, 0.0, 3.0, 0.0, 0.18, 4, bark, bark)
+            naBlob(0.0, 5.0, 0.0, 1.1, 2.6, 1.1, 0, 0.2, naShade(leaf, 0.9), 0.5, 51)
+            naBlob(0.0, 9.5, 0.0, 1.0, 3.3, 1.0, 0, 0.2, naShade(leaf, 1.1), 0.5, 52)
+        }
+        return
+    }
+    if sp == NK_DEAD {
+        let bark: u32 = naRgb(0.36, 0.32, 0.27, 255)
+        let grey: u32 = naRgb(0.50, 0.47, 0.42, 255)
+        naTube(0.0, -0.2, 0.0, 0.46, 0.0, 1.2, 0.0, 0.30, 6, naShade(bark, 0.7), bark)
+        naTube(0.0, 1.2, 0.0, 0.30, 0.1, 6.5, 0.1, 0.07, 5, bark, grey)
+        let nb: i32 = 7
+        if lod == 1 {
+            nb = 3
+        }
+        for m in 0 to nb {
+            let a: f64 = 2.399963 * (m as f64) + 0.5
+            let el: f64 = 0.9 + 0.3 * naR(m, 97)
+            let y0: f64 = 2.2 + 0.55 * (m as f64)
+            naTube(0.05, y0, 0.0, 0.10, 0.05 + sin(el) * cos(a) * (1.5 + 0.5 * naR(m, 98)), y0 + cos(el) * 1.4 + 0.3, sin(el) * sin(a) * (1.5 + 0.5 * naR(m, 98)), 0.025, 4, bark, grey)
+        }
+        return
+    }
+    if sp == NK_SHRUB {
+        let leaf: u32 = naRgb(0.18, 0.34, 0.10, 1)
+        let n: i32 = 6
+        if lod == 1 {
+            n = 3
+        }
+        for i in 0 to n {
+            let a: f64 = 1.0471975511965976 * (i as f64)
+            let rr: f64 = 0.35 + 0.25 * naR(i, 99)
+            naBlob(cos(a) * 0.45 * (1.0 - 0.3 * ((i % 2) as f64)), 0.4 + 0.25 * naR(i, 100), sin(a) * 0.45, rr + 0.25, rr, rr + 0.25, 1, 0.3, naShade(leaf, 0.8 + 0.4 * naR(i, 101)), 0.55, 500 + i)
+        }
+        naBlob(0.0, 0.7, 0.0, 0.6, 0.5, 0.6, 1, 0.3, naShade(leaf, 1.1), 0.4, 520)
+        return
+    }
+}
+
+# A full tree and its simplified mesh, with the billboard shape.
+function naMakeTree(sp: i32, lodNear: f64, bill: i32, crownLo: f64, crownW: f64) -> ptr<RrTemplate> {
+    naSpecies(sp, 1)
+    let l1: ptr<RrTemplate> = naFinish(null, 0.0, 1, bill, crownLo, crownW)
+    naSpecies(sp, 0)
+    return naFinish(l1, lodNear, 1, bill, crownLo, crownW)
+}
+
+# ---- ground cover ---------------------------------------------------------------------------------------
+
+# A blade: a thin triangle from a base point leaning toward (lx, lz) with a bend.
+function naBlade(x: f64, z: f64, h: f64, w: f64, lx: f64, lz: f64, c0: u32, c1: u32) -> void {
+    let a: i32 = naVert(x - w, 0.0, z, 0.0, 0.3, 1.0, c0)
+    let b: i32 = naVert(x + w, 0.0, z, 0.0, 0.3, 1.0, c0)
+    let c: i32 = naVert(x + lx, h, z + lz, 0.0, 1.0, 0.2, c1)
+    if na_nt < NA_MAXT - 1 {
+        na_i[na_nt * 3] = a
+        na_i[na_nt * 3 + 1] = b
+        na_i[na_nt * 3 + 2] = c
+        na_nt = na_nt + 1
+    }
+}
+
+function naGround(kind: i32) -> ptr<RrTemplate> {
+    naBegin()
+    na_seed = 600 + kind
+    if kind == NK_GRASS {
+        for i in 0 to 14 {
+            let a: f64 = 6.283185307179586 * naR(i, 110)
+            let r: f64 = 0.35 * naR(i, 111)
+            let h: f64 = 0.45 + 0.55 * naR(i, 112)
+            let g: f64 = 0.8 + 0.4 * naR(i, 113)
+            naBlade(cos(a) * r, sin(a) * r, h, 0.035, cos(a) * h * 0.35, sin(a) * h * 0.35, naRgb(0.10 * g, 0.20 * g, 0.05 * g, 1), naRgb(0.32 * g, 0.50 * g, 0.16 * g, 1))
+        }
+        return naFinish(null, 0.0, 3, 0, 0.0, 0.0)
+    }
+    if kind == NK_FERN {
+        for i in 0 to 8 {
+            let a: f64 = 0.785398 * (i as f64) + 0.3 * naR(i, 114)
+            let len: f64 = 0.7 + 0.35 * naR(i, 115)
+            let ex: f64 = cos(a) * len
+            let ez: f64 = sin(a) * len
+            let g: f64 = 0.85 + 0.3 * naR(i, 116)
+            # an arching frond in three segments
+            let c0: u32 = naRgb(0.10 * g, 0.22 * g, 0.07 * g, 1)
+            let c1: u32 = naRgb(0.20 * g, 0.40 * g, 0.12 * g, 1)
+            let s0: i32 = naVert(0.0, 0.0, 0.0, 0.0, 1.0, 0.0, c0)
+            let mx: f64 = ex * 0.55
+            let mz: f64 = ez * 0.55
+            let px: f64 = -sin(a) * 0.16
+            let pz: f64 = cos(a) * 0.16
+            let m1: i32 = naVert(mx + px, 0.55 * len, mz + pz, 0.0, 1.0, 0.0, c1)
+            let m2: i32 = naVert(mx - px, 0.55 * len, mz - pz, 0.0, 1.0, 0.0, c1)
+            let t1: i32 = naVert(ex, 0.30 * len, ez, 0.0, 1.0, 0.0, c0)
+            if na_nt < NA_MAXT - 3 {
+                na_i[na_nt * 3] = s0
+                na_i[na_nt * 3 + 1] = m1
+                na_i[na_nt * 3 + 2] = m2
+                na_i[na_nt * 3 + 3] = m1
+                na_i[na_nt * 3 + 4] = t1
+                na_i[na_nt * 3 + 5] = m2
+                na_nt = na_nt + 2
+            }
+        }
+        return naFinish(null, 0.0, 3, 0, 0.0, 0.0)
+    }
+    # flowers: stems with a coloured head
+    for i in 0 to 7 {
+        let a: f64 = 6.283185307179586 * naR(i, 117)
+        let r: f64 = 0.3 * naR(i, 118)
+        let h: f64 = 0.35 + 0.3 * naR(i, 119)
+        let x: f64 = cos(a) * r
+        let z: f64 = sin(a) * r
+        naBlade(x, z, h, 0.012, 0.0, 0.0, naRgb(0.12, 0.26, 0.07, 1), naRgb(0.22, 0.44, 0.12, 1))
+        let pick: f64 = naR(i, 120)
+        let mut head: u32 = naRgb(0.95, 0.88, 0.15, 255)
+        if pick > 0.66 {
+            head = naRgb(0.62, 0.30, 0.78, 255)
+        } elif pick > 0.33 {
+            head = naRgb(0.96, 0.96, 0.92, 255)
+        }
+        naBlob(x, h + 0.04, z, 0.075, 0.05, 0.075, 0, 0.15, head, 0.0, 700 + i)
+    }
+    return naFinish(null, 0.0, 3, 0, 0.0, 0.0)
+}
+
+# ---- rocks ----------------------------------------------------------------------------------------------
+
+function naRock(kind: i32) -> ptr<RrTemplate> {
+    naBegin()
+    na_seed = 800 + kind
+    let grey: u32 = naRgb(0.40, 0.39, 0.37, 255)
+    let moss: u32 = naRgb(0.22, 0.32, 0.11, 255)
+    if kind == NK_BOULDER {
+        naRockBody(1.05, 0.72, 0.95, 0.24, grey, moss, 0.65, 1, 1)
+        return naFinish(null, 0.0, 0, 0, 0.0, 0.0)
+    }
+    if kind == NK_SLAB {
+        naRockBody(1.7, 0.48, 1.0, 0.18, naRgb(0.46, 0.44, 0.40, 255), moss, 0.3, 2, 0)
+        return naFinish(null, 0.0, 0, 0, 0.0, 0.0)
+    }
+    # a few small stones, flat and spread out
+    for i in 0 to 5 {
+        let a: f64 = 1.2566370614359172 * (i as f64)
+        let first: i32 = na_nv
+        naRockBody(0.22 + 0.12 * naR(i, 130), 0.12, 0.2 + 0.1 * naR(i, 131), 0.3, naRgb(0.45, 0.43, 0.40, 255), moss, 0.1, 3 + i, 0)
+        let last: i32 = na_nv
+        for v in first to last {
+            na_v[v * 3] = na_v[v * 3] + (cos(a) * 0.7) as f32
+            na_v[v * 3 + 2] = na_v[v * 3 + 2] + (sin(a) * 0.7) as f32
+        }
+    }
+    return naFinish(null, 0.0, 0, 0, 0.0, 0.0)
+}
+
+# ---- road furniture -----------------------------------------------------------------------------------
+
+function naDisc(cx: f64, cy: f64, z: f64, r0: f64, r1: f64, n: i32, col: u32, front: bool) -> void {
+    let mut nz: f64 = 1.0
+    if !front {
+        nz = -1.0
+    }
+    for k in 0 to n {
+        let a0: f64 = 6.283185307179586 * (k as f64) / (n as f64)
+        let a1: f64 = 6.283185307179586 * ((k + 1) as f64) / (n as f64)
+        let p0: i32 = naVert(cx + r0 * cos(a0), cy + r0 * sin(a0), z, 0.0, 0.0, nz, col)
+        let p1: i32 = naVert(cx + r1 * cos(a0), cy + r1 * sin(a0), z, 0.0, 0.0, nz, col)
+        let p2: i32 = naVert(cx + r1 * cos(a1), cy + r1 * sin(a1), z, 0.0, 0.0, nz, col)
+        let p3: i32 = naVert(cx + r0 * cos(a1), cy + r0 * sin(a1), z, 0.0, 0.0, nz, col)
+        naTri(p0, p1, p2)
+        if r0 > 0.0 {
+            naTri(p0, p2, p3)
+        }
+    }
+}
+
+# Seven-segment digit on a sign facing +z, centred at (cx, cy), segment length w and height h.
+function naDigit(d: i32, cx: f64, cy: f64, w: f64, h: f64, t: f64, z: f64, col: u32) -> void {
+    let masks: array<i32, 10> = [63, 6, 91, 79, 102, 109, 125, 7, 127, 111]
+    let m: i32 = masks[d]
+    let hw: f64 = w * 0.5
+    let hh: f64 = h * 0.5
+    if (m & 1) != 0 {
+        naQuadN(cx - hw, cy + hh - t, z, cx + hw, cy + hh - t, z, cx + hw, cy + hh, z, cx - hw, cy + hh, z, 0.0, 0.0, 1.0, col)
+    }
+    if (m & 2) != 0 {
+        naQuadN(cx + hw - t, cy, z, cx + hw, cy, z, cx + hw, cy + hh, z, cx + hw - t, cy + hh, z, 0.0, 0.0, 1.0, col)
+    }
+    if (m & 4) != 0 {
+        naQuadN(cx + hw - t, cy - hh, z, cx + hw, cy - hh, z, cx + hw, cy, z, cx + hw - t, cy, z, 0.0, 0.0, 1.0, col)
+    }
+    if (m & 8) != 0 {
+        naQuadN(cx - hw, cy - hh, z, cx + hw, cy - hh, z, cx + hw, cy - hh + t, z, cx - hw, cy - hh + t, z, 0.0, 0.0, 1.0, col)
+    }
+    if (m & 16) != 0 {
+        naQuadN(cx - hw, cy - hh, z, cx - hw + t, cy - hh, z, cx - hw + t, cy, z, cx - hw, cy, z, 0.0, 0.0, 1.0, col)
+    }
+    if (m & 32) != 0 {
+        naQuadN(cx - hw, cy, z, cx - hw + t, cy, z, cx - hw + t, cy + hh, z, cx - hw, cy + hh, z, 0.0, 0.0, 1.0, col)
+    }
+    if (m & 64) != 0 {
+        naQuadN(cx - hw, cy - t * 0.5, z, cx + hw, cy - t * 0.5, z, cx + hw, cy + t * 0.5, z, cx - hw, cy + t * 0.5, z, 0.0, 0.0, 1.0, col)
+    }
+}
+
+# A speed limit sign on a pole. The face looks toward +z, so with a yaw that points +z at the oncoming
+# driver it reads correctly.
+function naSpeedSign(speed: i32) -> ptr<RrTemplate> {
+    naBegin()
+    let grey: u32 = naRgb(0.45, 0.46, 0.48, 255)
+    naTube(0.0, 0.0, 0.0, 0.045, 0.0, 2.6, 0.0, 0.04, 6, grey, grey)
+    let cy: f64 = 2.55
+    naDisc(0.0, cy, 0.055, 0.0, 0.50, 18, naRgb(0.62, 0.64, 0.66, 255), false)
+    naDisc(0.0, cy, 0.060, 0.36, 0.50, 18, naRgb(0.80, 0.07, 0.06, 255), true)
+    naDisc(0.0, cy, 0.060, 0.0, 0.36, 18, naRgb(0.94, 0.94, 0.92, 255), true)
+    let ink: u32 = naRgb(0.05, 0.05, 0.05, 255)
+    naDigit(speed / 10, -0.10, cy, 0.12, 0.26, 0.036, 0.066, ink)
+    naDigit(speed % 10, 0.10, cy, 0.12, 0.26, 0.036, 0.066, ink)
+    return naFinish(null, 0.0, 0, 0, 0.0, 0.0)
+}
+
+# A curve warning board with a chevron. dir is 1 for an arrow that points to the right.
+function naChevron(dir: f64) -> ptr<RrTemplate> {
+    naBegin()
+    let grey: u32 = naRgb(0.45, 0.46, 0.48, 255)
+    naTube(0.0, 0.0, 0.0, 0.04, 0.0, 1.9, 0.0, 0.04, 6, grey, grey)
+    let y0: f64 = 1.1
+    let y1: f64 = 2.0
+    naQuadN(-0.45, y0, 0.05, 0.45, y0, 0.05, 0.45, y1, 0.05, -0.45, y1, 0.05, 0.0, 0.0, 1.0, naRgb(0.96, 0.80, 0.10, 255))
+    naQuadN(0.45, y0, 0.04, -0.45, y0, 0.04, -0.45, y1, 0.04, 0.45, y1, 0.04, 0.0, 0.0, -1.0, grey)
+    let ink: u32 = naRgb(0.06, 0.06, 0.06, 255)
+    let cy: f64 = 0.5 * (y0 + y1)
+    let z: f64 = 0.058
+    let sx: f64 = dir
+    naQuadN(sx * -0.22, cy - 0.30, z, sx * -0.22, cy - 0.18, z, sx * 0.18, cy + 0.0 + 0.06, z, sx * 0.18, cy - 0.06, z, 0.0, 0.0, 1.0, ink)
+    naQuadN(sx * -0.22, cy + 0.18, z, sx * -0.22, cy + 0.30, z, sx * 0.18, cy + 0.06, z, sx * 0.18, cy - 0.06, z, 0.0, 0.0, 1.0, ink)
+    return naFinish(null, 0.0, 0, 0, 0.0, 0.0)
+}
+
+function naLamp() -> ptr<RrTemplate> {
+    naBegin()
+    let steel: u32 = naRgb(0.30, 0.32, 0.34, 255)
+    naTube(0.0, 0.0, 0.0, 0.085, 0.0, 6.6, 0.0, 0.05, 8, naShade(steel, 0.8), steel)
+    naTube(0.0, 6.6, 0.0, 0.05, 0.0, 7.05, 0.9, 0.04, 5, steel, steel)
+    naBox(-0.25, 6.95, 0.7, 0.25, 7.08, 1.5, steel, steel)
+    naQuadN(-0.2, 6.945, 1.45, 0.2, 6.945, 1.45, 0.2, 6.945, 0.75, -0.2, 6.945, 0.75, 0.0, -1.0, 0.0, naRgb(1.0, 0.85, 0.55, 4))
+    return naFinish(null, 0.0, 0, 0, 0.0, 0.0)
+}
+
+function naMile() -> ptr<RrTemplate> {
+    naBegin()
+    naBox(-0.18, 0.0, -0.06, 0.18, 0.75, 0.06, naRgb(0.88, 0.88, 0.84, 255), naRgb(0.80, 0.12, 0.10, 255))
+    naQuadN(-0.14, 0.40, 0.062, 0.14, 0.40, 0.062, 0.14, 0.62, 0.062, -0.14, 0.62, 0.062, 0.0, 0.0, 1.0, naRgb(0.08, 0.08, 0.08, 255))
+    return naFinish(null, 0.0, 0, 0, 0.0, 0.0)
+}
+
+function naPost() -> ptr<RrTemplate> {
+    naBegin()
+    naBox(-0.05, 0.0, -0.05, 0.05, 1.0, 0.05, naRgb(0.90, 0.90, 0.87, 255), naRgb(0.92, 0.92, 0.9, 255))
+    naBox(-0.052, 0.62, -0.052, 0.052, 0.78, 0.052, naRgb(0.07, 0.07, 0.07, 255), naRgb(0.07, 0.07, 0.07, 255))
+    naQuadN(-0.03, 0.66, 0.054, 0.03, 0.66, 0.054, 0.03, 0.74, 0.054, -0.03, 0.74, 0.054, 0.0, 0.0, 1.0, naRgb(0.95, 0.62, 0.08, 255))
+    return naFinish(null, 0.0, 0, 0, 0.0, 0.0)
+}
+
+# A 6 m section of guard rail along local x: two posts and a corrugated beam, on the side facing +z.
+function naRail() -> ptr<RrTemplate> {
+    naBegin()
+    let zinc: u32 = naRgb(0.64, 0.66, 0.68, 255)
+    naBox(-2.95, 0.0, -0.06, -2.85, 0.78, 0.06, naRgb(0.40, 0.42, 0.44, 255), naRgb(0.44, 0.46, 0.48, 255))
+    naBox(2.85, 0.0, -0.06, 2.95, 0.78, 0.06, naRgb(0.40, 0.42, 0.44, 255), naRgb(0.44, 0.46, 0.48, 255))
+    naBox(-3.0, 0.55, 0.06, 3.0, 0.68, 0.10, zinc, naShade(zinc, 1.1))
+    naBox(-3.0, 0.40, 0.07, 3.0, 0.52, 0.11, naShade(zinc, 0.9), zinc)
+    return naFinish(null, 0.0, 0, 0, 0.0, 0.0)
+}
+
+# ---- houses -------------------------------------------------------------------------------------------------
+
+function naWindows(count: i32, wallZ: f64, y0: f64, y1: f64, x0: f64, x1: f64, face: f64, w: f64, seed: i32) -> void {
+    let glass: u32 = naRgb(0.12, 0.17, 0.24, 2)
+    for i in 0 to count {
+        let cx: f64 = x0 + (x1 - x0) * ((i as f64) + 0.5) / (count as f64)
+        let z: f64 = wallZ + face * 0.004
+        naQuadN(cx - w, y0, z, cx + w, y0, z, cx + w, y1, z, cx - w, y1, z, 0.0, 0.0, face, glass)
+    }
+}
+
+function naHouseBody(kind: i32, detail: i32) -> void {
+    let wall: u32 = naRgb(0.82, 0.77, 0.66, 255)
+    let roof: u32 = naRgb(0.56, 0.24, 0.17, 255)
+    let trim: u32 = naRgb(0.92, 0.9, 0.85, 255)
+    if kind == NK_HOUSE_A {
+        naBox(-0.5, 0.0, -0.5, 0.5, 0.62, 0.5, wall, wall)
+        # hip roof, ridge along x
+        let o: f64 = 0.58
+        naQuadN(-o, 0.6, o, o, 0.6, o, 0.22, 1.0, 0.0, -0.22, 1.0, 0.0, 0.0, 0.6, 0.8, roof)
+        naQuadN(o, 0.6, -o, -o, 0.6, -o, -0.22, 1.0, 0.0, 0.22, 1.0, 0.0, 0.0, 0.6, -0.8, naShade(roof, 0.85))
+        naTri(naVert(o, 0.6, o, 0.8, 0.6, 0.0, roof), naVert(o, 0.6, -o, 0.8, 0.6, 0.0, roof), naVert(0.22, 1.0, 0.0, 0.8, 0.6, 0.0, roof))
+        naTri(naVert(-o, 0.6, -o, -0.8, 0.6, 0.0, roof), naVert(-o, 0.6, o, -0.8, 0.6, 0.0, roof), naVert(-0.22, 1.0, 0.0, -0.8, 0.6, 0.0, roof))
+        if detail == 0 {
+            naBox(0.12, 0.9, -0.15, 0.22, 1.12, -0.05, naShade(wall, 0.8), naShade(wall, 0.7))
+        }
+    } elif kind == NK_HOUSE_B {
+        naBox(-0.5, 0.0, -0.42, 0.5, 0.58, 0.42, naRgb(0.78, 0.70, 0.60, 255), wall)
+        # gable roof, ridge along x, with the gable ends in wall colour
+        let o: f64 = 0.55
+        naQuadN(-0.56, 0.56, 0.5, 0.56, 0.56, 0.5, 0.56, 1.0, 0.0, -0.56, 1.0, 0.0, 0.0, 0.7, 0.7, roof)
+        naQuadN(0.56, 0.56, -0.5, -0.56, 0.56, -0.5, -0.56, 1.0, 0.0, 0.56, 1.0, 0.0, 0.0, 0.7, -0.7, naShade(roof, 0.85))
+        naTri(naVert(0.5, 0.58, 0.42, 1.0, 0.0, 0.0, wall), naVert(0.5, 0.58, -0.42, 1.0, 0.0, 0.0, wall), naVert(0.5, 0.96, 0.0, 1.0, 0.0, 0.0, wall))
+        naTri(naVert(-0.5, 0.58, -0.42, -1.0, 0.0, 0.0, wall), naVert(-0.5, 0.58, 0.42, -1.0, 0.0, 0.0, wall), naVert(-0.5, 0.96, 0.0, -1.0, 0.0, 0.0, wall))
+        if detail == 0 {
+            naBox(-0.3, 0.9, -0.1, -0.2, 1.2, 0.0, naRgb(0.5, 0.3, 0.25, 255), naRgb(0.3, 0.2, 0.18, 255))
+        }
+    } else {
+        naBox(-0.5, 0.0, -0.5, 0.5, 0.78, 0.5, naRgb(0.72, 0.66, 0.58, 255), trim)
+        naBox(-0.52, 0.78, -0.52, 0.52, 0.86, 0.52, trim, naRgb(0.45, 0.45, 0.47, 255))
+    }
+    # the door on the front (+z) and the windows, left off the simplified mesh
+    if detail != 0 {
+        return
+    }
+    let dark: u32 = naRgb(0.28, 0.17, 0.10, 255)
+    let zf: f64 = 0.5
+    if kind == NK_HOUSE_B {
+        zf = 0.42
+    }
+    naQuadN(-0.06, 0.0, zf + 0.004, 0.06, 0.0, zf + 0.004, 0.06, 0.24, zf + 0.004, -0.06, 0.24, zf + 0.004, 0.0, 0.0, 1.0, dark)
+    let top: f64 = 0.5
+    if kind == NK_HOUSE_C {
+        top = 0.66
+    }
+    naWindows(2, zf, 0.2, top - 0.06, -0.48, -0.1, 1.0, 0.055, 1)
+    naWindows(2, zf, 0.2, top - 0.06, 0.1, 0.48, 1.0, 0.055, 2)
+    naWindows(3, -zf, 0.2, top - 0.06, -0.48, 0.48, -1.0, 0.055, 3)
+}
+
+# ---- detail noise table -------------------------------------------------------------------------------------
+
+function naPer(u: f64, v: f64, p: i32, seed: i32) -> f64 {
+    let fu: f64 = floor(u)
+    let fv: f64 = floor(v)
+    let iu: i32 = (fu as i32) % p
+    let iv: i32 = (fv as i32) % p
+    let i1: i32 = (iu + 1) % p
+    let j1: i32 = (iv + 1) % p
+    let tu: f64 = u - fu
+    let tv: f64 = v - fv
+    let su: f64 = tu * tu * (3.0 - 2.0 * tu)
+    let sv: f64 = tv * tv * (3.0 - 2.0 * tv)
+    let a: f64 = wnRand(iu, iv, seed)
+    let b: f64 = wnRand(i1, iv, seed)
+    let c: f64 = wnRand(iu, j1, seed)
+    let d: f64 = wnRand(i1, j1, seed)
+    return a + (b - a) * su + (c - a) * sv + (a - b - c + d) * su * sv
+}
+
+# 1024 x 1024 tileable words: red smooth noise, green white noise, blue the distance to the edge of a
+# cellular pattern (small near cracks), alpha ridged noise.
+function naBuildDetail() -> void {
+    na_detail = calloc(1048576, 4) as ptr<u32>
+    let cells: i32 = 28
+    for j in 0 to 1024 {
+        for i in 0 to 1024 {
+            let x: f64 = (i as f64) / 1024.0
+            let z: f64 = (j as f64) / 1024.0
+            let mut sum: f64 = 0.0
+            let mut amp: f64 = 0.5
+            let mut norm: f64 = 0.0
+            let mut p: i32 = 4
+            for o in 0 to 5 {
+                sum = sum + amp * naPer(x * (p as f64), z * (p as f64), p, 900 + o * 3)
+                norm = norm + amp
+                amp = amp * 0.55
+                p = p * 2
+            }
+            let sm: f64 = wnClamp(0.5 + (sum / norm - 0.5) * 1.6, 0.0, 1.0)
+            let wh: f64 = wnRand(i, j, 951)
+            # cellular distance: F2 - F1 over a wrapped grid of jittered points
+            let gx: f64 = x * (cells as f64)
+            let gz: f64 = z * (cells as f64)
+            let cx: i32 = floor(gx) as i32
+            let cz: i32 = floor(gz) as i32
+            let mut f1: f64 = 9.0
+            let mut f2: f64 = 9.0
+            for dz in -1 to 2 {
+                for dx in -1 to 2 {
+                    let ix: i32 = ((cx + dx) % cells + cells) % cells
+                    let iz: i32 = ((cz + dz) % cells + cells) % cells
+                    let px: f64 = ((cx + dx) as f64) + wnRand(ix, iz, 960)
+                    let pz: f64 = ((cz + dz) as f64) + wnRand(ix, iz, 961)
+                    let ddx: f64 = gx - px
+                    let ddz: f64 = gz - pz
+                    let d: f64 = sqrt(ddx * ddx + ddz * ddz)
+                    if d < f1 {
+                        f2 = f1
+                        f1 = d
+                    } elif d < f2 {
+                        f2 = d
+                    }
+                }
+            }
+            let edge: f64 = wnClamp((f2 - f1) * 1.4, 0.0, 1.0)
+            let rn: f64 = naPer(x * 32.0, z * 32.0, 32, 970)
+            let mut ar: f64 = rn * 2.0 - 1.0
+            if ar < 0.0 {
+                ar = -ar
+            }
+            let ridge: f64 = 1.0 - wnClamp(ar, 0.0, 1.0)
+            let r: u32 = (sm * 255.0) as u32
+            let g: u32 = (wh * 255.0) as u32
+            let b: u32 = (edge * 255.0) as u32
+            let a: u32 = (ridge * ridge * 255.0) as u32
+            na_detail[j * 1024 + i] = r | (g << 8) | (b << 16) | (a << 24)
+        }
+    }
+}
+
+# ---- public API ------------------------------------------------------------------------------------------------
+
+# Builds every template and the detail table. Call once.
+export function naInit() -> void {
+    if na_ready {
+        return
+    }
+    naBuildIco()
+    naBuildDetail()
+    na_tpl = calloc(NK_COUNT as i64, 8) as ptr<ptr<RrTemplate>>
+    na_tpl[NK_OAK] = naMakeTree(NK_OAK, 34.0, 1, 0.34, 1.0)
+    na_tpl[NK_BIRCH] = naMakeTree(NK_BIRCH, 32.0, 1, 0.36, 0.85)
+    na_tpl[NK_SPRUCE] = naMakeTree(NK_SPRUCE, 34.0, 0, 0.0, 0.0)
+    na_tpl[NK_PINE] = naMakeTree(NK_PINE, 34.0, 1, 0.58, 0.95)
+    na_tpl[NK_POPLAR] = naMakeTree(NK_POPLAR, 34.0, 1, 0.22, 1.0)
+    na_tpl[NK_DEAD] = naMakeTree(NK_DEAD, 40.0, 0, 0.0, 0.0)
+    na_tpl[NK_SHRUB] = naMakeTree(NK_SHRUB, 30.0, 0, 0.0, 0.0)
+    na_tpl[NK_GRASS] = naGround(NK_GRASS)
+    na_tpl[NK_FERN] = naGround(NK_FERN)
+    na_tpl[NK_FLOWERS] = naGround(NK_FLOWERS)
+    na_tpl[NK_BOULDER] = naRock(NK_BOULDER)
+    na_tpl[NK_SLAB] = naRock(NK_SLAB)
+    na_tpl[NK_STONES] = naRock(NK_STONES)
+    na_tpl[NK_POST] = naPost()
+    na_tpl[NK_SIGN30] = naSpeedSign(30)
+    na_tpl[NK_SIGN50] = naSpeedSign(50)
+    na_tpl[NK_SIGN80] = naSpeedSign(80)
+    na_tpl[NK_CHEV_L] = naChevron(-1.0)
+    na_tpl[NK_CHEV_R] = naChevron(1.0)
+    na_tpl[NK_LAMP] = naLamp()
+    na_tpl[NK_MILE] = naMile()
+    na_tpl[NK_RAIL] = naRail()
+    for h in 0 to 3 {
+        # the simplified house has no windows or door, so a far house has no sub-pixel dark spots to flicker
+        naBegin()
+        na_seed = 900 + h
+        naHouseBody(NK_HOUSE_A + h, 1)
+        let l1: ptr<RrTemplate> = naFinish(null, 0.0, 0, 0, 0.0, 0.0)
+        naBegin()
+        na_seed = 900 + h
+        naHouseBody(NK_HOUSE_A + h, 0)
+        na_tpl[NK_HOUSE_A + h] = naFinish(l1, 260.0, 0, 0, 0.0, 0.0)
+    }
+    na_ready = true
+}
+
+export function naTemplate(kind: i32) -> ptr<RrTemplate> {
+    return na_tpl[kind]
+}
+
+# The detail table for the renderer: 1048576 words of four 8-bit channels, viewed as floats.
+export function naDetailTable() -> ptr<f32> {
+    return na_detail as ptr<f32>
+}
+
+# Sizes of a template, for the tests.
+export function naTriangles(kind: i32) -> i32 {
+    return na_tpl[kind].nt
+}
+
+export function naLodTriangles(kind: i32) -> i32 {
+    let l: ptr<RrTemplate> = na_tpl[kind].lod1
+    if l == null {
+        return 0
+    }
+    return l.nt
+}
+
+export function naHeight(kind: i32) -> f64 {
+    return na_tpl[kind].billH as f64
+}
+
+export function naWidth(kind: i32) -> f64 {
+    return na_tpl[kind].billW as f64
+}

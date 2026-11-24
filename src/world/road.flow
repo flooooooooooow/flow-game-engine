@@ -1,0 +1,544 @@
+# @module world.road
+# The road network. Roads are polylines with nodes every 6 m, found by a terrain-following walk
+# that is deterministic. Each node carries an elevation (a smoothed, grade-limited copy of the
+# terrain), a heading and a banking slope from the curvature. Queries use a 128 m bucket grid.
+
+import world.noise { wnNoise, wnClamp, wnSmooth }
+import world.base { wbHeight, WORLD_HALF, WATER_LEVEL, wbAbs, wbMax, wbMin }
+
+extern {
+    function calloc(n: i64, size: i64) -> ptr<void>
+}
+
+export const WR_MAXN: i32 = 12000
+export const WR_SPACING: f64 = 6.0
+const WR_CELL: f64 = 128.0
+const WR_GRID: i32 = 130
+
+export const ROAD_ASPHALT: i32 = 0
+export const ROAD_GRAVEL: i32 = 2
+export const ROAD_DIRT: i32 = 3
+
+let mut wr_ready: bool = false
+let mut wr_n: i32 = 0
+let mut wr_x: ptr<f64> = null
+let mut wr_z: ptr<f64> = null
+let mut wr_elev: ptr<f64> = null
+let mut wr_head: ptr<f64> = null
+let mut wr_bank: ptr<f64> = null
+let mut wr_s: ptr<f64> = null
+let mut wr_kind: ptr<i32> = null
+let mut wr_rid: ptr<i32> = null
+let mut wr_cellStart: ptr<i32> = null
+let mut wr_cellNodes: ptr<i32> = null
+let mut wr_nroads: i32 = 0
+let mut wr_roadStart: ptr<i32> = null
+let mut wr_roadEnd: ptr<i32> = null
+
+export function wrNodeCount() -> i32 {
+    return wr_n
+}
+
+export function wrRoadCount() -> i32 {
+    return wr_nroads
+}
+
+export function wrRoadStart(r: i32) -> i32 {
+    return wr_roadStart[r]
+}
+
+export function wrRoadEnd(r: i32) -> i32 {
+    return wr_roadEnd[r]
+}
+
+export function wrNodeX(i: i32) -> f64 {
+    return wr_x[i]
+}
+
+export function wrNodeZ(i: i32) -> f64 {
+    return wr_z[i]
+}
+
+export function wrNodeElev(i: i32) -> f64 {
+    return wr_elev[i]
+}
+
+export function wrNodeHeading(i: i32) -> f64 {
+    return wr_head[i]
+}
+
+export function wrNodeBank(i: i32) -> f64 {
+    return wr_bank[i]
+}
+
+export function wrNodeS(i: i32) -> f64 {
+    return wr_s[i]
+}
+
+export function wrNodeKind(i: i32) -> i32 {
+    return wr_kind[i]
+}
+
+export function wrNodeRoad(i: i32) -> i32 {
+    return wr_rid[i]
+}
+
+# Half width of the carriageway in metres.
+export function wrHalfWidth(kind: i32) -> f64 {
+    if kind == ROAD_GRAVEL {
+        return 3.4
+    }
+    if kind == ROAD_DIRT {
+        return 2.6
+    }
+    return 4.2
+}
+
+# Peak crown height in metres at the centre line.
+export function wrCrown(kind: i32) -> f64 {
+    if kind == ROAD_GRAVEL {
+        return 0.09
+    }
+    if kind == ROAD_DIRT {
+        return 0.05
+    }
+    return 0.07
+}
+
+function wrAngleDiff(a: f64, b: f64) -> f64 {
+    let mut d: f64 = b - a
+    while d > 3.141592653589793 {
+        d = d - 6.283185307179586
+    }
+    while d < -3.141592653589793 {
+        d = d + 6.283185307179586
+    }
+    return d
+}
+
+# Walks a road from (x0, z0) with heading th0 and appends its nodes to the arrays from index at.
+# Returns the number of nodes written. The first straightLen metres are straight. After that the
+# heading turns to follow gentle ground, avoid water, wander a little and stay in the world.
+function wrWalk(x0: f64, z0: f64, th0: f64, straightLen: f64, maxLen: f64, seed: i32, at: i32) -> i32 {
+    let mut x: f64 = x0
+    let mut z: f64 = z0
+    let mut th: f64 = th0
+    let mut s: f64 = 0.0
+    let mut n: i32 = 0
+    let mut turnAcc: f64 = 0.0
+    while s < maxLen and at + n < WR_MAXN - 1 {
+        wr_x[at + n] = x
+        wr_z[at + n] = z
+        n = n + 1
+        let mut best: f64 = 0.0
+        if s >= straightLen {
+            turnAcc = turnAcc * 0.985
+            let here: f64 = wbHeight(x, z)
+            let meander: f64 = 0.05 * wnNoise(s * 0.0016, (seed as f64) * 7.3, 900 + seed)
+            let toCentre: f64 = atan2(-z, -x)
+            let mut bestCost: f64 = 1.0e30
+            for ai in -3 to 4 {
+                let a: f64 = (ai as f64) * 0.02
+                let th2: f64 = th + a
+                let ax: f64 = x + 130.0 * cos(th2)
+                let az: f64 = z + 130.0 * sin(th2)
+                let mx: f64 = x + 55.0 * cos(th2)
+                let mz: f64 = z + 55.0 * sin(th2)
+                let ha: f64 = wbHeight(ax, az)
+                let hm: f64 = wbHeight(mx, mz)
+                let mut cost: f64 = wbAbs(ha - here) * 0.7 + wbAbs(hm - here) * 0.5 + 2.0 * wbAbs(a)
+                cost = cost + 60.0 * wbAbs(a - meander) + 25.0 * wbAbs(turnAcc + a)
+                if ha < WATER_LEVEL + 3.5 or hm < WATER_LEVEL + 3.5 {
+                    cost = cost + 60.0
+                }
+                if wbAbs(ax) > 7000.0 or wbAbs(az) > 7000.0 {
+                    cost = cost + 400.0 * wbAbs(wrAngleDiff(th2, toCentre))
+                }
+                if cost < bestCost {
+                    bestCost = cost
+                    best = a
+                }
+            }
+        }
+        th = th + best
+        turnAcc = turnAcc + best
+        x = x + WR_SPACING * cos(th)
+        z = z + WR_SPACING * sin(th)
+        s = s + WR_SPACING
+        if wbAbs(x) > WORLD_HALF - 300.0 or wbAbs(z) > WORLD_HALF - 300.0 {
+            break
+        }
+    }
+    return n
+}
+
+function wrReverse(from: i32, to: i32) -> void {
+    let mut i: i32 = from
+    let mut j: i32 = to - 1
+    while i < j {
+        let tx: f64 = wr_x[i]
+        let tz: f64 = wr_z[i]
+        wr_x[i] = wr_x[j]
+        wr_z[i] = wr_z[j]
+        wr_x[j] = tx
+        wr_z[j] = tz
+        i = i + 1
+        j = j - 1
+    }
+}
+
+function wrFinishRoad(start: i32, end: i32, kind: i32, rid: i32, anchorElev: f64, hasAnchor: bool) -> void {
+    let cnt: i32 = end - start
+    # arc length, heading
+    let mut s: f64 = 0.0
+    for i in start to end {
+        wr_kind[i] = kind
+        wr_rid[i] = rid
+        wr_s[i] = s
+        s = s + WR_SPACING
+        if i < end - 1 {
+            wr_head[i] = atan2(wr_z[i + 1] - wr_z[i], wr_x[i + 1] - wr_x[i])
+        } else {
+            wr_head[i] = wr_head[i - 1]
+        }
+    }
+    # elevation: windowed mean of the terrain along the road, then a grade limit
+    let win: i32 = 20
+    for i in start to end {
+        let mut sum: f64 = 0.0
+        let mut c: i32 = 0
+        let lo: i32 = wbMaxI(start, i - win)
+        let hi: i32 = wbMinI(end - 1, i + win)
+        for k in lo to hi + 1 {
+            sum = sum + wbHeight(wr_x[k], wr_z[k])
+            c = c + 1
+        }
+        let mut e: f64 = sum / (c as f64)
+        if e < WATER_LEVEL + 2.2 {
+            e = WATER_LEVEL + 2.2
+        }
+        wr_elev[i] = e
+    }
+    if hasAnchor {
+        wr_elev[start] = anchorElev
+    }
+    # Grade limit by local smoothing: any node whose neighbours differ by more than the limit is
+    # blended with them, which flattens a steep stretch while leaving the rest on the terrain. A
+    # road over a cliff keeps the cliff's grade, because forcing the limit there would put the
+    # road hundreds of metres from the ground. The roads near the start are on gentle ground.
+    let maxStep: f64 = 0.10 * WR_SPACING
+    for iter in 0 to 600 {
+        let mut viol: i32 = 0
+        for i in start + 1 to end - 1 {
+            let d1: f64 = wr_elev[i] - wr_elev[i - 1]
+            let d2: f64 = wr_elev[i + 1] - wr_elev[i]
+            if d1 > maxStep or d1 < -maxStep or d2 > maxStep or d2 < -maxStep {
+                wr_elev[i] = 0.5 * wr_elev[i] + 0.25 * (wr_elev[i - 1] + wr_elev[i + 1])
+                viol = viol + 1
+            }
+        }
+        if hasAnchor {
+            wr_elev[start] = anchorElev
+        }
+        if viol == 0 {
+            break
+        }
+    }
+    # banking from the curvature, which is the heading change per metre over a short span
+    for i in start to end {
+        let a: i32 = wbMaxI(start, i - 3)
+        let b: i32 = wbMinI(end - 1, i + 3)
+        let mut k: f64 = 0.0
+        if b > a {
+            k = wrAngleDiff(wr_head[a], wr_head[b]) / ((b - a) as f64 * WR_SPACING)
+        }
+        wr_bank[i] = 0.08 * wnClamp(k * 100.0, -1.0, 1.0)
+    }
+}
+
+function wbMaxI(a: i32, b: i32) -> i32 {
+    if a > b {
+        return a
+    }
+    return b
+}
+
+function wbMinI(a: i32, b: i32) -> i32 {
+    if a < b {
+        return a
+    }
+    return b
+}
+
+function wrNodeNear(rid: i32, x: f64) -> i32 {
+    let mut best: i32 = wr_roadStart[rid]
+    let mut bd: f64 = 1.0e30
+    for i in wr_roadStart[rid] to wr_roadEnd[rid] {
+        let d: f64 = wbAbs(wr_x[i] - x)
+        if d < bd {
+            bd = d
+            best = i
+        }
+    }
+    return best
+}
+
+# Index of the node of road rid whose x is closest to x.
+export function wrNodeNear2(rid: i32, x: f64) -> i32 {
+    return wrNodeNear(rid, x)
+}
+
+function wrIndex() -> void {
+    let cells: i32 = WR_GRID * WR_GRID
+    wr_cellStart = calloc((cells + 1) as i64, 4) as ptr<i32>
+    wr_cellNodes = calloc(wr_n as i64, 4) as ptr<i32>
+    let counts: ptr<i32> = calloc((cells + 1) as i64, 4) as ptr<i32>
+    for i in 0 to wr_n {
+        let c: i32 = wrCell(wr_x[i], wr_z[i])
+        counts[c] = counts[c] + 1
+    }
+    let mut acc: i32 = 0
+    for c in 0 to cells {
+        wr_cellStart[c] = acc
+        acc = acc + counts[c]
+        counts[c] = 0
+    }
+    wr_cellStart[cells] = acc
+    for i in 0 to wr_n {
+        let c: i32 = wrCell(wr_x[i], wr_z[i])
+        wr_cellNodes[wr_cellStart[c] + counts[c]] = i
+        counts[c] = counts[c] + 1
+    }
+}
+
+function wrCell(x: f64, z: f64) -> i32 {
+    let mut cx: i32 = ((x + WORLD_HALF) / WR_CELL) as i32
+    let mut cz: i32 = ((z + WORLD_HALF) / WR_CELL) as i32
+    if cx < 0 {
+        cx = 0
+    }
+    if cz < 0 {
+        cz = 0
+    }
+    if cx > WR_GRID - 1 {
+        cx = WR_GRID - 1
+    }
+    if cz > WR_GRID - 1 {
+        cz = WR_GRID - 1
+    }
+    return cz * WR_GRID + cx
+}
+
+# Nodes bucketed in the 128 m cell (cx, cz): the range of positions in the cell list and the node
+# stored at a position.
+export function wrCellRange(cx: i32, cz: i32, out: ptr<i32>) -> void {
+    if cx < 0 or cz < 0 or cx >= WR_GRID or cz >= WR_GRID {
+        out[0] = 0
+        out[1] = 0
+        return
+    }
+    out[0] = wr_cellStart[cz * WR_GRID + cx]
+    out[1] = wr_cellStart[cz * WR_GRID + cx + 1]
+}
+
+export function wrCellNode(q: i32) -> i32 {
+    return wr_cellNodes[q]
+}
+
+# Builds the network once. Safe to call again, it does nothing the second time.
+export function wrBuild() -> void {
+    if wr_ready {
+        return
+    }
+    wr_x = calloc(WR_MAXN as i64, 8) as ptr<f64>
+    wr_z = calloc(WR_MAXN as i64, 8) as ptr<f64>
+    wr_elev = calloc(WR_MAXN as i64, 8) as ptr<f64>
+    wr_head = calloc(WR_MAXN as i64, 8) as ptr<f64>
+    wr_bank = calloc(WR_MAXN as i64, 8) as ptr<f64>
+    wr_s = calloc(WR_MAXN as i64, 8) as ptr<f64>
+    wr_kind = calloc(WR_MAXN as i64, 4) as ptr<i32>
+    wr_rid = calloc(WR_MAXN as i64, 4) as ptr<i32>
+    wr_roadStart = calloc(16, 4) as ptr<i32>
+    wr_roadEnd = calloc(16, 4) as ptr<i32>
+    # Road 0 through the origin: walk east and west, then join the two halves into one polyline.
+    let nE: i32 = wrWalk(0.0, 0.0, 0.0, 2600.0, 7600.0, 1, 0)
+    let nW: i32 = wrWalk(0.0, 0.0, 3.141592653589793, 2600.0, 7600.0, 2, nE)
+    wrReverse(nE, nE + nW)
+    # nodes: [west reversed][east]; move the west block in front
+    let total: i32 = nE + nW
+    let tx: ptr<f64> = calloc(total as i64, 8) as ptr<f64>
+    let tz: ptr<f64> = calloc(total as i64, 8) as ptr<f64>
+    for i in 0 to nW {
+        tx[i] = wr_x[nE + i]
+        tz[i] = wr_z[nE + i]
+    }
+    for i in 0 to nE {
+        tx[nW + i] = wr_x[i]
+        tz[nW + i] = wr_z[i]
+    }
+    for i in 0 to total {
+        wr_x[i] = tx[i]
+        wr_z[i] = tz[i]
+    }
+    wr_roadStart[0] = 0
+    wr_roadEnd[0] = total
+    wr_nroads = 1
+    wrFinishRoad(0, total, ROAD_ASPHALT, 0, 0.0, false)
+    # Road 1: a second asphalt road leaving road 0 near x = +2800 toward +z.
+    let b1: i32 = wrNodeNear(0, 2800.0)
+    let s1: i32 = total
+    let n1: i32 = wrWalk(wr_x[b1], wr_z[b1], 1.5707963, 500.0, 7400.0, 3, s1)
+    wr_roadStart[1] = s1
+    wr_roadEnd[1] = s1 + n1
+    wr_nroads = 2
+    wrFinishRoad(s1, s1 + n1, ROAD_ASPHALT, 1, wr_elev[b1], true)
+    # Road 2: gravel, leaving road 0 near x = -2400 toward -z.
+    let b2: i32 = wrNodeNear(0, -2400.0)
+    let s2: i32 = s1 + n1
+    let n2: i32 = wrWalk(wr_x[b2], wr_z[b2], -1.5707963, 300.0, 7000.0, 4, s2)
+    wr_roadStart[2] = s2
+    wr_roadEnd[2] = s2 + n2
+    wr_nroads = 3
+    wrFinishRoad(s2, s2 + n2, ROAD_GRAVEL, 2, wr_elev[b2], true)
+    # Road 3: a dirt track from road 1 at 3.3 km.
+    let mut b3: i32 = s1 + 550
+    if b3 > s1 + n1 - 2 {
+        b3 = s1 + n1 - 2
+    }
+    let s3: i32 = s2 + n2
+    let n3: i32 = wrWalk(wr_x[b3], wr_z[b3], wr_head[b3] - 1.2, 200.0, 4200.0, 5, s3)
+    wr_roadStart[3] = s3
+    wr_roadEnd[3] = s3 + n3
+    wr_nroads = 4
+    wrFinishRoad(s3, s3 + n3, ROAD_DIRT, 3, wr_elev[b3], true)
+    wr_n = s3 + n3
+    wrIndex()
+    wr_ready = true
+}
+
+# Nearest road to (x, z), nearest meaning the smallest distance to the carriageway edge, within maxd
+# metres of the centre line. Writes to out:
+#   0 signed lateral offset, positive toward the left normal (-dz, dx) of the direction of travel.
+#     It is the true distance to the centre line with a sign, also beyond the end of a road
+#   1 arc length   2 centre-line elevation   3 banking slope   4 road kind
+#   5 distance     6 heading (radians, atan2(dz, dx))   7 node index
+# Returns false when no road is that close. This is the one road query: the height function, the
+# surface, the object placement and the collision queries all read it, through wrSdf for a
+# signed distance to the edge.
+export function wrNearest(x: f64, z: f64, maxd: f64, out: ptr<f64>) -> bool {
+    let mut cx: i32 = ((x + WORLD_HALF) / WR_CELL) as i32
+    let mut cz: i32 = ((z + WORLD_HALF) / WR_CELL) as i32
+    let mut bestEff: f64 = 1.0e9
+    let mut found: bool = false
+    let mut bi: i32 = 0
+    let mut bt: f64 = 0.0
+    let mut bd: f64 = 0.0
+    let mut bdist: f64 = 0.0
+    let maxd2: f64 = maxd * maxd
+    for dz in -1 to 2 {
+        for dx in -1 to 2 {
+            let gx: i32 = cx + dx
+            let gz: i32 = cz + dz
+            if gx < 0 or gz < 0 or gx >= WR_GRID or gz >= WR_GRID {
+                continue
+            }
+            let c: i32 = gz * WR_GRID + gx
+            for q in wr_cellStart[c] to wr_cellStart[c + 1] {
+                let i: i32 = wr_cellNodes[q]
+                # segments (i-1, i) and (i, i+1)
+                for sgn in 0 to 2 {
+                    let a: i32 = i - 1 + sgn
+                    if a < 0 or a + 1 >= wr_n {
+                        continue
+                    }
+                    if wr_rid[a] != wr_rid[a + 1] {
+                        continue
+                    }
+                    let ex: f64 = wr_x[a + 1] - wr_x[a]
+                    let ez: f64 = wr_z[a + 1] - wr_z[a]
+                    let px: f64 = x - wr_x[a]
+                    let pz: f64 = z - wr_z[a]
+                    let l2: f64 = ex * ex + ez * ez
+                    let mut t: f64 = (px * ex + pz * ez) / l2
+                    if t < 0.0 {
+                        t = 0.0
+                    }
+                    if t > 1.0 {
+                        t = 1.0
+                    }
+                    let qx: f64 = px - t * ex
+                    let qz: f64 = pz - t * ez
+                    let d2: f64 = qx * qx + qz * qz
+                    if d2 > maxd2 {
+                        continue
+                    }
+                    # cheap reject: even the widest road cannot beat the best one from this far
+                    if bestEff < 1.0e8 {
+                        let lim: f64 = bestEff + 4.2
+                        if lim > 0.0 and d2 > lim * lim {
+                            continue
+                        }
+                    }
+                    let dist: f64 = sqrt(d2)
+                    let eff: f64 = dist - wrHalfWidth(wr_kind[a])
+                    if eff < bestEff {
+                        bestEff = eff
+                        found = true
+                        bi = a
+                        bt = t
+                        bdist = dist
+                        let lat: f64 = (qx * -ez + qz * ex) / sqrt(l2)
+                        if lat >= 0.0 {
+                            bd = dist
+                        } else {
+                            bd = -dist
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !found {
+        return false
+    }
+    out[0] = bd
+    out[1] = wr_s[bi] + bt * WR_SPACING
+    out[2] = wr_elev[bi] + (wr_elev[bi + 1] - wr_elev[bi]) * bt
+    out[3] = wr_bank[bi] + (wr_bank[bi + 1] - wr_bank[bi]) * bt
+    out[4] = wr_kind[bi] as f64
+    out[5] = bdist
+    out[6] = wr_head[bi]
+    out[7] = bi as f64
+    return true
+}
+
+# Signed distance in metres from (x, z) to the edge of the nearest carriageway: negative on the
+# road, positive beside it, 1.0e9 when no road is within 120 m. Every system that needs to know
+# where the road is uses this: the placement of objects, the surface under the tires, the colour
+# of the ground and the collision queries.
+export function wrSdf(x: f64, z: f64) -> f64 {
+    let mut buf: array<f64, 8> = []
+    let p: ptr<f64> = buf
+    if !wrNearest(x, z, 120.0, p) {
+        return 1.0e9
+    }
+    return p[5] - wrHalfWidth(p[4] as i32)
+}
+
+# Curvature of the road at node i in 1/m, positive when the road turns toward the left normal, which
+# is toward the driver's right. It is the heading change over 36 m.
+export function wrNodeCurv(i: i32) -> f64 {
+    let r: i32 = wr_rid[i]
+    let mut a: i32 = i - 3
+    let mut b: i32 = i + 3
+    if a < wr_roadStart[r] {
+        a = wr_roadStart[r]
+    }
+    if b > wr_roadEnd[r] - 1 {
+        b = wr_roadEnd[r] - 1
+    }
+    if b <= a {
+        return 0.0
+    }
+    return wrAngleDiff(wr_head[a], wr_head[b]) / ((b - a) as f64 * WR_SPACING)
+}

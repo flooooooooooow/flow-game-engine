@@ -1,0 +1,174 @@
+# The terrain: ranges, valleys, rivers and lakes exist, the start is flat, the height function is
+# deterministic and free of jumps, and a chunk costs what the frame budget allows. The height that
+# physics, rendering, objects and roads read is wtHeight, and test_height_agreement in tests/world
+# compares it with the chunk vertices.
+
+import world.terrain { wtInit, wtHeight }
+import world.base { wbRiverSurface, WB_NONE, WORLD_HALF, wbLakeCount, wbLakeX, wbLakeZ, wbLakeRadius }
+import world.chunk { wcFill }
+import render.raster { rr_now_ms }
+
+extern {
+    function calloc(n: i64, size: i64) -> ptr<void>
+}
+
+function main() -> i32 {
+    wtInit()
+    let mut fails: i32 = 0
+    # a survey of the world on a 64 m grid
+    let n: i32 = 256
+    let mut hmax: f64 = -1.0e9
+    let mut land: i32 = 0
+    let mut high: i32 = 0
+    let mut steep: i32 = 0
+    let mut lake: i32 = 0
+    let mut river: i32 = 0
+    let mut samples: i32 = 0
+    let step: f64 = 64.0
+    let row: ptr<f64> = calloc((n * n) as i64, 8) as ptr<f64>
+    for j in 0 to n {
+        for i in 0 to n {
+            let x: f64 = -8192.0 + (i as f64) * step + 32.0
+            let z: f64 = -8192.0 + (j as f64) * step + 32.0
+            let h: f64 = wtHeight(x, z)
+            row[j * n + i] = h
+            if h > hmax {
+                hmax = h
+            }
+            let ax: f64 = x
+            let az: f64 = z
+            if ax > -6000.0 and ax < 6000.0 and az > -6000.0 and az < 6000.0 {
+                samples = samples + 1
+                if h > 0.0 {
+                    land = land + 1
+                }
+                if h > 900.0 {
+                    high = high + 1
+                }
+                if h < -3.0 and h > -40.0 {
+                    lake = lake + 1
+                }
+                if h < 200.0 and wbRiverSurface(x, z) > WB_NONE and h < wbRiverSurface(x, z) - 0.5 {
+                    river = river + 1
+                }
+            }
+        }
+    }
+    for j in 1 to n - 1 {
+        for i in 1 to n - 1 {
+            let sx: f64 = (row[j * n + i + 1] - row[j * n + i - 1]) / (2.0 * step)
+            let sz: f64 = (row[(j + 1) * n + i] - row[(j - 1) * n + i]) / (2.0 * step)
+            if sqrt(sx * sx + sz * sz) > 0.7 {
+                steep = steep + 1
+            }
+        }
+    }
+    println("highest point (m), share of the inner world above 900 m, share steeper than 35 degrees at 64 m:")
+    println(hmax)
+    println((high as f64) / (samples as f64))
+    println((steep as f64) / ((n * n) as f64))
+    println("lakes in the list:")
+    println(wbLakeCount())
+    for k in 0 to wbLakeCount() {
+        println(wbLakeX(k))
+        println(wbLakeZ(k))
+        println(wbLakeRadius(k))
+    }
+    println("lake samples, river samples in the inner world:")
+    println(lake)
+    println(river)
+    if hmax < 1200.0 or hmax > 2200.0 {
+        println("FAIL alpine peaks")
+        fails = fails + 1
+    }
+    if high < 20 {
+        println("FAIL too little high ground for a snow line")
+        fails = fails + 1
+    }
+    if steep < 200 {
+        println("FAIL no steep faces")
+        fails = fails + 1
+    }
+    if lake < 20 {
+        println("FAIL no lakes")
+        fails = fails + 1
+    }
+    if river < 20 {
+        println("FAIL no rivers")
+        fails = fails + 1
+    }
+    # the start area is flat to a radius of 1.4 km
+    let mut lo: f64 = 1.0e9
+    let mut hi: f64 = -1.0e9
+    for k in 0 to 4000 {
+        let a: f64 = (k as f64) * 2.399963
+        let r: f64 = 1400.0 * sqrt((k as f64) / 4000.0)
+        let h: f64 = wtHeight(cos(a) * r, sin(a) * r)
+        if h < lo {
+            lo = h
+        }
+        if h > hi {
+            hi = h
+        }
+    }
+    println("start area within 1.4 km, lowest and highest (m):")
+    println(lo)
+    println(hi)
+    if hi - lo > 4.0 {
+        println("FAIL the start is not flat")
+        fails = fails + 1
+    }
+    # deterministic, and no jumps: the largest height step between points 1 m apart over a long profile
+    let mut jump: f64 = 0.0
+    let mut sum: f64 = 0.0
+    for k in 0 to 20000 {
+        let x: f64 = -1500.0 + (k as f64) * 1.0
+        let h0: f64 = wtHeight(x, 5200.0)
+        let h1: f64 = wtHeight(x + 1.0, 5200.0)
+        let d: f64 = h1 - h0
+        let mut ad: f64 = d
+        if ad < 0.0 {
+            ad = -ad
+        }
+        if ad > jump {
+            jump = ad
+        }
+        sum = sum + h0
+    }
+    let mut sum2: f64 = 0.0
+    for k in 0 to 20000 {
+        sum2 = sum2 + wtHeight(-1500.0 + (k as f64) * 1.0, 5200.0)
+    }
+    println("largest height step over 1 m on a 20 km profile through the mountains (m), repeat identical:")
+    println(jump)
+    println(sum == sum2)
+    if sum != sum2 {
+        println("FAIL not deterministic")
+        fails = fails + 1
+    }
+    if jump > 4.0 {
+        println("FAIL a jump in the height function")
+        fails = fails + 1
+    }
+    # the cost of a chunk, one thread: level 0 in the mountains and the lowland
+    let hts: ptr<f32> = calloc(1089, 4) as ptr<f32>
+    let nrm: ptr<u32> = calloc(1089, 4) as ptr<u32>
+    let alb: ptr<u32> = calloc(1089, 4) as ptr<u32>
+    let b: ptr<f32> = calloc(2, 4) as ptr<f32>
+    let t0: f64 = rr_now_ms()
+    for k in 0 to 100 {
+        wcFill(0, 450 + (k % 10), 700 + (k / 10), hts, nrm, alb, b)
+    }
+    let ms: f64 = (rr_now_ms() - t0) / 100.0
+    println("ms per chunk (budget: 24 chunks a frame on 14 threads inside 2 ms means under 1.2 ms each):")
+    println(ms)
+    if ms > 1.2 {
+        println("FAIL chunk generation over budget")
+        fails = fails + 1
+    }
+    if fails > 0 {
+        return 1
+    }
+    println("PASS nature_test_terrain")
+    return 0
+}

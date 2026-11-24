@@ -1,0 +1,121 @@
+# @module world.noise
+# Deterministic gradient noise. All functions are pure, use only integer hashes and f64 math, and
+# are safe to call from several threads at once.
+
+export function wnHash(ix: i32, iz: i32, seed: i32) -> u32 {
+    let mut h: u32 = (ix as u32) * 374761393 + (iz as u32) * 668265263 + (seed as u32) * 1274126177
+    h = (h ^ (h >> 13)) * 1103515245
+    h = h ^ (h >> 16)
+    h = h * 2246822519
+    h = h ^ (h >> 15)
+    return h
+}
+
+# A value in [0, 1).
+export function wnRand(ix: i32, iz: i32, seed: i32) -> f64 {
+    return ((wnHash(ix, iz, seed) & 16777215) as f64) / 16777216.0
+}
+
+function wnGrad(ix: i32, iz: i32, seed: i32, dx: f64, dz: f64) -> f64 {
+    let h: u32 = wnHash(ix, iz, seed)
+    let k: u32 = h & 7
+    if k < 4 {
+        let a: f64 = ((k & 1) as f64) * 2.0 - 1.0
+        let b: f64 = (((k >> 1) & 1) as f64) * 2.0 - 1.0
+        return a * dx + b * dz
+    }
+    let s: f64 = (((k >> 1) & 1) as f64) * 2.828427 - 1.414213
+    if (k & 1) == 0 {
+        return s * dx
+    }
+    return s * dz
+}
+
+function wnFade(t: f64) -> f64 {
+    return t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
+}
+
+# Gradient noise, roughly in [-1, 1], zero at the lattice points.
+export function wnNoise(x: f64, z: f64, seed: i32) -> f64 {
+    let fx: f64 = floor(x)
+    let fz: f64 = floor(z)
+    let ix: i32 = fx as i32
+    let iz: i32 = fz as i32
+    let tx: f64 = x - fx
+    let tz: f64 = z - fz
+    let g00: f64 = wnGrad(ix, iz, seed, tx, tz)
+    let g10: f64 = wnGrad(ix + 1, iz, seed, tx - 1.0, tz)
+    let g01: f64 = wnGrad(ix, iz + 1, seed, tx, tz - 1.0)
+    let g11: f64 = wnGrad(ix + 1, iz + 1, seed, tx - 1.0, tz - 1.0)
+    let u: f64 = wnFade(tx)
+    let v: f64 = wnFade(tz)
+    let a: f64 = g00 + (g10 - g00) * u
+    let b: f64 = g01 + (g11 - g01) * u
+    return (a + (b - a) * v) * 1.1
+}
+
+# Fractal sum with lacunarity 2 and gain 0.5, normalised to roughly [-1, 1].
+export function wnFbm(x: f64, z: f64, octaves: i32, seed: i32) -> f64 {
+    let mut sum: f64 = 0.0
+    let mut amp: f64 = 1.0
+    let mut norm: f64 = 0.0
+    let mut fx: f64 = x
+    let mut fz: f64 = z
+    for o in 0 to octaves {
+        sum = sum + amp * wnNoise(fx, fz, seed + o * 31)
+        norm = norm + amp
+        amp = amp * 0.5
+        # a rotation between octaves hides the lattice
+        let nx: f64 = fx * 1.6 - fz * 1.2
+        let nz: f64 = fx * 1.2 + fz * 1.6
+        fx = nx
+        fz = nz
+    }
+    return sum / norm
+}
+
+export function wnSmooth(x: f64, a: f64, b: f64) -> f64 {
+    let mut t: f64 = (x - a) / (b - a)
+    if t < 0.0 {
+        t = 0.0
+    }
+    if t > 1.0 {
+        t = 1.0
+    }
+    return t * t * (3.0 - 2.0 * t)
+}
+
+export function wnClamp(x: f64, a: f64, b: f64) -> f64 {
+    if x < a {
+        return a
+    }
+    if x > b {
+        return b
+    }
+    return x
+}
+
+# Value noise with analytic derivatives (quintic interpolation), in [-1, 1]. out[0] receives the
+# derivative with respect to x and out[1] the derivative with respect to z. This is the building
+# block of the derivative-damped terrain fractals in world.base, see Inigo Quilez, "Advanced
+# value noise" and "Elevated", https://iquilezles.org/articles/morenoise/.
+export function wnNoiseD(x: f64, z: f64, seed: i32, out: ptr<f64>) -> f64 {
+    let fx: f64 = floor(x)
+    let fz: f64 = floor(z)
+    let ix: i32 = fx as i32
+    let iz: i32 = fz as i32
+    let tx: f64 = x - fx
+    let tz: f64 = z - fz
+    let a: f64 = wnRand(ix, iz, seed) * 2.0 - 1.0
+    let b: f64 = wnRand(ix + 1, iz, seed) * 2.0 - 1.0
+    let c: f64 = wnRand(ix, iz + 1, seed) * 2.0 - 1.0
+    let d: f64 = wnRand(ix + 1, iz + 1, seed) * 2.0 - 1.0
+    let ux: f64 = wnFade(tx)
+    let uz: f64 = wnFade(tz)
+    let dux: f64 = 30.0 * tx * tx * (tx - 1.0) * (tx - 1.0)
+    let duz: f64 = 30.0 * tz * tz * (tz - 1.0) * (tz - 1.0)
+    let k: f64 = a - b - c + d
+    out[0] = dux * ((b - a) + k * uz)
+    out[1] = duz * ((c - a) + k * ux)
+    return a + (b - a) * ux + (c - a) * uz + k * ux * uz
+}

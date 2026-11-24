@@ -1,0 +1,78 @@
+# Surface table: wet below dry, snow and ice ignore rain, rolling resistance and sinkage values,
+# and the map under real positions (road centre, off-road grass, water).
+import world.interface { WorldSurface, wiSurfaceFor, world_surface_at }
+import world.surface { SURF_GRASS, SURF_ASPHALT, SURF_GRAVEL, SURF_DIRT, SURF_ROCK, SURF_SNOW, SURF_SAND, SURF_ICE, SURF_WATER }
+import world.weather { wwSet, wwForce }
+import world.terrain { wtInit, wtTownX }
+import world.road { wrNodeX, wrNodeZ, wrNodeCount, wrRoadStart, wrRoadEnd, wrNodeKind }
+
+let mut failures: i32 = 0
+
+function check(name: string, ok: bool) -> void {
+    if !ok {
+        println("FAIL")
+        println(name)
+        failures = failures + 1
+    }
+}
+
+function near(a: f64, b: f64, t: f64) -> bool {
+    let d: f64 = a - b
+    if d < 0.0 {
+        return -d <= t
+    }
+    return d <= t
+}
+
+function main() -> i32 {
+    wtInit()
+    wwSet(0, true)
+    wwForce(0.0, 2600.0)
+    let dry: WorldSurface = wiSurfaceFor(SURF_ASPHALT, 0.0)
+    let wet: WorldSurface = wiSurfaceFor(SURF_ASPHALT, 1.0)
+    check("asphalt dry", near(dry.frictionScale, 1.0, 1.0e-12))
+    check("asphalt wet", near(wet.frictionScale, 0.62, 1.0e-12))
+    check("asphalt half", near(wiSurfaceFor(SURF_ASPHALT, 0.5).frictionScale, 0.81, 1.0e-12))
+    check("crr asphalt", near(dry.rollingResistance, 0.012, 1.0e-12) and near(wet.rollingResistance, 0.014, 1.0e-12))
+    for id in 0 to 10 {
+        let d: WorldSurface = wiSurfaceFor(id, 0.0)
+        let w: WorldSurface = wiSurfaceFor(id, 1.0)
+        check("wet not above dry", w.frictionScale <= d.frictionScale + 1.0e-12)
+        check("positive", d.frictionScale > 0.0 and d.rollingResistance > 0.0)
+        if id == SURF_SNOW or id == SURF_ICE {
+            check("snow ice ignore rain", near(w.frictionScale, d.frictionScale, 1.0e-12))
+        }
+    }
+    check("order", wiSurfaceFor(SURF_ICE, 0.0).frictionScale < wiSurfaceFor(SURF_SNOW, 0.0).frictionScale)
+    check("snow below grass", wiSurfaceFor(SURF_SNOW, 0.0).frictionScale < wiSurfaceFor(SURF_GRASS, 0.0).frictionScale)
+    check("gravel", near(wiSurfaceFor(SURF_GRAVEL, 0.0).frictionScale, 0.72, 1.0e-12))
+    check("grass crr", near(wiSurfaceFor(SURF_GRASS, 0.0).rollingResistance, 0.055, 1.0e-12))
+    check("snow sinkage", near(wiSurfaceFor(SURF_SNOW, 0.0).sinkage, 0.06, 1.0e-12))
+    check("asphalt no sinkage", wiSurfaceFor(SURF_ASPHALT, 0.0).sinkage == 0.0)
+    check("water", near(wiSurfaceFor(SURF_WATER, 0.0).rollingResistance, 0.3, 1.0e-12))
+    # The map. Road 0 node near the origin is asphalt, road 2 is gravel, a point far off is not road.
+    let a: i32 = wrRoadStart(0) + 1500
+    let s0: WorldSurface = world_surface_at(wrNodeX(a), wrNodeZ(a))
+    check("road 0 asphalt", s0.id == SURF_ASPHALT)
+    let g: i32 = wrRoadStart(2) + 100
+    let s2: WorldSurface = world_surface_at(wrNodeX(g), wrNodeZ(g))
+    check("road 2 gravel", s2.id == SURF_GRAVEL)
+    let off: WorldSurface = world_surface_at(0.0, 400.0)
+    check("plain is grass", off.id == SURF_GRASS)
+    let sea: WorldSurface = world_surface_at(-8000.0, -8000.0)
+    check("sea is water", sea.id == SURF_WATER)
+    # Rain changes the world answer.
+    wwForce(1.0, 2600.0)
+    let wr: WorldSurface = world_surface_at(wrNodeX(a), wrNodeZ(a))
+    check("wet road", near(wr.frictionScale, 0.62, 1.0e-9) and near(wr.wetness, 1.0, 1.0e-12))
+    # Snow line: a low snow line turns the high ground to snow.
+    wwForce(0.0, -10000.0)
+    let sn: WorldSurface = world_surface_at(0.0, 400.0)
+    check("snow line", sn.id == SURF_SNOW)
+    println(s0.frictionScale)
+    if failures == 0 {
+        println("PASS test_surface")
+        return 0
+    }
+    return 1
+}

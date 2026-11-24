@@ -1,0 +1,126 @@
+# @module world.surface
+# The surface map over the terrain. wsClassify gives the material under a point. The renderer
+# colours the ground from it and the vehicle link reads friction, rolling resistance and sinkage
+# from the same classification, so what is drawn is what the tires feel.
+
+import world.base { WATER_LEVEL, wbAbs, wbRiverSurface, WB_NONE }
+import world.terrain { wtHeight, wtSlopeX, wtSlopeZ }
+import world.road { wrNearest, wrHalfWidth, ROAD_ASPHALT, ROAD_GRAVEL, ROAD_DIRT }
+import world.noise { wnFbm }
+import world.weather { wwSnowLine }
+
+export const SURF_GRASS: i32 = 0
+export const SURF_ASPHALT: i32 = 1
+export const SURF_GRAVEL: i32 = 3
+export const SURF_DIRT: i32 = 4
+export const SURF_ROCK: i32 = 5
+export const SURF_SNOW: i32 = 6
+export const SURF_SAND: i32 = 7
+export const SURF_ICE: i32 = 8
+export const SURF_WATER: i32 = 9
+
+export function wsName(id: i32) -> string {
+    if id == SURF_ASPHALT {
+        return "ASPHALT"
+    }
+    if id == SURF_GRAVEL {
+        return "GRAVEL"
+    }
+    if id == SURF_DIRT {
+        return "DIRT"
+    }
+    if id == SURF_ROCK {
+        return "ROCK"
+    }
+    if id == SURF_SNOW {
+        return "SNOW"
+    }
+    if id == SURF_SAND {
+        return "SAND"
+    }
+    if id == SURF_ICE {
+        return "ICE"
+    }
+    if id == SURF_WATER {
+        return "WATER"
+    }
+    return "GRASS"
+}
+
+# Material at (x, z) given the ground height h there and the slope magnitude (rise over run).
+# road is the output of wrNearest for the point, or null when no road was found.
+export function wsClassifyAt(x: f64, z: f64, h: f64, slope: f64, road: ptr<f64>, hasRoad: bool) -> i32 {
+    return wsClassifyAtSnow(x, z, h, slope, road, hasRoad, wwSnowLine())
+}
+
+# The same with an explicit snow line. The chunk generator passes a very high line so the stored
+# colours have no snow, and the renderer adds snow cover at draw time from the live weather.
+export function wsClassifyAtSnow(x: f64, z: f64, h: f64, slope: f64, road: ptr<f64>, hasRoad: bool, snowLineBase: f64) -> i32 {
+    return wsClassifyAtWater(x, z, h, slope, road, hasRoad, snowLineBase, wsWaterLevel(x, z, h))
+}
+
+# Height of the water surface over the ground at (x, z), whose ground height is h: the water level
+# for a lake or the sea, the surface of the river for a river, WB_NONE for dry ground. Rivers exist
+# only in the lowland, so higher ground is not asked.
+export function wsWaterLevel(x: f64, z: f64, h: f64) -> f64 {
+    if h < WATER_LEVEL - 0.05 {
+        return WATER_LEVEL
+    }
+    if h < 230.0 {
+        let rs: f64 = wbRiverSurface(x, z)
+        if rs > WB_NONE and h < rs - 0.05 {
+            return rs
+        }
+    }
+    return WB_NONE
+}
+
+# The classification with the water level of the point given, for callers that have it already.
+export function wsClassifyAtWater(x: f64, z: f64, h: f64, slope: f64, road: ptr<f64>, hasRoad: bool, snowLineBase: f64, wl: f64) -> i32 {
+    if wl > WB_NONE {
+        return SURF_WATER
+    }
+    if hasRoad {
+        let kind: i32 = road[4] as i32
+        let hw: f64 = wrHalfWidth(kind)
+        if wbAbs(road[0]) <= hw {
+            if kind == ROAD_GRAVEL {
+                return SURF_GRAVEL
+            }
+            if kind == ROAD_DIRT {
+                return SURF_DIRT
+            }
+            return SURF_ASPHALT
+        }
+        if wbAbs(road[0]) <= hw + 1.1 and kind == ROAD_ASPHALT {
+            return SURF_GRAVEL
+        }
+    }
+    let snowLine: f64 = snowLineBase + 80.0 * wnFbm(x * 0.004, z * 0.004, 3, 77)
+    if h > snowLine and slope < 0.9 {
+        return SURF_SNOW
+    }
+    if slope > 0.75 {
+        return SURF_ROCK
+    }
+    if h < WATER_LEVEL + 1.4 {
+        return SURF_SAND
+    }
+    let patch: f64 = wnFbm(x * 0.006, z * 0.006, 3, 88)
+    if patch > 0.52 and h > 120.0 {
+        return SURF_DIRT
+    }
+    return SURF_GRASS
+}
+
+# Material at (x, z), computing the height, slope and road itself.
+export function wsClassify(x: f64, z: f64) -> i32 {
+    let h: f64 = wtHeight(x, z)
+    let sx: f64 = wtSlopeX(x, z, 0.5)
+    let sz: f64 = wtSlopeZ(x, z, 0.5)
+    let slope: f64 = sqrt(sx * sx + sz * sz)
+    let mut buf: array<f64, 8> = []
+    let p: ptr<f64> = buf
+    let has: bool = wrNearest(x, z, 12.0, p)
+    return wsClassifyAt(x, z, h, slope, p, has)
+}

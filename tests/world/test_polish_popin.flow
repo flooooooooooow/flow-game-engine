@@ -1,0 +1,262 @@
+# Pop-in. A camera flies down the straight at a steady 60 m/s and the renderer logs every object it
+# draws: an id, whether it is a mesh or an impostor, its opacity and its projected height in
+# pixels. A pop is an object of at least 2 pixels, away from the edge of the view, whose opacity
+# in one frame differs by more than 0.25 from the frame before. That counts an object that appears,
+# one that disappears, and a mesh that is swapped for an impostor (the mesh disappears and the
+# impostor appears). Stand-in terrain chunks are counted as well: a chunk that is selected but not
+# yet generated is drawn as its coarser ancestor and replaced when it arrives.
+#
+# POLISH_BILL_R sets the impostor radius (1600 is the live value, the first version used 1000),
+# POLISH_FRAMES the length of the flight.
+#
+# The old code (radius 1000, no fade) pops by the hundreds. The new code has none above the bound.
+
+import std.process { proc_getenv }
+import world.terrain { wtInit, wtHeight }
+import world.scene { wscInit, wscSetDetail, wscBegin, wscFinish }
+import world.weather { wwSet }
+import world.stream { wmMissing }
+import world.objects { woInstances }
+import render.raster { rr_set_size, rr_set_post, rr_log_enable, rr_log_count, rr_log_id, rr_log_field }
+
+extern {
+    function calloc(n: i64, size: i64) -> ptr<void>
+    function atoi(s: string) -> i32
+}
+
+const HT: i32 = 262144
+const MIN_PX: f32 = 2.0
+const EDGE: f32 = 0.8
+const NEAR_PX: f32 = 120.0
+const JUMP: f32 = 0.25
+
+let mut keysA: ptr<i64> = null
+let mut visA: ptr<f32> = null
+let mut pxA: ptr<f32> = null
+let mut xA: ptr<f32> = null
+let mut keysB: ptr<i64> = null
+let mut visB: ptr<f32> = null
+let mut pxB: ptr<f32> = null
+let mut xB: ptr<f32> = null
+
+function slot(keys: ptr<i64>, key: i64) -> i32 {
+    let mut h: i32 = (((key >> 2) ^ (key >> 15) ^ (key >> 29)) & 262143) as i32
+    while keys[h] != 0 and keys[h] != key {
+        h = (h + 1) & 262143
+    }
+    return h
+}
+
+function clearTable(keys: ptr<i64>) -> void {
+    for i in 0 to HT {
+        keys[i] = 0
+    }
+}
+
+function envInt(name: string, def: i32) -> i32 {
+    let v: string = proc_getenv(name)
+    if strlen(v) == 0 {
+        return def
+    }
+    return atoi(v)
+}
+
+function main() -> i32 {
+    if !wscInit() {
+        return 1
+    }
+    wwSet(0, true)
+    let billR: f64 = envInt("POLISH_BILL_R", 1600) as f64
+    let frames: i32 = envInt("POLISH_FRAMES", 240)
+    let w: i32 = 960
+    let h: i32 = 540
+    rr_set_size(w, h)
+    rr_set_post(1, 0.12)
+    wscSetDetail(3.0, 10000.0, 130.0, billR)
+    keysA = calloc(HT as i64, 8) as ptr<i64>
+    visA = calloc(HT as i64, 4) as ptr<f32>
+    pxA = calloc(HT as i64, 4) as ptr<f32>
+    xA = calloc(HT as i64, 4) as ptr<f32>
+    keysB = calloc(HT as i64, 8) as ptr<i64>
+    visB = calloc(HT as i64, 4) as ptr<f32>
+    pxB = calloc(HT as i64, 4) as ptr<f32>
+    xB = calloc(HT as i64, 4) as ptr<f32>
+    rr_log_enable(true)
+    let mut pops: i32 = 0
+    let mut appear: i32 = 0
+    let mut vanish: i32 = 0
+    let mut worstFrame: i32 = 0
+    let mut standIn: i32 = 0
+    let mut standInFrames: i32 = 0
+    let mut drawnMax: i32 = 0
+    let startX: f64 = -700.0
+    let mut cur: i32 = 0
+    let debug: i32 = envInt("POLISH_DEBUG", 0)
+    let mut shown: i32 = 0
+    for f in 0 to frames + 40 {
+        let x: f64 = startX + 1.0 * (f as f64)
+        let cy: f64 = wtHeight(x, 0.0) + 2.4
+        let mut gc: i32 = 24
+        let mut gt: i32 = 10
+        if f < 3 {
+            gc = 400
+            gt = 400
+        }
+        rr_log_enable(true)
+        wscBegin(x, cy, 0.0, 1.0, -0.03, 0.0, 62.0, 11.0, gc, gt)
+        wscFinish(w, h)
+        let n: i32 = rr_log_count()
+        let keysN: ptr<i64> = keysA
+        let visN: ptr<f32> = visA
+        let pxN: ptr<f32> = pxA
+        let xN: ptr<f32> = xA
+        let keysP: ptr<i64> = keysB
+        let visP: ptr<f32> = visB
+        let pxP: ptr<f32> = pxB
+        let xP: ptr<f32> = xB
+        clearTable(keysN)
+        for i in 0 to n {
+            let key: i64 = rr_log_id(i) * 2 + (rr_log_field(i, 0) as i64)
+            let s: i32 = slot(keysN, key)
+            keysN[s] = key
+            visN[s] = rr_log_field(i, 1)
+            pxN[s] = rr_log_field(i, 2)
+            xN[s] = rr_log_field(i, 3)
+        }
+        if n > drawnMax {
+            drawnMax = n
+        }
+        if f >= 40 {
+            let mut here: i32 = 0
+            for i in 0 to n {
+                let key: i64 = rr_log_id(i) * 2 + (rr_log_field(i, 0) as i64)
+                let px: f32 = rr_log_field(i, 2)
+                let xx: f32 = rr_log_field(i, 3)
+                if px < MIN_PX or xx > EDGE or xx < -EDGE {
+                    continue
+                }
+                let sp: i32 = slot(keysP, key)
+                let mut vp: f32 = 0.0
+                if keysP[sp] == key {
+                    vp = visP[sp]
+                }
+                let d: f32 = rr_log_field(i, 1) - vp
+                if d > JUMP {
+                    here = here + 1
+                    appear = appear + 1
+                    if debug > 0 and shown < 25 {
+                        shown = shown + 1
+                        println("appear rep, vis, previous vis, height px, x, frame:")
+                        println(rr_log_field(i, 0))
+                        println(rr_log_field(i, 1))
+                        println(vp)
+                        println(px)
+                        println(xx)
+                        println(f)
+                    }
+                }
+            }
+            # objects that were drawn last frame and are gone now
+            for i in 0 to HT {
+                if keysP[i] == 0 {
+                    continue
+                }
+                if pxP[i] < MIN_PX or pxP[i] > NEAR_PX or xP[i] > EDGE or xP[i] < -EDGE {
+                    continue
+                }
+                let sn: i32 = slot(keysN, keysP[i])
+                let mut vn: f32 = 0.0
+                if keysN[sn] == keysP[i] {
+                    vn = visN[sn]
+                }
+                if visP[i] - vn > JUMP {
+                    here = here + 1
+                    vanish = vanish + 1
+                }
+            }
+            pops = pops + here
+            if here > worstFrame {
+                worstFrame = here
+            }
+            let m: i32 = wmMissing()
+            standIn = standIn + m
+            if m > 0 {
+                standInFrames = standInFrames + 1
+            }
+        }
+        # this frame becomes the previous one
+        let t1: ptr<i64> = keysA
+        keysA = keysB
+        keysB = t1
+        let t2: ptr<f32> = visA
+        visA = visB
+        visB = t2
+        let t3: ptr<f32> = pxA
+        pxA = pxB
+        pxB = t3
+        let t4: ptr<f32> = xA
+        xA = xB
+        xB = t4
+        cur = n
+    }
+    # A turn on the spot at 60 degrees a second. Terrain that comes into view must already be
+    # generated, otherwise the coarser ancestor is drawn first and replaced a few frames later.
+    let mut turnStand: i32 = 0
+    let mut turnFrames: i32 = 0
+    let tx: f64 = startX + 300.0
+    let tcy: f64 = wtHeight(tx, 0.0) + 2.4
+    for f in 0 to 400 {
+        let a: f64 = (f as f64) * 0.017453292519943295
+        let mut gc2: i32 = 24
+        if f < 3 {
+            gc2 = 400
+        }
+        rr_log_enable(false)
+        wscBegin(tx + 0.5 * (f as f64), tcy, 0.0, cos(a), -0.03, sin(a), 62.0, 11.0, gc2, 10)
+        wscFinish(w, h)
+        if f >= 30 {
+            let m2: i32 = wmMissing()
+            turnStand = turnStand + m2
+            if m2 > 0 {
+                turnFrames = turnFrames + 1
+            }
+        }
+    }
+    println("turn: stand-in chunks summed, frames with any (370 frames):")
+    println(turnStand)
+    println(turnFrames)
+    println("impostor radius, frames, most objects drawn in a frame:")
+    println(billR)
+    println(frames)
+    println(drawnMax)
+    println("pops in total, appearing, disappearing, worst frame:")
+    println(pops)
+    println(appear)
+    println(vanish)
+    println(worstFrame)
+    println("stand-in terrain chunks summed over the flight, frames with any:")
+    println(standIn)
+    println(standInFrames)
+    let mut fails: i32 = 0
+    if drawnMax < 500 {
+        println("FAIL the flight draws too few objects to mean anything")
+        fails = fails + 1
+    }
+    if pops > 10 {
+        println("FAIL objects pop in or out")
+        fails = fails + 1
+    }
+    if worstFrame > 2 {
+        println("FAIL a frame has several pops at once")
+        fails = fails + 1
+    }
+    if turnFrames > 5 {
+        println("FAIL terrain that turns into view is not generated before it is drawn")
+        fails = fails + 1
+    }
+    if fails == 0 {
+        println("PASS test_polish_popin")
+        return 0
+    }
+    return 1
+}

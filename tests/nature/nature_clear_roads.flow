@@ -1,0 +1,241 @@
+# Roads are clear. Every tile within one tile of a road is filled by the object generator, and each
+# object is compared with the road through wrSdf, the signed distance to the edge of the nearest
+# carriageway that the height, the surface, the objects and the collision queries share.
+#
+#   obstacles   trees, rocks and buildings: the canopy or footprint must stay 2 m clear of the
+#               carriageway edge (the corridor is the carriageway plus a 2 m verge), and a trunk 3.5 m.
+#   furniture   posts, signs, chevrons, mile markers, lamps and guard rails stand on the verge, between
+#               0.45 m and 3.0 m from the edge, never on the carriageway.
+#   surface     the surface under a point is a road surface exactly where wrSdf is not positive.
+#
+# Measured on the generator before it was rebuilt (commit 1 of this branch, same road network): no
+# object touched the carriageway, 20 rocks reached into a 3 m verge, and the lateral-offset test that
+# the old placement used (the offset to the nearest segment line, not to the nearest point) put
+# trees closer than 24 m to the end of a road in the wrong place in 8 cases.
+
+import world.terrain { wtInit, wtTownX, wtTownZ, WT_TOWNS }
+import world.base { WORLD_HALF }
+import world.road { wrSdf, wrNodeCount, wrNodeX, wrNodeZ, wrNearest, wrHalfWidth }
+import world.objects { woInit, woQueryAll, woBuildingCount }
+import world.surface { wsClassify, SURF_ASPHALT, SURF_GRAVEL, SURF_DIRT }
+import nature.assets { naWidth, NK_SPRUCE, NK_PINE, NK_OAK, NK_BIRCH, NK_POPLAR, NK_DEAD, NK_SHRUB, NK_BOULDER, NK_SLAB, NK_POST, NK_SIGN30, NK_SIGN50, NK_SIGN80, NK_CHEV_L, NK_CHEV_R, NK_LAMP, NK_MILE, NK_RAIL, NK_HOUSE_A, NK_HOUSE_C }
+
+extern {
+    function calloc(n: i64, size: i64) -> ptr<void>
+}
+
+const TILE: f64 = 128.0
+
+function isTree(k: i32) -> bool {
+    return k == NK_SPRUCE or k == NK_PINE or k == NK_OAK or k == NK_BIRCH or k == NK_POPLAR or k == NK_DEAD
+}
+
+function isFurniture(k: i32) -> bool {
+    return k >= NK_POST and k <= NK_RAIL
+}
+
+function main() -> i32 {
+    wtInit()
+    woInit(4000)
+    let n: i32 = wrNodeCount()
+    let seen: ptr<i32> = calloc(128 * 128, 4) as ptr<i32>
+    let out: ptr<f32> = calloc(8 * 6000, 4) as ptr<f32>
+    let mut tiles: i32 = 0
+    let mut obstacles: i32 = 0
+    let mut onRoad: i32 = 0
+    let mut inVerge: i32 = 0
+    let mut trunkNear: i32 = 0
+    let mut furn: i32 = 0
+    let mut furnBad: i32 = 0
+    let mut minClear: f64 = 1.0e9
+    let mut minFurn: f64 = 1.0e9
+    let mut maxFurn: f64 = 0.0
+    let mut perKind: array<i32, 25> = []
+    for i in 0 to n {
+        let tx0: i32 = ((wrNodeX(i) + WORLD_HALF) / TILE) as i32
+        let tz0: i32 = ((wrNodeZ(i) + WORLD_HALF) / TILE) as i32
+        for dz in -1 to 2 {
+            for dx in -1 to 2 {
+                let tx: i32 = tx0 + dx
+                let tz: i32 = tz0 + dz
+                if tx < 0 or tz < 0 or tx > 127 or tz > 127 {
+                    continue
+                }
+                if seen[tz * 128 + tx] != 0 {
+                    continue
+                }
+                seen[tz * 128 + tx] = 1
+                tiles = tiles + 1
+                let cx: f64 = -WORLD_HALF + ((tx as f64) + 0.5) * TILE
+                let cz: f64 = -WORLD_HALF + ((tz as f64) + 0.5) * TILE
+                let m: i32 = woQueryAll(cx, cz, 91.0, out, 6000, 8)
+                for k in 0 to m {
+                    let kind: i32 = out[k * 8] as i32
+                    if kind >= NK_HOUSE_A {
+                        continue
+                    }
+                    let x: f64 = out[k * 8 + 1] as f64
+                    let z: f64 = out[k * 8 + 3] as f64
+                    let ox: i32 = ((x + WORLD_HALF) / TILE) as i32
+                    let oz: i32 = ((z + WORLD_HALF) / TILE) as i32
+                    if ox != tx or oz != tz {
+                        continue
+                    }
+                    let sdf: f64 = wrSdf(x, z)
+                    perKind[kind] = perKind[kind] + 1
+                    if isFurniture(kind) {
+                        furn = furn + 1
+                        if sdf < minFurn {
+                            minFurn = sdf
+                        }
+                        if sdf > maxFurn and sdf < 1.0e8 {
+                            maxFurn = sdf
+                        }
+                        if sdf < 0.45 or sdf > 3.0 {
+                            furnBad = furnBad + 1
+                        }
+                        continue
+                    }
+                    if kind == NK_SHRUB or kind > NK_SLAB {
+                        continue
+                    }
+                    if kind > NK_DEAD and kind < NK_BOULDER {
+                        continue
+                    }
+                    let sc: f64 = out[k * 8 + 6] as f64
+                    let mut fr: f64 = 1.05 * sc
+                    if isTree(kind) {
+                        fr = naWidth(kind) * 0.5 * sc
+                    } elif kind == NK_SLAB {
+                        fr = 1.7 * sc
+                    }
+                    obstacles = obstacles + 1
+                    let clear: f64 = sdf - fr
+                    if clear < minClear {
+                        minClear = clear
+                    }
+                    if clear < 0.0 {
+                        onRoad = onRoad + 1
+                    }
+                    if clear < 2.0 {
+                        inVerge = inVerge + 1
+                    }
+                    if isTree(kind) and sdf < 3.5 {
+                        trunkNear = trunkNear + 1
+                    }
+                }
+            }
+        }
+    }
+    println("tiles near roads, obstacles examined, furniture examined:")
+    println(tiles)
+    println(obstacles)
+    println(furn)
+    println("obstacles reaching the carriageway:")
+    println(onRoad)
+    println("obstacles within 2 m of the carriageway edge:")
+    println(inVerge)
+    println("trunks closer than 3.5 m to the edge:")
+    println(trunkNear)
+    println("smallest clearance of an obstacle (m):")
+    println(minClear)
+    println("furniture offset from the edge, smallest and largest (m), outside 0.45 to 3.0:")
+    println(minFurn)
+    println(maxFurn)
+    println(furnBad)
+    println("counts: spruce, oak, boulder, post, speed signs, chevrons, lamps, mile markers, rails:")
+    println(perKind[NK_SPRUCE])
+    println(perKind[NK_OAK])
+    println(perKind[NK_BOULDER])
+    println(perKind[NK_POST])
+    println(perKind[NK_SIGN30] + perKind[NK_SIGN50] + perKind[NK_SIGN80])
+    println(perKind[NK_CHEV_L] + perKind[NK_CHEV_R])
+    println(perKind[NK_LAMP])
+    println(perKind[NK_MILE])
+    println(perKind[NK_RAIL])
+    # buildings of the four towns
+    let mut bad: i32 = 0
+    let mut nb: i32 = 0
+    let mut minB: f64 = 1.0e9
+    for t in 0 to WT_TOWNS {
+        let m: i32 = woQueryAll(wtTownX(t), wtTownZ(t), 160.0, out, 6000, 8)
+        for k in 0 to m {
+            let kind: i32 = out[k * 8] as i32
+            if kind < NK_HOUSE_A or kind > NK_HOUSE_C {
+                continue
+            }
+            let x: f64 = out[k * 8 + 1] as f64
+            let z: f64 = out[k * 8 + 3] as f64
+            let fr: f64 = 0.5 * sqrt((out[k * 8 + 5] as f64) * (out[k * 8 + 5] as f64) + (out[k * 8 + 7] as f64) * (out[k * 8 + 7] as f64))
+            let c: f64 = wrSdf(x, z) - fr
+            nb = nb + 1
+            if c < minB {
+                minB = c
+            }
+            if c < 2.0 {
+                bad = bad + 1
+            }
+        }
+    }
+    println("buildings, smallest clearance (m), buildings within 2 m of a road:")
+    println(nb)
+    println(minB)
+    println(bad)
+    # the surface agrees with the signed distance, near every road
+    let mut surfBad: i32 = 0
+    let mut surfN: i32 = 0
+    let mut buf: array<f64, 8> = []
+    let p: ptr<f64> = buf
+    for i in 0 to n / 7 {
+        let q: i32 = i * 7
+        for k in 0 to 4 {
+            let off: f64 = -9.0 + 6.0 * (k as f64) + 0.37 * ((q % 5) as f64)
+            let x: f64 = wrNodeX(q) + off * 0.8
+            let z: f64 = wrNodeZ(q) + off * 0.6
+            let sdf: f64 = wrSdf(x, z)
+            let s: i32 = wsClassify(x, z)
+            let road: bool = s == SURF_ASPHALT or s == SURF_GRAVEL or s == SURF_DIRT
+            if wrNearest(x, z, 40.0, p) {
+                surfN = surfN + 1
+                let kind: i32 = p[4] as i32
+                # outside the edge the surface may be gravel (the shoulder) or dirt, but never asphalt
+                let inside: bool = sdf <= 0.0
+                if inside and !road {
+                    surfBad = surfBad + 1
+                }
+                if !inside and s == SURF_ASPHALT {
+                    surfBad = surfBad + 1
+                }
+            }
+        }
+    }
+    println("surface checks, disagreements with the signed distance:")
+    println(surfN)
+    println(surfBad)
+    let mut fails: i32 = 0
+    if onRoad != 0 or inVerge != 0 or trunkNear != 0 {
+        println("FAIL an obstacle stands in the corridor")
+        fails = fails + 1
+    }
+    if bad != 0 {
+        println("FAIL a building is too close to a road")
+        fails = fails + 1
+    }
+    if furnBad != 0 {
+        println("FAIL furniture is not on the verge")
+        fails = fails + 1
+    }
+    if perKind[NK_POST] < 50 or perKind[NK_RAIL] < 5 or perKind[NK_CHEV_R] + perKind[NK_CHEV_L] < 20 or perKind[NK_LAMP] < 10 {
+        println("FAIL furniture is missing")
+        fails = fails + 1
+    }
+    if surfBad != 0 {
+        println("FAIL surface and signed distance disagree")
+        fails = fails + 1
+    }
+    if fails > 0 {
+        return 1
+    }
+    println("PASS nature_clear_roads")
+    return 0
+}

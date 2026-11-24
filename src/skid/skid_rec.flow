@@ -1,0 +1,369 @@
+# @module skid.skid_rec
+# Skid mark recorder. Each wheel calls skid_sample once per physics step. When the slip power per metre
+# or the sliding speed of the wheel passes a threshold the recorder adds points to a ribbon of that
+# wheel. A ribbon is a chain of points. Two neighbours in a chain are one segment, drawn as a quad.
+#
+# Storage: one ring of `cap` points (default 40000, one point is at most one segment) in arrays of
+# plain numbers. The oldest point is overwritten when the ring is full. Every point carries a serial number,
+# a link to the previous point of its ribbon and the serial of that point. A segment is valid
+# when the linked point still has the serial that the link recorded, so an overwritten point cuts
+# the ribbon there without any search.
+#
+# Emission rules, per wheel and sample:
+#   no ground contact, no mark kind, a jump of more than 3 m or a gap of more than 0.25 s closes the ribbon.
+#   intensity I (0..1) from skid_intensity. A ribbon opens at I >= 0.08 and closes at I < 0.04.
+#   a new point is added every minSpacing (0.10 m) of travel. Points on a straight run with the
+#   same intensity are merged into one longer segment when the heading changes by under 1 degree,
+#   the height stays within 2 cm of the line and the segment is shorter than 1 m.
+#
+# Mark intensity. q = P / max(v, 1) is the slip power per metre of travel in J/m (equal to the friction force
+# times the slip ratio). On hard ground a mark of rubber needs q above 500 J/m and grows as
+# 1 - exp(-(q - 500) / 1500). The temperature of the tire scales it from 0.75 (cold) to 1.0 (100 C). On
+# loose ground a deformation track starts at q = 150 J/m and grows as 1 - exp(-(q - 150) / 800), and a wheel
+# that sinks 6 cm or more leaves a rolling track of intensity 0.35 without slip. The numbers are
+# assumptions chosen so that a wheel at the ABS threshold (slip ratio 0.12 to 0.2) leaves a faint mark
+# and a locked wheel a dark one. They are not fitted to measured marks.
+
+import friction.fric_env { fric_smoothstep, fric_clamp }
+
+export const SKID_WHEELS: i32 = 8
+export const SKID_NONE: i32 = 0
+export const SKID_RUBBER: i32 = 1
+export const SKID_TRACK: i32 = 2
+
+export struct SkidBuf {
+    cap: i32,
+    head: i32,
+    total: i32,
+    x: ptr<f64>,
+    y: ptr<f64>,
+    z: ptr<f64>,
+    t: ptr<f64>,
+    nx: ptr<f32>,
+    nz: ptr<f32>,
+    gx: ptr<f32>,
+    gz: ptr<f32>,
+    hw: ptr<f32>,
+    inten: ptr<f32>,
+    kind: ptr<i32>,
+    surf: ptr<i32>,
+    wid: ptr<i32>,
+    prev: ptr<i32>,
+    prevSeq: ptr<i32>,
+    seq: ptr<i32>,
+    wLast: ptr<i32>,
+    wSeq: ptr<i32>,
+    wOn: ptr<i32>,
+    wX: ptr<f64>,
+    wZ: ptr<f64>,
+    wT: ptr<f64>,
+    minSpacing: f64,
+    openAt: f64,
+    closeAt: f64,
+    added: i32,
+    merged: i32
+}
+
+export struct SkidSample {
+    wheel: i32,
+    contact: i32,
+    x: f64,
+    y: f64,
+    z: f64,
+    slopeX: f64,
+    slopeZ: f64,
+    halfWidth: f64,
+    slipPower: f64,
+    slipSpeed: f64,
+    speed: f64,
+    temperature: f64,
+    markKind: i32,
+    surface: i32,
+    sinkage: f64,
+    time: f64
+}
+
+extern {
+    function calloc(n: i64, size: i64) -> ptr<void>
+}
+
+function skidAlloc(n: i32, size: i32) -> ptr<void> {
+    return calloc(n as i64, size as i64)
+}
+
+export function skid_new(cap: i32) -> ptr<SkidBuf> {
+    let b: ptr<SkidBuf> = skidAlloc(1, sizeof<SkidBuf>()) as ptr<SkidBuf>
+    b.cap = cap
+    b.head = 0
+    b.total = 0
+    b.x = skidAlloc(cap, 8) as ptr<f64>
+    b.y = skidAlloc(cap, 8) as ptr<f64>
+    b.z = skidAlloc(cap, 8) as ptr<f64>
+    b.t = skidAlloc(cap, 8) as ptr<f64>
+    b.nx = skidAlloc(cap, 4) as ptr<f32>
+    b.nz = skidAlloc(cap, 4) as ptr<f32>
+    b.gx = skidAlloc(cap, 4) as ptr<f32>
+    b.gz = skidAlloc(cap, 4) as ptr<f32>
+    b.hw = skidAlloc(cap, 4) as ptr<f32>
+    b.inten = skidAlloc(cap, 4) as ptr<f32>
+    b.kind = skidAlloc(cap, 4) as ptr<i32>
+    b.surf = skidAlloc(cap, 4) as ptr<i32>
+    b.wid = skidAlloc(cap, 4) as ptr<i32>
+    b.prev = skidAlloc(cap, 4) as ptr<i32>
+    b.prevSeq = skidAlloc(cap, 4) as ptr<i32>
+    b.seq = skidAlloc(cap, 4) as ptr<i32>
+    b.wLast = skidAlloc(SKID_WHEELS, 4) as ptr<i32>
+    b.wSeq = skidAlloc(SKID_WHEELS, 4) as ptr<i32>
+    b.wOn = skidAlloc(SKID_WHEELS, 4) as ptr<i32>
+    b.wX = skidAlloc(SKID_WHEELS, 8) as ptr<f64>
+    b.wZ = skidAlloc(SKID_WHEELS, 8) as ptr<f64>
+    b.wT = skidAlloc(SKID_WHEELS, 8) as ptr<f64>
+    b.minSpacing = 0.10
+    b.openAt = 0.08
+    b.closeAt = 0.04
+    b.added = 0
+    b.merged = 0
+    for w in 0 to SKID_WHEELS {
+        b.wLast[w] = -1
+    }
+    return b
+}
+
+export function skid_clear(b: ptr<SkidBuf>) -> void {
+    b.head = 0
+    b.total = 0
+    b.added = 0
+    b.merged = 0
+    for i in 0 to b.cap {
+        b.seq[i] = 0
+    }
+    for w in 0 to SKID_WHEELS {
+        b.wLast[w] = -1
+        b.wOn[w] = 0
+    }
+}
+
+# Mark intensity 0..1 for a wheel. kind is SKID_RUBBER or SKID_TRACK, strength the surface factor of the table.
+export function skid_intensity(kind: i32, strength: f64, slipPower: f64, speed: f64, slipSpeed: f64, temperature: f64, sinkage: f64) -> f64 {
+    let mut v: f64 = speed
+    if v < 1.0 {
+        v = 1.0
+    }
+    let q: f64 = slipPower / v
+    if kind == SKID_RUBBER {
+        if slipSpeed < 1.0 or q <= 500.0 {
+            return 0.0
+        }
+        let base: f64 = 1.0 - exp(-(q - 500.0) / 1500.0)
+        let tf: f64 = 0.75 + 0.25 * fric_smoothstep(25.0, 100.0, temperature)
+        return fric_clamp(base * tf * strength, 0.0, 1.0)
+    }
+    if kind == SKID_TRACK {
+        let mut base: f64 = 0.0
+        if slipSpeed >= 0.8 and q > 150.0 {
+            base = 1.0 - exp(-(q - 150.0) / 800.0)
+        }
+        let roll: f64 = 0.35 * fric_clamp((sinkage - 0.0) / 0.06, 0.0, 1.0)
+        let mut roll2: f64 = 0.0
+        if sinkage >= 0.06 {
+            roll2 = roll
+        }
+        let r: f64 = if base * strength > roll2 { base * strength } else { roll2 }
+        return fric_clamp(r, 0.0, 1.0)
+    }
+    return 0.0
+}
+
+export function skid_break(b: ptr<SkidBuf>, w: i32) -> void {
+    b.wLast[w] = -1
+    b.wOn[w] = 0
+}
+
+function skidNormalize(x: f64, z: f64) -> f64 {
+    return sqrt(x * x + z * z)
+}
+
+# Index of a valid point or -1.
+function skidLink(b: ptr<SkidBuf>, idx: i32, seq: i32) -> i32 {
+    if idx < 0 or b.seq[idx] != seq {
+        return -1
+    }
+    return idx
+}
+
+function skidPut(b: ptr<SkidBuf>, idx: i32, s: SkidSample, inten: f64, nx: f64, nz: f64) -> void {
+    b.x[idx] = s.x
+    b.y[idx] = s.y
+    b.z[idx] = s.z
+    b.t[idx] = s.time
+    b.nx[idx] = nx as f32
+    b.nz[idx] = nz as f32
+    b.gx[idx] = s.slopeX as f32
+    b.gz[idx] = s.slopeZ as f32
+    b.hw[idx] = s.halfWidth as f32
+    b.inten[idx] = inten as f32
+    b.kind[idx] = s.markKind
+    b.surf[idx] = s.surface
+    b.wid[idx] = s.wheel
+}
+
+# Offers one sample. Returns 1 when a point was added, 2 when the last point was extended, 0 otherwise.
+export function skid_sample(b: ptr<SkidBuf>, s: SkidSample, strength: f64) -> i32 {
+    let w: i32 = s.wheel
+    if w < 0 or w >= SKID_WHEELS {
+        return 0
+    }
+    if s.contact == 0 or s.markKind == SKID_NONE {
+        skid_break(b, w)
+        return 0
+    }
+    let inten: f64 = skid_intensity(s.markKind, strength, s.slipPower, s.speed, s.slipSpeed, s.temperature, s.sinkage)
+    if b.wOn[w] == 0 {
+        if inten < b.openAt {
+            return 0
+        }
+    } else {
+        if inten < b.closeAt {
+            skid_break(b, w)
+            return 0
+        }
+    }
+    let mut last: i32 = skidLink(b, b.wLast[w], b.wSeq[w])
+    if last >= 0 {
+        let dx: f64 = s.x - b.x[last]
+        let dz: f64 = s.z - b.z[last]
+        let d: f64 = skidNormalize(dx, dz)
+        if d > 3.0 or s.time - b.wT[w] > 0.25 or b.surf[last] != s.surface {
+            last = -1
+            b.wLast[w] = -1
+        }
+    }
+    b.wOn[w] = 1
+    b.wT[w] = s.time
+    if last < 0 {
+        let idx: i32 = skidNewSlot(b, w)
+        b.total = b.total + 1
+        b.seq[idx] = b.total
+        b.prev[idx] = -1
+        b.prevSeq[idx] = 0
+        skidPut(b, idx, s, inten, 0.0, 1.0)
+        b.wLast[w] = idx
+        b.wSeq[w] = b.seq[idx]
+        b.wX[w] = s.x
+        b.wZ[w] = s.z
+        b.added = b.added + 1
+        return 1
+    }
+    let dx: f64 = s.x - b.x[last]
+    let dz: f64 = s.z - b.z[last]
+    let d: f64 = skidNormalize(dx, dz)
+    if d < b.minSpacing {
+        return 0
+    }
+    let dirx: f64 = dx / d
+    let dirz: f64 = dz / d
+    let nxs: f64 = -dirz
+    let nzs: f64 = dirx
+    # Merge into the last segment when the run is straight, flat and the same in intensity.
+    let pv: i32 = skidLink(b, b.prev[last], b.prevSeq[last])
+    if pv >= 0 {
+        let ax: f64 = b.x[last] - b.x[pv]
+        let az: f64 = b.z[last] - b.z[pv]
+        let al: f64 = skidNormalize(ax, az)
+        if al > 1.0e-9 {
+            let cross: f64 = (ax * dz - az * dx) / (al * d)
+            let dot: f64 = (ax * dx + az * dz) / (al * d)
+            let yLine: f64 = b.y[last] + (b.y[last] - b.y[pv]) * d / al
+            let mut dI: f64 = inten - (b.inten[last] as f64)
+            if dI < 0.0 {
+                dI = -dI
+            }
+            let dy: f64 = s.y - yLine
+            let ady: f64 = if dy < 0.0 { -dy } else { dy }
+            if cross > -0.0175 and cross < 0.0175 and dot > 0.0 and al + d < 1.0 and ady < 0.02 and dI < 0.1 {
+                let tot: f64 = al + d
+                skidPut(b, last, s, inten, -(s.z - b.z[pv]) / tot, (s.x - b.x[pv]) / tot)
+                b.wX[w] = s.x
+                b.wZ[w] = s.z
+                b.merged = b.merged + 1
+                return 2
+            }
+        }
+    }
+    let idx: i32 = skidNewSlot(b, w)
+    # the previous point may have been overwritten by the new slot
+    last = skidLink(b, b.wLast[w], b.wSeq[w])
+    if last < 0 {
+        b.total = b.total + 1
+        b.seq[idx] = b.total
+        b.prev[idx] = -1
+        b.prevSeq[idx] = 0
+        skidPut(b, idx, s, inten, nxs, nzs)
+        b.wLast[w] = idx
+        b.wSeq[w] = b.seq[idx]
+        b.added = b.added + 1
+        return 1
+    }
+    # average the normal at the joint
+    let ln: f64 = skidNormalize((b.nx[last] as f64) + nxs, (b.nz[last] as f64) + nzs)
+    let pvl: i32 = skidLink(b, b.prev[last], b.prevSeq[last])
+    if pvl >= 0 and ln > 1.0e-6 {
+        b.nx[last] = (((b.nx[last] as f64) + nxs) / ln) as f32
+        b.nz[last] = (((b.nz[last] as f64) + nzs) / ln) as f32
+    } else {
+        b.nx[last] = nxs as f32
+        b.nz[last] = nzs as f32
+    }
+    b.total = b.total + 1
+    b.seq[idx] = b.total
+    b.prev[idx] = last
+    b.prevSeq[idx] = b.seq[last]
+    skidPut(b, idx, s, inten, nxs, nzs)
+    b.wLast[w] = idx
+    b.wSeq[w] = b.seq[idx]
+    b.wX[w] = s.x
+    b.wZ[w] = s.z
+    b.added = b.added + 1
+    return 1
+}
+
+# Takes the next slot of the ring. A wheel whose last point sits in that slot loses its ribbon head.
+function skidNewSlot(b: ptr<SkidBuf>, w: i32) -> i32 {
+    let idx: i32 = b.head
+    b.head = (b.head + 1) % b.cap
+    for k in 0 to SKID_WHEELS {
+        if b.wLast[k] == idx and k != w {
+            b.wLast[k] = -1
+        }
+    }
+    return idx
+}
+
+# Number of valid segments (a point whose link is intact).
+export function skid_segments(b: ptr<SkidBuf>) -> i32 {
+    let mut n: i32 = 0
+    for i in 0 to b.cap {
+        if b.seq[i] > 0 and b.prev[i] >= 0 and b.seq[b.prev[i]] == b.prevSeq[i] {
+            n = n + 1
+        }
+    }
+    return n
+}
+
+export function skid_points(b: ptr<SkidBuf>) -> i32 {
+    let mut n: i32 = 0
+    for i in 0 to b.cap {
+        if b.seq[i] > 0 {
+            n = n + 1
+        }
+    }
+    return n
+}
+
+# True when the segment ending at point i is valid.
+export function skid_seg_valid(b: ptr<SkidBuf>, i: i32) -> bool {
+    if b.seq[i] <= 0 or b.prev[i] < 0 {
+        return false
+    }
+    return b.seq[b.prev[i]] == b.prevSeq[i]
+}

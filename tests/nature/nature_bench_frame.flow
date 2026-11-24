@@ -1,0 +1,145 @@
+# Frame time of the world, for the before and after tables. The camera moves 0.7 m a frame, so the
+# chunk and tile generation of a drive is in the numbers. One line per case:
+#   width height view mean median p95 scene transform raster resolve triangles chunks instances
+# Views: 0 the long straight, 1 a forest hillside, 2 a forest road, 3 the aerial view.
+# Times are milliseconds over 60 frames after 24 warm-up frames, 14 threads.
+#
+#   flow run tests/nature/nature_bench_frame.flow
+#
+# The same program runs on the commit before this branch, with FULLR changed to 130, to give the
+# baseline.
+
+import world.terrain { wtInit, wtHeight }
+import world.scene { wscInit, wscSetDetail, wscBegin, wscFinish }
+import world.weather { wwSet }
+import world.stream { wmDrawn }
+import world.objects { woInstances }
+import world.road { wrNodeX, wrNodeZ, wrNodeHeading, wrRoadStart }
+import render.raster { rr_now_ms, rr_set_size, rr_set_post, rr_set_threads, rr_stage_ms }
+
+const FULLR: f64 = 150.0
+
+extern {
+    function calloc(n: i64, size: i64) -> ptr<void>
+}
+
+function sortSmall(a: ptr<f64>, n: i32) -> void {
+    for i in 1 to n {
+        let v: f64 = a[i]
+        let mut j: i32 = i - 1
+        while j >= 0 and a[j] > v {
+            a[j + 1] = a[j]
+            j = j - 1
+        }
+        a[j + 1] = v
+    }
+}
+
+function runCase(ow: i32, oh: i32, view: i32, frames: i32) -> void {
+    rr_set_threads(14)
+    rr_set_size(ow, oh)
+    rr_set_post(1, 0.12)
+    let mut cx: f64 = 0.0
+    let mut cz: f64 = 0.0
+    let mut dx: f64 = 1.0
+    let mut dy: f64 = -0.03
+    let mut dz: f64 = 0.0
+    let mut far: f64 = 10000.0
+    let mut qk: f64 = 3.0 * (ow as f64) / 1440.0
+    if qk < 2.2 {
+        qk = 2.2
+    }
+    if qk > 4.2 {
+        qk = 4.2
+    }
+    let mut camAdd: f64 = 2.4
+    let mut speed: f64 = 0.7
+    if view == 1 {
+        cx = 5200.0
+        cz = 2600.0
+        dx = 0.4
+        dz = -0.9
+    }
+    if view == 2 {
+        let r1: i32 = wrRoadStart(1) + 260
+        cx = wrNodeX(r1)
+        cz = wrNodeZ(r1)
+        dx = cos(wrNodeHeading(r1))
+        dz = sin(wrNodeHeading(r1))
+        dy = -0.02
+    }
+    if view == 3 {
+        cx = -1500.0
+        cz = -13500.0
+        dx = 1500.0
+        dy = -9800.0
+        dz = 13500.0
+        far = 60000.0
+        qk = qk * 2.6
+        camAdd = 9800.0
+        speed = 0.0
+    }
+    wscSetDetail(qk, far, FULLR, 1600.0)
+    let dl: f64 = sqrt(dx * dx + dz * dz)
+    let ux: f64 = dx / dl
+    let uz: f64 = dz / dl
+    let times: ptr<f64> = calloc(frames as i64, 8) as ptr<f64>
+    let mut sScene: f64 = 0.0
+    let mut sA: f64 = 0.0
+    let mut sB: f64 = 0.0
+    let mut sC: f64 = 0.0
+    let mut tris: i32 = 0
+    for f in 0 to frames + 24 {
+        let px: f64 = cx + ux * speed * (f as f64)
+        let pz: f64 = cz + uz * speed * (f as f64)
+        let mut py: f64 = wtHeight(px, pz) + camAdd
+        if view == 3 {
+            py = 9800.0
+        }
+        let t0: f64 = rr_now_ms()
+        let n: i32 = wscBegin(px, py, pz, dx, dy, dz, 62.0, 11.0, 24, 24)
+        let t1: f64 = rr_now_ms()
+        tris = wscFinish(ow, oh)
+        let t2: f64 = rr_now_ms()
+        if f >= 24 {
+            times[f - 24] = t2 - t0
+            sScene = sScene + (t1 - t0)
+            sA = sA + rr_stage_ms(0)
+            sB = sB + rr_stage_ms(1)
+            sC = sC + rr_stage_ms(2)
+        }
+    }
+    sortSmall(times, frames)
+    let mut mean: f64 = 0.0
+    for i in 0 to frames {
+        mean = mean + times[i]
+    }
+    mean = mean / (frames as f64)
+    let fd: f64 = frames as f64
+    println(ow)
+    println(oh)
+    println(view)
+    println(mean)
+    println(times[frames / 2])
+    println(times[(frames * 95) / 100])
+    println(sScene / fd)
+    println(sA / fd)
+    println(sB / fd)
+    println(sC / fd)
+    println(tris)
+    println(wmDrawn())
+    println(woInstances())
+}
+
+function main() -> i32 {
+    if !wscInit() {
+        return 1
+    }
+    wwSet(0, true)
+    println("columns: width, height, view, mean ms, median ms, p95 ms, scene ms, transform ms, raster ms, resolve ms, triangles, chunks, instances")
+    for v in 0 to 4 {
+        runCase(1440, 900, v, 60)
+        runCase(2880, 1800, v, 60)
+    }
+    return 0
+}

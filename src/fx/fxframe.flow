@@ -26,9 +26,9 @@ import world.atmosphere { waWindXNow, waWindZNow }
 import world.road { wrNodeCount, wrNodeX, wrNodeZ, wrNodeKind, wrNodeHeading }
 import world.objects { woQuery }
 import world.weather { wwRain, wwWetness, wwFogDensity, wwPreset, wwTempOffset, wwWindSpeed, wwGustAmount, WW_SNOW }
-import fx.fxcore { FxConfig, FxIn, fx_config_default, fx_init, fx_camera_set, fx_light_from_hours, fx_light_clear, fx_light_add, fx_light_count, fx_shadow_begin, fx_shadow_box, fx_shadow_world, fx_terrain_update, fx_scene_prepare, fx_scene_run, fx_set_shadows, fx_set_snow_cover, fx_night_factor, fx_env_ptr, fx_snapshot_ptr, fx_next, fx_run, fx_counter_reset, fx_in_hub, fx_in_slip, fx_in_slipv, fx_puddle, fx_hash01, fx_sun_elevation }
+import fx.fxcore { FxConfig, FxIn, fx_config_default, fx_init, fx_camera_set, fx_light_from_hours, fx_light_clear, fx_light_add, fx_light_count, fx_shadow_begin, fx_shadow_box, fx_shadow_world, fx_terrain_update, fx_scene_prepare, fx_scene_run, fx_scene_gpu_request, fx_set_shadows, fx_set_snow_cover, fx_night_factor, fx_env_ptr, fx_snapshot_ptr, fx_next, fx_run, fx_counter_reset, fx_in_hub, fx_in_slip, fx_in_slipv, fx_puddle, fx_hash01, fx_sun_elevation }
 import fx.fxparts { fx_slip_intensity, fx_particles_init, fx_particles_reset, fx_particles_emit, fx_particles_update, fx_particles_prepare, fx_particles_run, fx_precip_prepare, fx_particles_spawn, fx_particles_set_cap }
-import fx.fxpost { fx_post_init, fx_post_run }
+import fx.fxpost { fx_post_init, fx_post_run, fx_post_gpu_frame }
 
 extern {
     function calloc(n: i64, size: i64) -> ptr<void>
@@ -1899,6 +1899,9 @@ export function fx_frame_end(c: ptr<FxConfig>, fi: ptr<FxIn>, ow: i32, oh: i32) 
     ms_particlePass = 0.0
     ms_cockpit = 0.0
     ms_post = 0.0
+    if c.master != 0 and ff_ready {
+        fx_scene_gpu_request(c.wet != 0, c.shadows != 0, c.lights != 0)
+    }
     let tris: i32 = rr_render()
     if c.master == 0 or !ff_ready {
         rr_resolve(ow, oh)
@@ -1948,7 +1951,9 @@ export function fx_frame_end(c: ptr<FxConfig>, fi: ptr<FxIn>, ow: i32, oh: i32) 
     }
     let t3: f64 = rr_now_ms()
     ms_cockpit = t3 - t2
+    fx_post_gpu_frame(true)
     fx_post_run(c, fi.dt, ff_abs(fi.speed))
+    fx_post_gpu_frame(false)
     let t4: f64 = rr_now_ms()
     ms_post = t4 - t3
     rr_resolve(ow, oh)

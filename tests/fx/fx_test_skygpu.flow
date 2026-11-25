@@ -1,0 +1,127 @@
+# The sky painted on the GPU before the readback against the CPU sky. Each state draws the same frame both
+# ways, with the camera tilted up so the sky fills much of the image, and compares the colour buffers.
+# Without the Metal library there is nothing to compare and the test passes with a note.
+import world.terrain { wtHeight }
+import world.scene { wscInit, wscSetDetail, wscBegin, wscSetFrameDt }
+import world.weather { wwSet }
+import render.raster { rr_set_size, rr_set_post, rr_set_threads, rr_color_ptr, rr_depth_ptr, rr_set_sky_gpu_enabled, rr_sky_gpu_used }
+import fx.fxcore { FxConfig, FxIn, fx_config_new, fx_in_new, fx_terrain_enable }
+import fx.fxframe { fx_open, fx_frame_begin, fx_frame_end, fx_draw_world, fx_set_chase, fx_cam, fx_fov }
+
+extern {
+    function malloc(n: i64) -> ptr<void>
+    function memcpy(dst: ptr<void>, src: ptr<void>, n: i64) -> ptr<void>
+}
+
+let mut g_w: i32 = 800
+let mut g_h: i32 = 500
+
+function frame(c: ptr<FxConfig>, fi: ptr<FxIn>, gpu: bool) -> void {
+    rr_set_sky_gpu_enabled(gpu)
+    fx_set_chase(fi.px - 7.0, wtHeight(fi.px - 7.0, 0.0) + 2.6, 0.0, 7.0, 1.6, 0.0)
+    fx_frame_begin(c, fi)
+    wscBegin(fx_cam(0), fx_cam(1), fx_cam(2), fx_cam(3), fx_cam(4), fx_cam(5), fx_fov(), fi.hours, 24, 10)
+    fx_draw_world(c, fi)
+    let tris: i32 = fx_frame_end(c, fi, g_w, g_h)
+}
+
+function main() -> i32 {
+    if !wscInit() or !fx_open(5120, 2880) {
+        println("FAIL init")
+        return 1
+    }
+    fx_terrain_enable(false)
+    rr_set_threads(1)
+    rr_set_post(0, 0.0)
+    rr_set_size(g_w, g_h)
+    wscSetDetail(1.65, 750.0, 110.0, 1000.0)
+    let c: ptr<FxConfig> = fx_config_new()
+    c.master = 0
+    let fi: ptr<FxIn> = fx_in_new()
+    fi.px = 40.0
+    fi.py = wtHeight(40.0, 0.0) + 0.55
+    fi.pz = 0.0
+    fi.dt = 0.0
+    let names: array<string, 4> = ["clear day", "overcast day", "clear night with stars", "dusk"]
+    let hoursOf: array<f64, 4> = [14.0, 11.0, 23.5, 19.2]
+    let weatherOf: array<i32, 4> = [0, 1, 0, 0]
+    let keep: ptr<u32> = malloc((g_w as i64) * (g_h as i64) * 4) as ptr<u32>
+    let keepDepth: ptr<f32> = malloc((g_w as i64) * (g_h as i64) * 4) as ptr<f32>
+    let mut fails: i32 = 0
+    for s in 0 to 4 {
+        wwSet(weatherOf[s], true)
+        fi.hours = hoursOf[s]
+        # The sky tables are rebuilt a slice per frame after the clock is set. Let them settle, with the
+        # clouds held still, so the two frames compared are the same frame.
+        wscSetFrameDt(0.0)
+        for warm in 0 to 24 {
+            frame(c, fi, false)
+        }
+        memcpy(keep as ptr<void>, rr_color_ptr() as ptr<void>, (g_w as i64) * (g_h as i64) * 4)
+        memcpy(keepDepth as ptr<void>, rr_depth_ptr() as ptr<void>, (g_w as i64) * (g_h as i64) * 4)
+        frame(c, fi, true)
+        if !rr_sky_gpu_used() {
+            if s == 0 {
+                println("no Metal sky here, nothing to compare")
+                println("PASS fx_test_skygpu")
+                return 0
+            }
+            println("FAIL the GPU did not paint the sky")
+            return 1
+        }
+        let col: ptr<u32> = rr_color_ptr()
+        let depth: ptr<f32> = rr_depth_ptr()
+        let mut sky: i32 = 0
+        let mut one: i32 = 0
+        let mut more: i32 = 0
+        let mut worst: i32 = 0
+        for i in 0 to g_w * g_h {
+            # Only the sky is compared: the world may load more detail between the two frames.
+            if depth[i] > 0.0 or keepDepth[i] > 0.0 {
+                continue
+            }
+            sky = sky + 1
+            let a: u32 = col[i]
+            let b: u32 = keep[i]
+            let mut d: i32 = 0
+            for k in 0 to 3 {
+                let mut e: i32 = (((a >> ((k * 8) as u32)) & 255) as i32) - (((b >> ((k * 8) as u32)) & 255) as i32)
+                if e < 0 {
+                    e = -e
+                }
+                if e > d {
+                    d = e
+                }
+            }
+            if d == 1 {
+                one = one + 1
+            }
+            if d > 1 {
+                more = more + 1
+            }
+            if d > worst {
+                worst = d
+            }
+        }
+        println(names[s])
+        println("  sky pixels, pixels off by one, by more, worst:")
+        println(sky)
+        println(one)
+        println(more)
+        println(worst)
+        if sky < (g_w * g_h) / 4 or sky > (g_w * g_h * 9) / 10 {
+            println("FAIL the view should hold both sky and ground")
+            fails = fails + 1
+        }
+        # One level is float rounding. A star sits on a hash threshold, so a few pixels may differ by more.
+        if one > sky / 2000 or more > sky / 20000 or worst > 8 {
+            println("FAIL the GPU sky differs from the CPU sky")
+            fails = fails + 1
+        }
+    }
+    if fails == 0 {
+        println("PASS fx_test_skygpu")
+        return 0
+    }
+    return 1
+}

@@ -8,14 +8,22 @@
 #   FLOW_SCENE_DUMP=/some/dir   writes the last colour buffer of every row as <dir>/scene_<row>.raw (u32 per pixel)
 #   FLOW_BENCH_WORKERS=12       render threads
 #   FLOW_BENCH_ROW=2            one row only, FLOW_BENCH_FRAMES=400 for a longer run (profiling)
-#   FLOW_BENCH_POST=1           runs the post pass too and prints its stages (the hash then includes it)
+#   FLOW_BENCH_SCENE_GPU=0      scene pass on the CPU (the default is the GPU where a frame allows it)
+#   FLOW_BENCH_BLOCK=1          draws a block on the CPU after the raster, as the car is drawn, so the
+#                               pixels the CPU pass redoes after a GPU pass are in the picture
+#   FLOW_BENCH_POST=1           runs the post pass too and prints its stages. With a dump folder the
+#                               resolved image is written as <dir>/out_<row>.raw (RGB bytes)
+#   FLOW_BENCH_SKY_GPU=0        sky on the CPU after the readback
+#   FLOW_BENCH_POST_GPU=0       post composite and resolve on the CPU
+#   FLOW_BENCH_FXAA=1           antialias and sharpen in the resolve, as the app sets them
+#   FLOW_BENCH_UPSCALE=1        resolves to twice the size, as the app does below full render scale
 
 import world.terrain { wtHeight }
 import world.scene { wscInit, wscSetDetail, wscBegin }
 import world.weather { wwSet, wwUpdate }
-import render.raster { rr_stage_ms, rr_sky_ms, rr_now_ms, rr_set_size, rr_set_post, rr_set_threads, rr_color_ptr, rr_width, rr_height }
-import fx.fxcore { FxConfig, FxIn, fx_config_new, fx_in_new, fx_config_default, fx_set_ssr_enabled, fx_terrain_enable, fx_terrain_warm, fx_light_count, fx_scene_prepare_ms, fx_scene_run_ms, fx_wet_tiles_ms, fx_haze_ms }
-import fx.fxpost { fx_ms_post }
+import render.raster { rr_out_ptr, rr_gpu_ms, rr_set_sky_gpu_enabled, rr_set_overlay, rr_depth_ptr, rr_stage_ms, rr_sky_ms, rr_now_ms, rr_set_size, rr_set_post, rr_set_threads, rr_color_ptr, rr_width, rr_height }
+import fx.fxcore { FxConfig, FxIn, fx_config_new, fx_in_new, fx_config_default, fx_set_ssr_enabled, fx_terrain_enable, fx_terrain_warm, fx_light_count, fx_scene_prepare_ms, fx_scene_run_ms, fx_wet_tiles_ms, fx_haze_ms, fx_set_scene_gpu_enabled, fx_scene_gpu_used }
+import fx.fxpost { fx_ms_post, fx_post_set_gpu_enabled, fx_post_gpu_used }
 import fx.fxframe { fx_open, fx_frame_begin, fx_frame_end, fx_draw_car, fx_draw_world, fx_set_chase, fx_cam, fx_fov }
 
 extern {
@@ -43,6 +51,21 @@ function place(fi: ptr<FxIn>, x: f64) -> void {
     fi.surface = 1
 }
 
+# Stands in for the car: a block in the lower middle of the image, 6 m from the camera, drawn into the
+# colour and depth after the raster. Every render thread runs it and writes the same values.
+function drawBlock(arg: ptr<i8>) -> void {
+    let w: i32 = rr_width()
+    let h: i32 = rr_height()
+    let color: ptr<u32> = rr_color_ptr()
+    let depth: ptr<f32> = rr_depth_ptr()
+    for y in h * 55 / 100 to h * 75 / 100 {
+        for x in w * 40 / 100 to w * 60 / 100 {
+            color[y * w + x] = 4284506208
+            depth[y * w + x] = 1.0 / 6.0
+        }
+    }
+}
+
 function hashBuffer() -> u32 {
     let p: ptr<u32> = rr_color_ptr()
     let n: i32 = rr_width() * rr_height()
@@ -63,6 +86,17 @@ function dump(dir: ptr<u8>, row: i32) -> void {
     }
     let n: i64 = (rr_width() as i64) * (rr_height() as i64)
     let wrote: i64 = fwrite(rr_color_ptr() as ptr<void>, 4, n, f)
+    let r: i32 = fclose(f)
+}
+
+function dumpOut(dir: ptr<u8>, row: i32, ow: i32, oh: i32) -> void {
+    let path: ptr<u8> = malloc(1024) as ptr<u8>
+    let m: i32 = snprintf(path, 1024, "%s/out_%d.raw", dir, row)
+    let f: ptr<void> = fopen(path, "wb")
+    if f == null {
+        return
+    }
+    let wrote: i64 = fwrite(rr_out_ptr() as ptr<void>, 3, (ow as i64) * (oh as i64), f)
     let r: i32 = fclose(f)
 }
 
@@ -93,7 +127,8 @@ function main() -> i32 {
     let c: ptr<FxConfig> = fx_config_new()
     let fi: ptr<FxIn> = fx_in_new()
     rr_set_threads(workers)
-    rr_set_post(0, 0.12)
+    let rfx: ptr<u8> = getenv("FLOW_BENCH_FXAA")
+    rr_set_post(if rfx != null and rfx[0] == 49 { 1 } else { 0 }, 0.12)
     printf("scene pass at %d x %d, %d render threads, ms per frame\n", width, height, workers)
     printf("%-38s %8s %8s %8s %8s %8s %8s %6s %10s\n", "state", "prepare", "min", "pixels", "min", "wet", "haze", "lights", "hash")
     let rf: ptr<u8> = getenv("FLOW_BENCH_FRAMES")
@@ -102,6 +137,18 @@ function main() -> i32 {
         frames = 48
     }
     let warm: i32 = 8
+    let rgpu: ptr<u8> = getenv("FLOW_BENCH_SCENE_GPU")
+    fx_set_scene_gpu_enabled(rgpu == null or rgpu[0] != 48)
+    let rblock: ptr<u8> = getenv("FLOW_BENCH_BLOCK")
+    if rblock != null and rblock[0] == 49 {
+        rr_set_overlay(drawBlock as ptr<i8>)
+    }
+    let rpg: ptr<u8> = getenv("FLOW_BENCH_POST_GPU")
+    fx_post_set_gpu_enabled(rpg == null or rpg[0] != 48)
+    let rsk: ptr<u8> = getenv("FLOW_BENCH_SKY_GPU")
+    rr_set_sky_gpu_enabled(rsk == null or rsk[0] != 48)
+    let rup: ptr<u8> = getenv("FLOW_BENCH_UPSCALE")
+    let outScale: i32 = if rup != null and rup[0] == 49 { 2 } else { 1 }
     let rpost: ptr<u8> = getenv("FLOW_BENCH_POST")
     let postOn: bool = rpost != null and rpost[0] == 49
     let rr: ptr<u8> = getenv("FLOW_BENCH_ROW")
@@ -133,6 +180,8 @@ function main() -> i32 {
         let mut minR: f64 = 1.0e9
         let mut minSky: f64 = 1.0e9
         let mut minDraw: f64 = 1.0e9
+        let mut minResolve: f64 = 1.0e9
+        let mut minGpu: array<f64, 5> = [1.0e9, 1.0e9, 1.0e9, 1.0e9, 1.0e9]
         let mut minPost: array<f64, 5> = [1.0e9, 1.0e9, 1.0e9, 1.0e9, 1.0e9]
         let mut n: i32 = 0
         for f in 0 to frames {
@@ -148,7 +197,7 @@ function main() -> i32 {
             wscBegin(fx_cam(0), fx_cam(1), fx_cam(2), fx_cam(3), fx_cam(4), fx_cam(5), fx_fov(), hoursOf[row], 24, 10)
             fx_draw_car(c, fi)
             fx_draw_world(c, fi)
-            let tris: i32 = fx_frame_end(c, fi, width, height)
+            let tris: i32 = fx_frame_end(c, fi, width * outScale, height * outScale)
             wwUpdate(1.0 / 30.0)
             if f >= warm {
                 let p: f64 = fx_scene_prepare_ms()
@@ -161,6 +210,10 @@ function main() -> i32 {
                 if r < minR { minR = r }
                 if rr_sky_ms() < minSky { minSky = rr_sky_ms() }
                 if rr_stage_ms(1) < minDraw { minDraw = rr_stage_ms(1) }
+                if rr_stage_ms(2) < minResolve { minResolve = rr_stage_ms(2) }
+                for q in 0 to 5 {
+                    if rr_gpu_ms(q) < minGpu[q] { minGpu[q] = rr_gpu_ms(q) }
+                }
                 for j in 0 to 5 {
                     if fx_ms_post(j) < minPost[j] { minPost[j] = fx_ms_post(j) }
                 }
@@ -168,9 +221,13 @@ function main() -> i32 {
             }
         }
         let k: f64 = 1.0 / (n as f64)
-        printf("%-38s %8.3f %8.3f %8.3f %8.3f %8.3f %8.3f %6d %10u   draw %.3f sky %.3f\n", names[row], sumP * k, minP, sumR * k, minR, sumW * k, sumH * k, fx_light_count(), hashBuffer(), minDraw, minSky)
+        printf("   raster on the GPU: setup %.3f  encode %.3f  gpu %.3f  wait %.3f  copy back %.3f\n", minGpu[0], minGpu[1], minGpu[2], minGpu[3], minGpu[4])
+        printf("%-38s %8.3f %8.3f %8.3f %8.3f %8.3f %8.3f %6d %10u   draw %.3f sky %.3f %s\n", names[row], sumP * k, minP, sumR * k, minR, sumW * k, sumH * k, fx_light_count(), hashBuffer(), minDraw, minSky, if fx_scene_gpu_used() { "gpu" } else { "cpu" })
         if postOn {
-            printf("   post: exposure %.3f  bloom %.3f (glow %.3f)  blur copy %.3f  composite %.3f\n", minPost[0], minPost[1], minPost[2], minPost[4], minPost[3])
+            printf("   post: exposure %.3f  bloom %.3f (glow %.3f)  blur copy %.3f  composite %.3f  resolve %.3f  %s\n", minPost[0], minPost[1], minPost[2], minPost[4], minPost[3], minResolve, if fx_post_gpu_used() { "gpu" } else { "cpu" })
+            if dumpDir != null {
+                dumpOut(dumpDir, row, width * outScale, height * outScale)
+            }
         }
         if dumpDir != null {
             dump(dumpDir, row)

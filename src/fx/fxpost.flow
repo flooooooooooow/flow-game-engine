@@ -16,7 +16,7 @@
 # Names carry an fxo prefix.
 
 import "stdlib/concurrent.flow"
-import render.raster { rr_depth_ptr, rr_color_ptr, rr_width, rr_height, rr_now_ms }
+import render.raster { rr_depth_ptr, rr_color_ptr, rr_width, rr_height, rr_now_ms, rr_metal_post_available, rr_metal_post_request }
 import fx.fxcore { FxConfig, fx_env_ptr, fx_next, fx_run, fx_counter_reset, fx_snapshot_ptr, fx_hash01, fx_night_factor }
 
 extern {
@@ -56,6 +56,13 @@ let mut fo_toneFast: bool = false
 let mut fo_grade: i32 = 0
 let mut fo_bloomOn: bool = false
 let mut fo_quality: i32 = 0
+# The composite on the GPU (native/metal/post.metal). fo_gpuOn is the switch. fo_gpuFrame is set by the
+# frame sequence for the one fx_post_run whose image goes straight to rr_resolve. A caller that reads the
+# colour buffer after fx_post_run, as the tests do, leaves it unset and gets the CPU composite.
+let mut fo_gpuOn: bool = true
+let mut fo_gpuFrame: bool = false
+let mut fo_gpuUsed: bool = false
+let mut fo_gpuQ: ptr<f32> = null
 let mut fo_sunVis: f32 = 0.0
 let mut fo_sunX: f32 = 0.0
 let mut fo_sunY: f32 = 0.0
@@ -76,6 +83,11 @@ export function fx_post_init(maxW: i32, maxH: i32) -> bool {
     fo_c0 = calloc(n1, 4) as ptr<f32>
     fo_c1 = calloc(n1, 4) as ptr<f32>
     fo_dirt = calloc(64 * 64, 4) as ptr<f32>
+    fo_gpuQ = calloc(32, 4) as ptr<f32>
+    let gpuEnv: ptr<u8> = getenv("FLOW_DRIVE_POST_GPU")
+    if gpuEnv != null and gpuEnv[0] == 111 and gpuEnv[1] == 102 {
+        fo_gpuOn = false
+    }
     fo_tone8 = calloc(256, 4) as ptr<f32>
     fo_toneLut = calloc(1024, 4) as ptr<f32>
     fo_ms = calloc(16, 8) as ptr<f64>
@@ -742,6 +754,27 @@ function fxo_ghosts() -> void {
 # ---- the pass -----------------------------------------------------------------------------------------------------
 
 # Runs the whole post pass. speed is the car speed in m/s (motion blur). Returns the exposure used.
+# Switches the composite on the GPU on or off. FLOW_DRIVE_POST_GPU=off does the same at start.
+export function fx_post_set_gpu_enabled(on: bool) -> void {
+    fo_gpuOn = on
+}
+
+# The frame sequence sets this around its fx_post_run: the image goes straight to rr_resolve, so the
+# composite may run there on the GPU and the colour buffer keeps the image from before the post pass.
+export function fx_post_gpu_frame(on: bool) -> void {
+    fo_gpuFrame = on
+}
+
+# Sets the frame number that seeds the grain, so two runs can be compared.
+export function fx_post_set_frame(n: i32) -> void {
+    fo_frame = n
+}
+
+# True when the last fx_post_run handed its composite to the GPU.
+export function fx_post_gpu_used() -> bool {
+    return fo_gpuUsed
+}
+
 export function fx_post_run(c: ptr<FxConfig>, dt: f64, speed: f64) -> f64 {
     if c.post == 0 or !fo_ready {
         return 1.0
@@ -749,6 +782,8 @@ export function fx_post_run(c: ptr<FxConfig>, dt: f64, speed: f64) -> f64 {
     let t0: f64 = rr_now_ms()
     let w: i32 = rr_width()
     let h: i32 = rr_height()
+    # The image of this call goes straight to rr_resolve and the Metal library can finish it there.
+    let gpuFrame: bool = fo_gpuFrame and fo_gpuOn and rr_metal_post_available()
     fo_frame = fo_frame + 1
     fo_w0 = (w + 3) / 4
     fo_h0 = (h + 3) / 4
@@ -789,22 +824,25 @@ export function fx_post_run(c: ptr<FxConfig>, dt: f64, speed: f64) -> f64 {
     if fo_bloomOn or fo_sunVis > 0.02 {
         fo_bloomOn = true
         fo_thr = 0.62
-        fx_counter_reset(9)
-        fx_run(fxo_downWorker as ptr<i8>)
-        let t2: f64 = rr_now_ms()
-        fxo_glow()
-        fo_ms[2] = rr_now_ms() - t2
-        fx_counter_reset(10)
-        fx_run(fxo_hWorker0 as ptr<i8>)
-        fx_counter_reset(11)
-        fx_run(fxo_vWorker0 as ptr<i8>)
-        fxo_down2()
-        fx_counter_reset(12)
-        fx_run(fxo_hWorker1 as ptr<i8>)
-        fx_counter_reset(13)
-        fx_run(fxo_vWorker1 as ptr<i8>)
-        fx_counter_reset(8)
-        fx_run(fxo_mergeWorker as ptr<i8>)
+        # On a GPU frame the chain runs there, in the step that ends the frame (post.metal).
+        if !gpuFrame {
+            fx_counter_reset(9)
+            fx_run(fxo_downWorker as ptr<i8>)
+            let t2: f64 = rr_now_ms()
+            fxo_glow()
+            fo_ms[2] = rr_now_ms() - t2
+            fx_counter_reset(10)
+            fx_run(fxo_hWorker0 as ptr<i8>)
+            fx_counter_reset(11)
+            fx_run(fxo_vWorker0 as ptr<i8>)
+            fxo_down2()
+            fx_counter_reset(12)
+            fx_run(fxo_hWorker1 as ptr<i8>)
+            fx_counter_reset(13)
+            fx_run(fxo_vWorker1 as ptr<i8>)
+            fx_counter_reset(8)
+            fx_run(fxo_mergeWorker as ptr<i8>)
+        }
     }
     let t3: f64 = rr_now_ms()
     fo_ms[1] = t3 - t1
@@ -814,7 +852,7 @@ export function fx_post_run(c: ptr<FxConfig>, dt: f64, speed: f64) -> f64 {
         let k: f32 = fxo_smooth(14.0, 55.0, speed as f32)
         fo_mb = 0.055 * k
     }
-    if fo_mb > 0.0005 {
+    if fo_mb > 0.0005 and !gpuFrame {
         fx_counter_reset(14)
         fx_run(fxo_copyWorker as ptr<i8>)
     }
@@ -837,10 +875,39 @@ export function fx_post_run(c: ptr<FxConfig>, dt: f64, speed: f64) -> f64 {
             fo_toneLut[i] = fxo_toneMap((i as f32) * (4.0 / 1023.0))
         }
     }
-    fx_counter_reset(15)
-    fx_run(fxo_compositeWorker as ptr<i8>)
-    if c.flare != 0 {
-        fxo_ghosts()
+    fo_gpuUsed = false
+    if gpuFrame {
+        # The composite and the ghosts go to the GPU with the resolve. post.metal lists these.
+        let q: ptr<f32> = fo_gpuQ
+        q[2] = fo_E
+        q[3] = fo_mb
+        q[4] = if fo_bloomOn { 1.0 } else { 0.0 }
+        q[5] = fo_w0 as f32
+        q[6] = fo_h0 as f32
+        q[7] = fo_bloomK
+        q[8] = fo_dirtK
+        q[9] = fo_vig
+        q[10] = fo_grain
+        q[11] = fo_grade as f32
+        q[12] = if fo_tone { 1.0 } else { 0.0 }
+        q[13] = if fo_toneFast { 1.0 } else { 0.0 }
+        q[14] = fo_frame as f32
+        q[15] = if c.flare != 0 { fo_sunVis } else { 0.0 }
+        q[16] = fo_sunX
+        q[17] = fo_sunY
+        q[19] = fo_thr
+        q[20] = fo_w1 as f32
+        q[21] = fo_h1 as f32
+        q[22] = 1.0
+        q[23] = fo_sunVis
+        rr_metal_post_request(q, fo_b1, 0, fo_tone8, fo_toneLut, fo_dirt)
+        fo_gpuUsed = true
+    } else {
+        fx_counter_reset(15)
+        fx_run(fxo_compositeWorker as ptr<i8>)
+        if c.flare != 0 {
+            fxo_ghosts()
+        }
     }
     fo_ms[3] = rr_now_ms() - t4
     return fo_exposure as f64

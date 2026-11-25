@@ -109,6 +109,38 @@ let mut rr_metalHazeSymbol: ptr<void> = null
 let mut rr_metalHazeStatSymbol: ptr<void> = null
 let mut rr_parallelSymbol: ptr<void> = null
 let mut rr_metalWarmSymbol: ptr<void> = null
+let mut rr_metalSceneRequestSymbol: ptr<void> = null
+let mut rr_metalSceneAppliedSymbol: ptr<void> = null
+let mut rr_metalDepth0Symbol: ptr<void> = null
+let mut rr_metalReadbackSymbol: ptr<void> = null
+let mut rr_metalShadeRequestSymbol: ptr<void> = null
+let mut rr_metalShadeAppliedSymbol: ptr<void> = null
+let mut rr_metalOverlayShaderSymbol: ptr<void> = null
+let mut rr_metalOverlayRequestSymbol: ptr<void> = null
+let mut rr_metalOverlayAppliedSymbol: ptr<void> = null
+# The shade triangles on the GPU (native/metal/shade.metal). rr_shadeGpuFrame says the frame in hand got
+# them there, and the bands then skip rr_band_shade.
+let mut rr_shadeGpuOn: bool = true
+let mut rr_shadeGpuFrame: bool = false
+# The overlay of the frame in hand was drawn on the GPU by a shader the caller supplied.
+let mut rr_overlayGpuFrame: bool = false
+let mut rr_metalSkyRequestSymbol: ptr<void> = null
+let mut rr_metalSkyAppliedSymbol: ptr<void> = null
+# The sky on the GPU before the readback (native/metal/sky.metal). rr_skyGpuOn is the switch,
+# rr_skyGpuFrame says the frame in hand got its sky there and the CPU sky pass has nothing to paint.
+let mut rr_skyGpuOn: bool = true
+let mut rr_skyGpuFrame: bool = false
+let mut rr_skyGpuS: ptr<f32> = null
+let mut rr_metalPostAvailableSymbol: ptr<void> = null
+let mut rr_metalPostRequestSymbol: ptr<void> = null
+let mut rr_metalPostResolveSymbol: ptr<void> = null
+let mut rr_metalScaleWaitSymbol: ptr<void> = null
+# A post pass was handed to the Metal library for the coming rr_resolve.
+let mut rr_postPending: bool = false
+# The resolved image of this frame comes from the GPU and may still be in flight (see rr_scale_sync).
+let mut rr_scaleWaited: bool = true
+# Bytes of the colour buffer, a whole number of 16 KB pages, so Metal can read it in place.
+let mut rr_colorBytes: i64 = 0
 let mut rr_metalTried: bool = false
 let mut rr_metalFrame: bool = false
 let mut rr_metalDetailFrame: bool = false
@@ -137,6 +169,29 @@ function rr_metal_load() -> void {
             rr_metalHazeStatSymbol = dlsym(lib, "drive_metal_haze_stat")
             rr_parallelSymbol = dlsym(lib, "drive_metal_apply")
             rr_metalWarmSymbol = dlsym(lib, "drive_metal_warm")
+            rr_metalSceneRequestSymbol = dlsym(lib, "drive_metal_scene_request")
+            rr_metalSceneAppliedSymbol = dlsym(lib, "drive_metal_scene_applied")
+            rr_metalDepth0Symbol = dlsym(lib, "drive_metal_depth0")
+            rr_metalReadbackSymbol = dlsym(lib, "drive_metal_readback_buffers")
+            rr_metalShadeRequestSymbol = dlsym(lib, "drive_metal_shade_request")
+            rr_metalShadeAppliedSymbol = dlsym(lib, "drive_metal_shade_applied")
+            rr_metalOverlayShaderSymbol = dlsym(lib, "drive_metal_overlay_shader")
+            rr_metalOverlayRequestSymbol = dlsym(lib, "drive_metal_overlay_request")
+            rr_metalOverlayAppliedSymbol = dlsym(lib, "drive_metal_overlay_applied")
+            let shadeEnv: ptr<u8> = getenv("FLOW_DRIVE_SHADE_GPU")
+            if shadeEnv != null and shadeEnv[0] == 111 and shadeEnv[1] == 102 {
+                rr_shadeGpuOn = false
+            }
+            rr_metalSkyRequestSymbol = dlsym(lib, "drive_metal_sky_request")
+            rr_metalSkyAppliedSymbol = dlsym(lib, "drive_metal_sky_applied")
+            let skyEnv: ptr<u8> = getenv("FLOW_DRIVE_SKY_GPU")
+            if skyEnv != null and skyEnv[0] == 111 and skyEnv[1] == 102 {
+                rr_skyGpuOn = false
+            }
+            rr_metalPostAvailableSymbol = dlsym(lib, "drive_metal_post_available")
+            rr_metalPostRequestSymbol = dlsym(lib, "drive_metal_post_request")
+            rr_metalPostResolveSymbol = dlsym(lib, "drive_metal_post_resolve")
+            rr_metalScaleWaitSymbol = dlsym(lib, "drive_metal_scale_wait")
         }
     }
 }
@@ -167,6 +222,151 @@ export function rr_metal_haze_ms(stage: i32) -> f64 {
     if rr_metalHazeStatSymbol == null { return 0.0 }
     let stat: cfn(i32) -> f64 = rr_metalHazeStatSymbol as cfn(i32) -> f64
     return stat(stage)
+}
+
+# Asks the Metal raster to run the scene pass of fx.fxcore on the next image before it is read back
+# (libraries/game-engine/native/metal/scene.metal lists the parameters). Returns false when the Metal
+# library is not loaded or has no scene pass. The request holds for the next rr_render only.
+export function rr_metal_scene_request(params: ptr<f32>, lights: ptr<f32>, map0: ptr<f32>, map1: ptr<f32>) -> bool {
+    rr_metal_load()
+    if rr_metalSymbol == null or rr_metalSceneRequestSymbol == null or rr_metalSceneAppliedSymbol == null or rr_metalDepth0Symbol == null {
+        return false
+    }
+    let request: cfn(ptr<f32>, ptr<f32>, ptr<f32>, ptr<f32>) -> void = rr_metalSceneRequestSymbol as cfn(ptr<f32>, ptr<f32>, ptr<f32>, ptr<f32>) -> void
+    request(params, lights, map0, map1)
+    return true
+}
+
+# True when the image of the last rr_render came back with the scene pass applied.
+export function rr_metal_scene_applied() -> bool {
+    if !rr_metalFrame or rr_metalSceneAppliedSymbol == null {
+        return false
+    }
+    let applied: cfn() -> i32 = rr_metalSceneAppliedSymbol as cfn() -> i32
+    return applied() != 0
+}
+
+# The depth of the last Metal frame as it came back, before the CPU drew water, overlays and the car
+# over rr_depth_ptr. Row y starts stride[0] bytes times y after the returned pointer.
+export function rr_metal_depth0(stride: ptr<i32>) -> ptr<f32> {
+    if rr_metalDepth0Symbol == null {
+        return null
+    }
+    let get: cfn(ptr<i32>) -> ptr<f32> = rr_metalDepth0Symbol as cfn(ptr<i32>) -> ptr<f32>
+    return get(stride)
+}
+
+# Switches the shade triangles on the GPU on or off. FLOW_DRIVE_SHADE_GPU=off does the same at start.
+export function rr_set_shade_gpu_enabled(on: bool) -> void {
+    rr_shadeGpuOn = on
+}
+
+# Compiles the overlay shader of the Metal backend from its source text. The source defines overlayVertex,
+# overlayOpaque and overlayBlend (libraries/game-engine/native/metal/raster.m states what each gets).
+# Returns false when there is no Metal backend or the shader does not build.
+export function rr_metal_overlay_shader(source: ptr<u8>) -> bool {
+    rr_metal_load()
+    if rr_metalOverlayShaderSymbol == null or rr_metalOverlayRequestSymbol == null or rr_metalOverlayAppliedSymbol == null {
+        return false
+    }
+    let build: cfn(ptr<u8>) -> i32 = rr_metalOverlayShaderSymbol as cfn(ptr<u8>) -> i32
+    return build(source) != 0
+}
+
+# Hands the coming rr_render an overlay to draw on the GPU in place of the rr_set_overlay callback: four
+# buffers with their sizes in bytes, the parameters, and the vertex counts of the opaque and the blended
+# part. The data must stay as it is until rr_render returns. The frame may still draw the overlay on the CPU
+# (no Metal frame, or its sky on the CPU): the callback asks rr_overlay_gpu_used and returns when it is true.
+export function rr_metal_overlay_request(b0: ptr<void>, n0: i32, b1: ptr<void>, n1: i32, b2: ptr<void>, n2: i32, b3: ptr<void>, n3: i32, params: ptr<f32>, paramCount: i32, opaqueVerts: i32, blendVerts: i32) -> void {
+    if rr_metalOverlayRequestSymbol == null {
+        return
+    }
+    let request: cfn(ptr<void>, i32, ptr<void>, i32, ptr<void>, i32, ptr<void>, i32, ptr<f32>, i32, i32, i32) -> void = rr_metalOverlayRequestSymbol as cfn(ptr<void>, i32, ptr<void>, i32, ptr<void>, i32, ptr<void>, i32, ptr<f32>, i32, i32, i32) -> void
+    request(b0, n0, b1, n1, b2, n2, b3, n3, params, paramCount, opaqueVerts, blendVerts)
+}
+
+# True when the rr_render in hand, or the last one, drew its overlay on the GPU.
+export function rr_overlay_gpu_used() -> bool {
+    return rr_overlayGpuFrame
+}
+
+# Switches the sky on the GPU on or off. FLOW_DRIVE_SKY_GPU=off does the same at start.
+export function rr_set_sky_gpu_enabled(on: bool) -> void {
+    rr_skyGpuOn = on
+}
+
+# True when the last rr_render painted its sky on the GPU.
+export function rr_sky_gpu_used() -> bool {
+    return rr_skyGpuFrame
+}
+
+# Asks the coming Metal draw to paint the sky (sky.metal lists the parameters).
+function rr_metal_sky_request() -> void {
+    if !rr_skyGpuOn or rr_metalSkyRequestSymbol == null or rr_metalSkyAppliedSymbol == null {
+        return
+    }
+    if rr_skyGpuS == null {
+        rr_skyGpuS = calloc(128, 4) as ptr<f32>
+    }
+    let s: ptr<f32> = rr_skyGpuS
+    s[2] = ((rr_p[RP_SKYGRID] + 0.5) as i32) as f32
+    s[3] = rr_fpx
+    s[4] = rr_fpy
+    s[5] = rr_fx
+    s[6] = rr_fy
+    s[7] = rr_fz
+    s[8] = rr_ux
+    s[9] = rr_uy
+    s[10] = rr_uz
+    s[11] = rr_rx
+    s[12] = rr_ry
+    s[13] = rr_rz
+    s[14] = rr_lx
+    s[15] = rr_ly
+    s[16] = rr_lz
+    s[17] = rr_glow
+    s[18] = rr_horr
+    s[19] = rr_horg
+    s[20] = rr_horb
+    s[21] = rr_zenr
+    s[22] = rr_zeng
+    s[23] = rr_zenb
+    for i in 0 to RP_COUNT {
+        s[32 + i] = rr_p[i]
+    }
+    let request: cfn(ptr<f32>, ptr<f32>, ptr<f32>, ptr<f32>) -> void = rr_metalSkyRequestSymbol as cfn(ptr<f32>, ptr<f32>, ptr<f32>, ptr<f32>) -> void
+    request(s, rr_tab[RT_SUNLUT], rr_tab[RT_MOONLUT], rr_tab[RT_CLOUD])
+}
+
+# True when the Metal library can run the post pass of fx.fxpost with the resolve.
+export function rr_metal_post_available() -> bool {
+    rr_metal_load()
+    if rr_metalPostAvailableSymbol == null or rr_metalPostRequestSymbol == null or rr_metalPostResolveSymbol == null or rr_metalScaleWaitSymbol == null {
+        return false
+    }
+    let available: cfn() -> i32 = rr_metalPostAvailableSymbol as cfn() -> i32
+    return available() != 0
+}
+
+# Hands the post pass of the frame to the coming rr_resolve, which then runs it on the GPU with the
+# antialias and the scale (libraries/game-engine/native/metal/post.metal lists the 32 parameters).
+# The tables must stay as they are until rr_resolve returns. Call only when rr_metal_post_available.
+export function rr_metal_post_request(params: ptr<f32>, bloom: ptr<f32>, bloomFloats: i32, tone8: ptr<f32>, toneLut: ptr<f32>, dirt: ptr<f32>) -> void {
+    let request: cfn(ptr<f32>, ptr<f32>, i32, ptr<f32>, ptr<f32>, ptr<f32>) -> void = rr_metalPostRequestSymbol as cfn(ptr<f32>, ptr<f32>, i32, ptr<f32>, ptr<f32>, ptr<f32>) -> void
+    request(params, bloom, bloomFloats, tone8, toneLut, dirt)
+    rr_postPending = true
+}
+
+# Waits for a resolved image that the GPU is still writing. The image of rr_out_ptr is whole after this,
+# and the colour buffer, which the GPU reads in place, is free to be written again.
+function rr_scale_sync() -> void {
+    if !rr_scaleWaited {
+        rr_scaleWaited = true
+        if rr_metalScaleWaitSymbol != null {
+            let wait: cfn() -> void = rr_metalScaleWaitSymbol as cfn() -> void
+            wait()
+        }
+    }
 }
 
 export function rr_parallel_apply(f: ptr<i8>, args: ptr<i8>, stride: i32, workers: i32) -> bool {
@@ -211,8 +411,29 @@ function rr_metal_draw() -> bool {
     detailParams[15] = 8191.0 / rr_fogmax
     let detailTable: ptr<u32> = if rr_tab[RT_DETAIL] != null { rr_tab[RT_DETAIL] as ptr<u32> } else { null }
     let draw: cfn(i32, i32, ptr<f32>, ptr<i32>, i32, i32, ptr<u32>, ptr<f32>, ptr<u8>, ptr<f32>, ptr<u32>, ptr<f32>, ptr<f32>) -> i32 = rr_metalSymbol as cfn(i32, i32, ptr<f32>, ptr<i32>, i32, i32, ptr<u32>, ptr<f32>, ptr<u8>, ptr<f32>, ptr<u32>, ptr<f32>, ptr<f32>) -> i32
+    if rr_metalReadbackSymbol != null {
+        let buffers: cfn(ptr<u32>, i64, ptr<f32>, i64) -> void = rr_metalReadbackSymbol as cfn(ptr<u32>, i64, ptr<f32>, i64) -> void
+        buffers(rr_color, rr_colorBytes, rr_depth, rr_colorBytes)
+    }
+    rr_metal_sky_request()
+    if rr_shadeGpuOn and rr_metalShadeRequestSymbol != null and rr_metalShadeAppliedSymbol != null {
+        let shade: cfn(ptr<f32>, ptr<i32>, i32, i32) -> void = rr_metalShadeRequestSymbol as cfn(ptr<f32>, ptr<i32>, i32, i32) -> void
+        shade(rr_ovs, rr_ovcnt, rr_nth, RR_OVCAP)
+    }
     let result: i32 = draw(rr_w, rr_h, rr_recs, rr_cnt, rr_nth, rr_cap, rr_color, rr_depth, rr_clsbuf, rr_fog3, detailTable, params, detailParams)
     let ok: bool = result != 0
+    if ok and rr_metalSkyAppliedSymbol != null {
+        let applied: cfn() -> i32 = rr_metalSkyAppliedSymbol as cfn() -> i32
+        rr_skyGpuFrame = applied() != 0
+    }
+    if ok and rr_metalShadeAppliedSymbol != null {
+        let applied: cfn() -> i32 = rr_metalShadeAppliedSymbol as cfn() -> i32
+        rr_shadeGpuFrame = applied() != 0
+    }
+    if ok and rr_metalOverlayAppliedSymbol != null {
+        let applied: cfn() -> i32 = rr_metalOverlayAppliedSymbol as cfn() -> i32
+        rr_overlayGpuFrame = applied() != 0
+    }
     rr_metalDetailFrame = result > 1
     if !ok { rr_metalSymbol = null }
     return ok
@@ -334,7 +555,6 @@ const RR_SKYROWS: i32 = 36
 const RR_SKYSTRIDE: i32 = 6
 let mut rr_skyScr: ptr<f32> = null
 let mut rr_skyPx: ptr<f32> = null
-let mut rr_skyPrecomputed: bool = false
 # Per thread, one byte per grid point of the band: 1 when a sky pixel needs the point.
 let mut rr_skyNeed: ptr<u8> = null
 let mut rr_skyTime: ptr<f64> = null
@@ -487,8 +707,22 @@ export function rr_init(maxW: i32, maxH: i32, threads: i32) -> bool {
     rr_maxw = maxW
     rr_maxh = maxH
     let px: i64 = (maxW as i64) * (maxH as i64)
-    rr_color = calloc(px, 4) as ptr<u32>
-    rr_depth = calloc(px, 4) as ptr<f32>
+    # The colour buffer starts on a 16 KB page and is a whole number of pages long, so the Metal post pass
+    # reads it in place.
+    rr_colorBytes = ((px * 4 + 16383) / 16384) * 16384
+    let colorBlock: ptr<u8> = calloc(rr_colorBytes + 16384, 1) as ptr<u8>
+    if colorBlock == null {
+        return false
+    }
+    let colorAddr: i64 = colorBlock as i64
+    rr_color = &colorBlock[(16384 - (colorAddr % 16384)) % 16384] as ptr<u32>
+    # The depth buffer is page aligned like the colour buffer: the Metal backend writes both directly.
+    let depthBlock: ptr<u8> = calloc(rr_colorBytes + 16384, 1) as ptr<u8>
+    if depthBlock == null {
+        return false
+    }
+    let depthAddr: i64 = depthBlock as i64
+    rr_depth = &depthBlock[(16384 - (depthAddr % 16384)) % 16384] as ptr<f32>
     rr_post = calloc(px, 4) as ptr<u32>
     rr_out = calloc(px, 3) as ptr<u8>
     rr_outBase = rr_out
@@ -610,6 +844,7 @@ export function rr_height() -> i32 {
 }
 
 export function rr_out_ptr() -> ptr<u8> {
+    rr_scale_sync()
     return rr_out
 }
 
@@ -2259,34 +2494,10 @@ function rr_sky_eval(xf: f32, yf: f32, out: ptr<f32>, full: bool) -> void {
     out[5] = dy
 }
 
-# Builds one shared coarse sky grid for a frame when it fits the worker scratch allocation.
-function rr_sky_prepare_grid() -> void {
-    rr_skyPrecomputed = false
-    let mut gs: i32 = (rr_p[RP_SKYGRID] + 0.5) as i32
-    if gs < 2 { gs = 2 }
-    if gs > 8 { gs = 8 }
-    let gcols: i32 = (rr_w - 1) / gs + 2
-    let rows: i32 = (rr_h - 1) / gs + 2
-    if rows * gcols * RR_SKYSTRIDE > RR_SKYROWS * RR_SKYCOLS * RR_SKYSTRIDE { return }
-    let scr: ptr<f32> = &rr_skyScr[0]
-    let px: ptr<f32> = &rr_skyPx[0]
-    for gy in 0 to rows {
-        for gx in 0 to gcols {
-            let o: i32 = (gy * RR_SKYCOLS + gx) * RR_SKYSTRIDE
-            rr_sky_eval(((gx * gs) as f32) + 0.5, ((gy * gs) as f32) + 0.5, px, false)
-            scr[o] = px[0]
-            scr[o + 1] = px[1]
-            scr[o + 2] = px[2]
-            scr[o + 3] = px[3]
-            scr[o + 4] = px[4]
-            scr[o + 5] = px[5]
-        }
-    }
-    rr_skyPrecomputed = true
-}
-
 # Paints the sky into the pixels of rows y0 to y1 that no triangle covered. The smooth part of the
-# sky is evaluated on a grid (2 to 8 pixels) and interpolated. Pixels
+# sky is evaluated on a grid (2 to 8 pixels) and interpolated, per thread and only at the grid
+# points a sky pixel of the band reads. Building the whole grid up front on the calling thread was
+# tried and removed: it evaluates the points behind the terrain too, on one thread. Pixels
 # within about 2.5 degrees of the sun or the moon are evaluated at every pixel, and the stars are
 # added at every pixel at night. th selects the scratch of the thread.
 function rr_sky_rows(y0: i32, y1: i32, th: i32) -> void {
@@ -2303,12 +2514,12 @@ function rr_sky_rows(y0: i32, y1: i32, th: i32) -> void {
     let gcols: i32 = (w - 1) / gs + 2
     let gy0: i32 = y0 / gs
     let gy1: i32 = (y1 - 1) / gs + 1
-    let scr: ptr<f32> = if rr_skyPrecomputed { &rr_skyScr[0] } else { &rr_skyScr[th * RR_SKYROWS * RR_SKYCOLS * RR_SKYSTRIDE] }
+    let scr: ptr<f32> = &rr_skyScr[th * RR_SKYROWS * RR_SKYCOLS * RR_SKYSTRIDE]
     let px: ptr<f32> = &rr_skyPx[th * 8]
     let stars: bool = rr_p[RP_STARS] > 0.01
     let mut dd: array<f32, 3> = []
     let dp: ptr<f32> = dd
-    if !rr_skyPrecomputed {
+    if gy1 >= gy0 {
         # A grid point costs a cloud lookup. Most of the image is ground, so mark the points that a
         # pixel with no triangle on it will interpolate from, and evaluate those alone.
         let need: ptr<u8> = &rr_skyNeed[th * RR_SKYROWS * RR_SKYCOLS]
@@ -2364,13 +2575,13 @@ function rr_sky_rows(y0: i32, y1: i32, th: i32) -> void {
         let row: i32 = y * w
         let gy: i32 = y / gs
         let v: f32 = ((y - gy * gs) as f32) * inv
-        let ra: i32 = (if rr_skyPrecomputed { gy } else { gy - gy0 }) * RR_SKYCOLS
-        let rb: i32 = (if rr_skyPrecomputed { gy + 1 } else { gy + 1 - gy0 }) * RR_SKYCOLS
+        let ra: i32 = (gy - gy0) * RR_SKYCOLS
+        let rb: i32 = (gy + 1 - gy0) * RR_SKYCOLS
         let cells: ptr<u8> = &rr_skyNeed[th * RR_SKYROWS * RR_SKYCOLS + (gy - gy0) * RR_SKYCOLS]
         let mut gx: i32 = 0
         while gx * gs < w {
             # a cell with no sky pixel in any of its rows has nothing to paint
-            if !rr_skyPrecomputed and (cells[gx] & 2) == 0 {
+            if (cells[gx] & 2) == 0 {
                 gx = gx + 1
                 continue
             }
@@ -3134,7 +3345,10 @@ function rr_stage_b(arg: ptr<i8>) -> void {
         if rr_bandDetail[b] != 0 {
             rr_detail_pass(y0, y1)
         }
-        if rr_ovbinned {
+        # On a frame whose shade triangles the GPU drew there are none to draw here.
+        if rr_shadeGpuFrame {
+            let none: i32 = 0
+        } elif rr_ovbinned {
             for q in rr_ovbstart[b] to rr_ovbstart[b + 1] {
                 let id: i32 = rr_ovbidx[q]
                 let t: i32 = id / RR_OVCAP
@@ -3155,7 +3369,10 @@ function rr_stage_b(arg: ptr<i8>) -> void {
                 }
             }
         }
-        rr_sky_band(y0, y1, (arg as ptr<RrWorker>).id)
+        # On a frame whose sky the GPU painted, every pixel without a triangle already holds it.
+        if !rr_skyGpuFrame {
+            rr_sky_band(y0, y1, (arg as ptr<RrWorker>).id)
+        }
     }
 }
 
@@ -3174,6 +3391,7 @@ function rr_run(f: ptr<i8>) -> void {
 
 # Draws the scene. Returns the number of triangles that reached the band stage.
 export function rr_render() -> i32 {
+    rr_scale_sync()
     rr_bandh = rr_h / (rr_nth * 4)
     if rr_bandRows > 0 {
         rr_bandh = rr_bandRows
@@ -3254,6 +3472,9 @@ export function rr_render() -> i32 {
     }
     let tb: f64 = rr_now_ms()
     rr_metalDetailFrame = false
+    rr_skyGpuFrame = false
+    rr_shadeGpuFrame = false
+    rr_overlayGpuFrame = false
     rr_metalFrame = rr_metal_draw()
     rr_clsStale = rr_metalFrame
     if rr_metalFrame {
@@ -3266,7 +3487,6 @@ export function rr_render() -> i32 {
             }
         }
     }
-    rr_sky_prepare_grid()
     for t in 0 to rr_nth {
         rr_skyTime[t] = 0.0
     }
@@ -3655,6 +3875,21 @@ export function rr_resolve(ow: i32, oh: i32) -> void {
     rr_counter[2] = 0
     rr_counter[3] = 0
     let tc: f64 = rr_now_ms()
+    # The post pass of the frame was handed over: composite, antialias and scale in one GPU step.
+    if rr_postPending {
+        rr_postPending = false
+        let resolve: cfn(ptr<u32>, i64, i32, i32, i32, i32, i32, f32) -> ptr<u8> = rr_metalPostResolveSymbol as cfn(ptr<u32>, i64, i32, i32, i32, i32, i32, f32) -> ptr<u8>
+        let resolved: ptr<u8> = resolve(rr_color, rr_colorBytes, rr_w, rr_h, ow, oh, rr_fxaa, rr_sharp)
+        if resolved != null {
+            rr_out = resolved
+            rr_metalScaleFrame = true
+            rr_scaleWaited = false
+            rr_direct = false
+            rr_msFxaa = 0.0
+            rr_msC = rr_now_ms() - tc
+            return
+        }
+    }
     rr_direct = ow == rr_w and oh == rr_h
     let tf: f64 = rr_now_ms()
     let metalScaleReady: bool = !rr_direct and rr_fxaa == 0 and rr_metalScaleSymbol != null
@@ -3672,6 +3907,7 @@ export function rr_resolve(ow: i32, oh: i32) -> void {
             if scaled != null {
                 rr_out = scaled
                 rr_metalScaleFrame = true
+                rr_scaleWaited = false
             } else {
                 if metalScaleReady { rr_run(rr_stage_c1 as ptr<i8>) }
                 rr_run(rr_stage_c2 as ptr<i8>)
@@ -3708,6 +3944,7 @@ export function rr_write_ppm(path: string, ow: i32, oh: i32) -> bool {
     hdr[n + 3] = 10
     n = n + 4
     let a: i64 = fwrite(hdr as ptr<void>, 1, n as i64, f)
+    rr_scale_sync()
     let b: i64 = fwrite(rr_out as ptr<void>, 1, ((ow * oh * 3) as i64), f)
     let c: i32 = fclose(f)
     return b == ((ow * oh * 3) as i64)

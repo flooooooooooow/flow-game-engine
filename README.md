@@ -2,7 +2,7 @@
 
 A procedural 16 km driving world with a tiled CPU renderer, an optional Metal backend, sky, weather and screen effects, written in Flow.
 
-**Status.** Version 0.1.0. The renderer and effects are checked by image tests on fixed scenes, on the CPU path and on Metal. Timings come from headless benchmarks. The live window path has been measured less than the headless one. macOS is the only platform the Metal backend supports.
+**Status.** Version 0.1.1. The renderer and effects are checked by image tests on fixed scenes, on the CPU path and on Metal. Timings come from headless benchmarks. The live window path has been measured less than the headless one. macOS is the only platform the Metal backend supports.
 
 ## Install
 
@@ -30,9 +30,9 @@ fx = "flow_packages/flow-game-engine/src/fx"
 skid = "flow_packages/flow-game-engine/src/skid"
 
 [dependencies]
-flow-physics = { git = "https://github.com/flooooooooooow/flow-physics", tag = "v0.1.0" }
-flow-vehicle-sim = { git = "https://github.com/flooooooooooow/flow-vehicle-sim", tag = "v0.1.0" }
-flow-game-engine = { git = "https://github.com/flooooooooooow/flow-game-engine", tag = "v0.1.0" }
+flow-physics = { git = "https://github.com/flooooooooooow/flow-physics", tag = "v0.1.1" }
+flow-vehicle-sim = { git = "https://github.com/flooooooooooow/flow-vehicle-sim", tag = "v0.1.1" }
+flow-game-engine = { git = "https://github.com/flooooooooooow/flow-game-engine", tag = "v0.1.1" }
 ```
 
 Then run `flow pkg install`. For the Metal backend run `tools/build_metal.sh` once. Without it the renderer uses the CPU path.
@@ -91,7 +91,7 @@ road wetness in rain: 0.650000
 
 ```sh
 tools/run_world_tests.sh      # terrain, roads, streaming, weather: 15 programs
-tools/run_fx_tests.sh         # effects: 8 tests and 5 benchmarks
+tools/run_fx_tests.sh         # effects: 10 tests and 5 benchmarks
 tools/run_nature_tests.sh     # trees, rocks, houses: 6 programs
 tools/run_fx_tests.sh scene   # cost of the scene pass alone, with a pixel hash per state
 ```
@@ -113,7 +113,12 @@ Scene pass (shadows, lights, wet ground, snow) at 1210 x 694, fastest of 40 fram
 - Object shadows are boxes and cones. Leaves cast no dappled light.
 - Wet roads are found from 16 pixel tiles, so the edge of a puddle is as coarse as a tile.
 - Lamp and window light casts no shadows.
-- The scene pass and the post pass run on the CPU after the colour and depth are read back from Metal.
+- With Metal the scene pass runs on the GPU before the readback. Wet ground, the terrain shadow ring and the pixels the CPU draws afterwards (water) still go through the CPU pass.
+- With Metal the bloom chain, the post composite, the antialias and the scale run on the GPU as the last step. The exposure measurement stays on the CPU.
+- With Metal the sky is painted on the GPU before the readback.
+- With Metal the shade triangles and the overlay (the car pass of `flow-drive-ui`) are drawn on the GPU before the readback. `rr_metal_overlay_shader` takes the overlay as Metal source.
+- The water runs on the CPU after the colour and depth are read back.
+- The Metal backend is macOS only. `tools/build_metal.sh` builds it from `native/metal` into `build/metal`, and needs the runtime headers of the Flow toolchain (`FLOW_RUNTIME_DIR`). Without it the renderer runs on the CPU.
 - Run to run, a few pixels vary at 12 threads under load.
 - The headless recorder draws the sky black in part or in full. The cause is not known.
 

@@ -15,7 +15,7 @@
 # Names carry an fx, fxc or fxs prefix.
 
 import "stdlib/concurrent.flow"
-import render.raster { rr_depth_ptr, rr_color_ptr, rr_fog_ptr, rr_fog_entries, rr_env_fx, rr_width, rr_height, rr_threads_used, rr_parallel_apply, rr_now_ms, rr_metal_haze, rr_metal_haze_ms }
+import render.raster { rr_metal_scene_request, rr_metal_scene_applied, rr_metal_depth0, rr_depth_ptr, rr_color_ptr, rr_fog_ptr, rr_fog_entries, rr_env_fx, rr_width, rr_height, rr_threads_used, rr_parallel_apply, rr_now_ms, rr_metal_haze, rr_metal_haze_ms }
 import world.terrain { wtHeight }
 import world.objects { woQuery }
 import world.road { wrNearest, wrHalfWidth, ROAD_ASPHALT }
@@ -30,6 +30,7 @@ extern {
     function expf(x: f32) -> f32
     function powf(x: f32, y: f32) -> f32
     function flow_atomic_fetch_add_i32(ptr: ptr<i32>, val: i32, memorder: i32) -> i32
+    function getenv(name: string) -> ptr<u8>
 }
 
 # ---- configuration and frame inputs -----------------------------------------------------------------
@@ -251,8 +252,8 @@ const OCC1_N: i32 = 256
 const TG_N: i32 = 128
 const TG_CELL: f64 = 8.0
 const LT_STRIDE: i32 = 16
-# Row arrays of the scene pass: 23 arrays of one image row per thread, and one set for direct callers.
-const ROW_ARRAYS: i32 = 23
+# Row arrays of the scene pass: 24 arrays of one image row per thread, and one set for direct callers.
+const ROW_ARRAYS: i32 = 24
 const ROW_SLOTS: i32 = 17
 const LT_MAX: i32 = 48
 
@@ -358,6 +359,15 @@ let mut fxc_msHaze: f64 = 0.0
 let mut fxc_sceneBandH: i32 = 16
 let mut fxc_sunSpecOn: bool = true
 let mut fxc_rowBuf: ptr<f32> = null
+# The scene pass on the GPU (native/metal/scene.metal). fxc_gpuOn is the switch, fxc_gpuAsked says this
+# frame was requested. When the frame comes back with the pass applied, fxc_fix is set and the CPU pass
+# redoes only the pixels drawn after the raster (water, the car), found by their changed depth.
+let mut fxc_gpuOn: bool = true
+let mut fxc_gpuAsked: bool = false
+let mut fxc_gpuP: ptr<f32> = null
+let mut fxc_fix: bool = false
+let mut fxc_fixD0: ptr<f32> = null
+let mut fxc_fixStride: i32 = 0
 let mut fxc_rowStride: i32 = 0
 
 # ---- small helpers ----------------------------------------------------------------------------------
@@ -470,6 +480,18 @@ export function fx_next(k: i32) -> i32 {
 
 # ---- init --------------------------------------------------------------------------------------------------
 
+# Zeroed memory that starts on a 16 KB page boundary: a larger block with the start moved up to the
+# next boundary. The block lives as long as the program.
+function fxc_pageAligned(bytes: i64) -> ptr<u8> {
+    let block: ptr<u8> = calloc(bytes + 16384, 1) as ptr<u8>
+    if block == null {
+        return null
+    }
+    let addr: i64 = block as i64
+    let skip: i64 = (16384 - (addr % 16384)) % 16384
+    return &block[skip]
+}
+
 export function fx_init(maxW: i32, maxH: i32) -> bool {
     if fxc_ready {
         return true
@@ -482,8 +504,14 @@ export function fx_init(maxW: i32, maxH: i32) -> bool {
     for i in 0 to 16 {
         fxc_workers[i] = FxcWorker { id: i }
     }
-    fxc_sm0 = calloc((SM0 * SM0) as i64, 4) as ptr<f32>
-    fxc_sm1 = calloc((SM1 * SM1) as i64, 4) as ptr<f32>
+    # The shadow maps are page aligned and a whole number of pages long, so Metal can share them in place.
+    fxc_sm0 = fxc_pageAligned((SM0 * SM0 * 4) as i64) as ptr<f32>
+    fxc_sm1 = fxc_pageAligned((SM1 * SM1 * 4) as i64) as ptr<f32>
+    fxc_gpuP = calloc(96, 4) as ptr<f32>
+    let gpuEnv: ptr<u8> = getenv("FLOW_DRIVE_SCENE_GPU")
+    if gpuEnv != null and gpuEnv[0] == 111 and gpuEnv[1] == 102 {
+        fxc_gpuOn = false
+    }
     fxc_cas = calloc(32, 4) as ptr<f32>
     fxc_occ0 = calloc((OCC0_N * OCC0_N) as i64, 1) as ptr<u8>
     fxc_occ1 = calloc((OCC1_N * OCC1_N) as i64, 1) as ptr<u8>
@@ -1870,7 +1898,7 @@ function fxc_ssr(ex: f32, ey: f32, ez: f32, rdx: f32, rdy: f32, rdz: f32, out: p
 # of every pixel within the shadow range and keeps it only inside the bounding box of the caster tiles.
 # A row with no such pixel ends there. On the others, the pixels under a caster tile get a normal, a
 # lookup and, in shadow, less sun. Nothing else in the row is read or written.
-function fxc_shadowRow(y: i32, sc: ptr<f32>) -> void {
+function fxc_shadowRow(y: i32, sc: ptr<f32>, fix: bool) -> void {
     let w: i32 = rr_width()
     let h: i32 = rr_height()
     let depth: ptr<f32> = rr_depth_ptr()
@@ -1906,6 +1934,7 @@ function fxc_shadowRow(y: i32, sc: ptr<f32>) -> void {
     let n: i32 = fxc_rowStride
     let tile0: ptr<f32> = &sc[n * 21]
     let tile1: ptr<f32> = &sc[n * 22]
+    let chg: ptr<f32> = &sc[n * 23]
     let row: i32 = y * w
     let vy: f32 = -((y as f32) + 0.5 - cy) * invy
     let vy1: f32 = vy - invy
@@ -1990,6 +2019,9 @@ function fxc_shadowRow(y: i32, sc: ptr<f32>) -> void {
             casterNear = fxc_occNear1[t1] != 0
         }
         if !casterNear and !terrainOn {
+            continue
+        }
+        if fix and chg[x] < 0.5 {
             continue
         }
         let di: i32 = row + x
@@ -2191,9 +2223,37 @@ function fxc_sceneRow(y: i32, snowOn: bool, sc: ptr<f32>) -> void {
     let lightBase: i32 = y * LT_MAX
     # On a clear day only cast shadows act, on few pixels. Anything else acts on most of the row.
     let full: bool = moonOn or lightCount > 0 or snowActive or doWet
+    # After a GPU pass: the pixels whose depth the CPU changed since the readback. A row with none is done.
+    let fix: bool = fxc_fix
+    let chg: ptr<f32> = &sc[n * 23]
+    # The columns this call works on: the whole row, or after a GPU pass the span of the redrawn pixels.
+    let mut xa: i32 = 0
+    let mut xb: i32 = w
+    if fix {
+        let was: ptr<f32> = &(fxc_fixD0 as ptr<u8>)[y * fxc_fixStride] as ptr<f32>
+        let mut drawn: i32 = 0
+        for x in 0 to w {
+            let c: f32 = if depth[row + x] != was[x] { 1.0 } else { 0.0 }
+            chg[x] = c
+            drawn = drawn + (if c > 0.5 { 1 } else { 0 })
+        }
+        if drawn == 0 {
+            return
+        }
+        # the columns from the first to the last of them
+        while xa < w and chg[xa] < 0.5 {
+            xa = xa + 1
+        }
+        while xb > xa and chg[xb - 1] < 0.5 {
+            xb = xb - 1
+        }
+    }
+    # the normal of a pixel reads the depth one column to its right
+    let xe: i32 = if xb < w { xb + 1 } else { w }
+    let xn: i32 = if xb < w - 1 { xb } else { w - 1 }
     if !full {
         if doShadow {
-            fxc_shadowRow(y, sc)
+            fxc_shadowRow(y, sc, fix)
         }
         return
     }
@@ -2214,7 +2274,7 @@ function fxc_sceneRow(y: i32, snowOn: bool, sc: ptr<f32>) -> void {
     let top: f32 = 255.0
 
     # depth, the pixels in range, and the position of each in the camera frame
-    for x in 0 to w {
+    for x in xa to xe {
         let d: f32 = depth[row + x]
         let z: f32 = if d > zero { one / d } else { zero }
         let vx: f32 = ((x as f32) + half - cx) * invx
@@ -2232,11 +2292,11 @@ function fxc_sceneRow(y: i32, snowOn: bool, sc: ptr<f32>) -> void {
     # normal from the depth of the right and lower neighbours
     if y + 1 < h {
         let below: i32 = row + w
-        for x in 0 to w {
+        for x in xa to xe {
             let d: f32 = depth[below + x]
             zb[x] = if d > zero { one / d } else { zero }
         }
-        for x in 0 to w - 1 {
+        for x in xa to xn {
             let z: f32 = zr[x]
             let z1: f32 = zr[x + 1]
             let z2: f32 = zb[x]
@@ -2303,7 +2363,7 @@ function fxc_sceneRow(y: i32, snowOn: bool, sc: ptr<f32>) -> void {
         let c1half: f32 = c1n * half
         let occ0n: f32 = OCC0_N as f32
         let occ1n: f32 = OCC1_N as f32
-        for x in 0 to w {
+        for x in xa to xb {
             let z: f32 = zm[x]
             let ex: f32 = exs[x]
             let ey: f32 = eys[x]
@@ -2331,7 +2391,7 @@ function fxc_sceneRow(y: i32, snowOn: bool, sc: ptr<f32>) -> void {
             tile0[x] = if ok0 > zero { i0 } else { -one }
             tile1[x] = if fxc_minf(ok1, if ok0 > zero { far } else { one }) > zero { i1 } else { -one }
         }
-        for x in 0 to w {
+        for x in xa to xb {
             let t0: i32 = tile0[x] as i32
             let t1: i32 = tile1[x] as i32
             let mut casterNear: bool = false
@@ -2356,7 +2416,7 @@ function fxc_sceneRow(y: i32, snowOn: bool, sc: ptr<f32>) -> void {
     }
 
     # the light of the frame on each surface, and the moon
-    for x in 0 to w {
+    for x in xa to xb {
         let nd: f32 = fxc_maxf(zero, nxs[x] * lgx + nys[x] * lgy + nzs[x] * lgz)
         let mk: f32 = nd * ss[x] * moonK
         ndls[x] = nd
@@ -2374,11 +2434,11 @@ function fxc_sceneRow(y: i32, snowOn: bool, sc: ptr<f32>) -> void {
         }
         let mut x0: i32 = fxc_lr[q]
         let mut x1: i32 = fxc_lr[q + 2] + 1
-        if x0 < 0 {
-            x0 = 0
+        if x0 < xa {
+            x0 = xa
         }
-        if x1 > w {
-            x1 = w
+        if x1 > xb {
+            x1 = xb
         }
         if x0 >= x1 {
             continue
@@ -2433,13 +2493,13 @@ function fxc_sceneRow(y: i32, snowOn: bool, sc: ptr<f32>) -> void {
     }
 
     # the colour the renderer wrote, and the fog over it
-    for x in 0 to w {
+    for x in xa to xb {
         let c: u32 = color[row + x]
         rs[x] = (c & 255) as f32
         gs[x] = ((c >> 8) & 255) as f32
         bs[x] = ((c >> 16) & 255) as f32
     }
-    for x in 0 to w {
+    for x in xa to xb {
         let mut fi: i32 = (zm[x] * fogScale) as i32
         if fi > fogN - 1 {
             fi = fogN - 1
@@ -2449,7 +2509,7 @@ function fxc_sceneRow(y: i32, snowOn: bool, sc: ptr<f32>) -> void {
 
     # cast shadows by day: take the sun out of the shadowed pixels
     if doShadow and sunSteady > 0.0 {
-        for x in 0 to w {
+        for x in xa to xb {
             let s: f32 = ss[x]
             if s >= 1.0 or zm[x] <= 0.0 {
                 continue
@@ -2470,7 +2530,7 @@ function fxc_sceneRow(y: i32, snowOn: bool, sc: ptr<f32>) -> void {
 
     # albedo: the colour with the fog taken out, over the light the renderer used for the pixel
     if sunSteady > 0.0 {
-        for x in 0 to w {
+        for x in xa to xb {
             let fog: f32 = fogs[x]
             let sunk: f32 = ndls[x] * ss[x]
             alrs[x] = fxc_maxf(rs[x] - horR * fog, zero) * (one / fxc_maxf(ambR + sunR * sunk, litFloor))
@@ -2479,7 +2539,7 @@ function fxc_sceneRow(y: i32, snowOn: bool, sc: ptr<f32>) -> void {
         }
     } else {
         # by moonlight the sun term is zero and the three divisors are the ambient light alone
-        for x in 0 to w {
+        for x in xa to xb {
             let fog: f32 = fogs[x]
             alrs[x] = fxc_maxf(rs[x] - horR * fog, zero) * nightInvR
             algs[x] = fxc_maxf(gs[x] - horG * fog, zero) * nightInvG
@@ -2498,7 +2558,7 @@ function fxc_sceneRow(y: i32, snowOn: bool, sc: ptr<f32>) -> void {
         let wj0: i32 = wpair[0]
         let wj1: i32 = wpair[1]
         let wty: f32 = fxc_wetRowT(y)
-        for x in 0 to w {
+        for x in xa to xb {
             let z: f32 = zm[x]
             if z <= 0.0 or z >= 220.0 or nys[x] <= 0.9 {
                 continue
@@ -2613,7 +2673,7 @@ function fxc_sceneRow(y: i32, snowOn: bool, sc: ptr<f32>) -> void {
     }
 
     # add the lights: albedo times light, compressed where it is strong, through the fog
-    for x in 0 to w {
+    for x in xa to xb {
         let lr: f32 = lrs[x]
         let lg: f32 = lgs[x]
         let lb: f32 = lbs[x]
@@ -2626,7 +2686,7 @@ function fxc_sceneRow(y: i32, snowOn: bool, sc: ptr<f32>) -> void {
 
     # snow cover on faces that look up
     if snowActive {
-        for x in 0 to w {
+        for x in xa to xb {
             let ny: f32 = nys[x]
             if zm[x] <= 0.0 or ny <= 0.55 {
                 continue
@@ -2648,13 +2708,14 @@ function fxc_sceneRow(y: i32, snowOn: bool, sc: ptr<f32>) -> void {
     }
 
     # back to bytes, for the pixels in range
-    for x in 0 to w {
+    for x in xa to xb {
         let r: f32 = fxc_minf(fxc_maxf(rs[x], zero), top)
         let g: f32 = fxc_minf(fxc_maxf(gs[x], zero), top)
         let b: f32 = fxc_minf(fxc_maxf(bs[x], zero), top)
         let packed: u32 = (r as u32) | ((g as u32) << 8) | ((b as u32) << 16) | 4278190080
         let old: u32 = color[row + x]
-        color[row + x] = if zm[x] > zero { packed } else { old }
+        let mine: f32 = if fix { fxc_minf(zm[x], chg[x]) } else { zm[x] }
+        color[row + x] = if mine > zero { packed } else { old }
     }
 }
 
@@ -2817,6 +2878,60 @@ function fxc_lightRects(w: i32, h: i32) -> void {
             fxc_lightRowCounts[y] = (fxc_lightRowCounts[y] as i32 + 1) as u8
         }
     }
+}
+
+# Switches the scene pass on the GPU on or off. FLOW_DRIVE_SCENE_GPU=off does the same at start.
+export function fx_set_scene_gpu_enabled(on: bool) -> void {
+    fxc_gpuOn = on
+}
+
+# True when the last frame had its scene pass done on the GPU.
+export function fx_scene_gpu_used() -> bool {
+    return fxc_fix
+}
+
+# Call before rr_render with the same switches as fx_scene_prepare. Asks the Metal raster to apply
+# shadows, the moon, lights and snow to its image before the readback. A frame with wet ground or the
+# terrain shadow ring is left to the CPU, which has the depth those need.
+export function fx_scene_gpu_request(wetOn: bool, doShadow: bool, doLights: bool) -> void {
+    fxc_gpuAsked = false
+    if !fxc_gpuOn or fxc_terrainOn {
+        return
+    }
+    let p: ptr<f32> = fxc_gpuP
+    rr_env_fx(p)
+    if wetOn and fxc_doWet and p[32] > 0.05 {
+        return
+    }
+    let shadows: bool = doShadow and fxc_shadowsOn
+    let lights: bool = doLights and fxc_nlt > 0
+    let moonOn: bool = fxc_isMoon and fxc_moonK > 0.0
+    let snowOn: bool = fxc_snow > 0.01
+    if !shadows and !lights and !moonOn and !snowOn {
+        return
+    }
+    p[40] = fxc_lx
+    p[41] = fxc_ly
+    p[42] = fxc_lz
+    for i in 0 to 6 {
+        p[43 + i] = fxc_lb[i]
+    }
+    for c in 0 to 2 {
+        for i in 0 to 5 {
+            p[49 + c * 5 + i] = fxc_cas[c * 8 + 1 + i]
+        }
+    }
+    p[59] = fxc_shadowFar
+    p[60] = if shadows { 1.0 } else { 0.0 }
+    p[61] = if lights { fxc_nlt as f32 } else { 0.0 }
+    p[62] = fxc_nightFactor()
+    p[63] = if moonOn { fxc_moonK } else { 0.0 }
+    p[64] = if fxc_isMoon { 0.0 } else { 1.0 }
+    p[65] = if snowOn { fxc_snow } else { 0.0 }
+    p[66] = fxc_camx as f32
+    p[67] = fxc_camz as f32
+    p[68] = if shadows and !lights and !moonOn and !snowOn { fxc_shadowFar } else { 260.0 }
+    fxc_gpuAsked = rr_metal_scene_request(p, fxc_lt, fxc_sm0, fxc_sm1)
 }
 
 # Reads the renderer state and prepares the tile maps and the haze buffer. Call after rr_render and
@@ -2986,6 +3101,16 @@ export function fx_scene_run() -> void {
     if !fxc_sceneNeeded {
         fxc_msSceneRun = 0.0
         return
+    }
+    # A frame that came back from the GPU with the pass applied needs the CPU only where the CPU drew
+    # afterwards.
+    fxc_fix = fxc_gpuAsked and rr_metal_scene_applied()
+    fxc_gpuAsked = false
+    if fxc_fix {
+        fxc_fixD0 = rr_metal_depth0(&fxc_fixStride)
+        if fxc_fixD0 == null {
+            fxc_fix = false
+        }
     }
     fx_counter_reset(4)
     fx_counter_reset(20)

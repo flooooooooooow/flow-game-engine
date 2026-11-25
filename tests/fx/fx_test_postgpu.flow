@@ -1,0 +1,206 @@
+# The end of the frame on the GPU against the CPU path: bloom chain, composite, flare ghosts, antialias,
+# sharpen and scale. Each case builds one image, finishes it both ways and compares the resolved bytes.
+# Without the Metal library there is nothing to compare and the test passes with a note.
+import world.terrain { wtHeight }
+import world.scene { wscInit, wscSetDetail, wscBegin }
+import world.weather { wwSet }
+import render.raster { rr_set_size, rr_set_post, rr_render, rr_resolve, rr_color_ptr, rr_out_ptr, rr_metal_post_available }
+import fx.fxcore { FxConfig, fx_init, fx_config_new, fx_camera_set, fx_scene_prepare, fx_light_clear, fx_terrain_enable, fx_light_from_hours, fx_sun_dir }
+import fx.fxpost { fx_post_init, fx_post_run, fx_post_set_exposure, fx_post_set_frame, fx_post_gpu_frame, fx_post_gpu_used, fx_post_sun_visibility }
+
+extern {
+    function malloc(n: i64) -> ptr<void>
+    function memcpy(dst: ptr<void>, src: ptr<void>, n: i64) -> ptr<void>
+}
+
+let mut g_w: i32 = 640
+let mut g_h: i32 = 400
+let mut g_keep: ptr<u32> = null
+let mut g_ref: ptr<u8> = null
+
+function plain() -> ptr<FxConfig> {
+    let c: ptr<FxConfig> = fx_config_new()
+    c.auto_exposure = 0
+    c.bloom = 0
+    c.vignette = 0
+    c.motion_blur = 0
+    c.flare = 0
+    c.dirt_lens = 0
+    c.grain = 0
+    c.tone_map = 0
+    c.grade = 0
+    c.exposure_bias = 0.0
+    return c
+}
+
+# A picture with flat areas, hard edges, gradients, noise and a few very bright blocks.
+function pattern() -> void {
+    let col: ptr<u32> = rr_color_ptr()
+    let mut seed: u32 = 12345
+    for y in 0 to g_h {
+        for x in 0 to g_w {
+            seed = seed * 1664525 + 1013904223
+            let n: u32 = (seed >> 24) & 31
+            let mut r: u32 = ((x * 255) / g_w) as u32
+            let mut g: u32 = ((y * 255) / g_h) as u32
+            let mut b: u32 = if ((x / 16) + (y / 16)) % 2 == 0 { 200 } else { 40 }
+            if x > g_w / 2 {
+                r = (r + n) & 255
+                g = (g / 2 + n) & 255
+            }
+            if (x % 160) > 140 and (y % 120) > 100 {
+                r = 255
+                g = 250
+                b = 235
+            }
+            col[y * g_w + x] = r | (g << 8) | (b << 16) | 4278190080
+        }
+    }
+}
+
+# Finishes the kept image on the CPU and on the GPU. Returns the count of output bytes that differ by more
+# than one level, or -1 when the GPU did not take the frame.
+function compare(name: string, c: ptr<FxConfig>, speed: f64, fxaa: i32, ow: i32, oh: i32) -> i32 {
+    let px: i64 = (g_w as i64) * (g_h as i64) * 4
+    let bytes: i64 = (ow as i64) * (oh as i64) * 3
+    rr_set_post(fxaa, 0.12)
+    memcpy(rr_color_ptr() as ptr<void>, g_keep as ptr<void>, px)
+    fx_post_set_exposure(1.15)
+    fx_post_set_frame(7)
+    fx_post_gpu_frame(false)
+    fx_post_run(c, 0.033, speed)
+    rr_resolve(ow, oh)
+    memcpy(g_ref as ptr<void>, rr_out_ptr() as ptr<void>, bytes)
+    memcpy(rr_color_ptr() as ptr<void>, g_keep as ptr<void>, px)
+    fx_post_set_exposure(1.15)
+    fx_post_set_frame(7)
+    fx_post_gpu_frame(true)
+    fx_post_run(c, 0.033, speed)
+    fx_post_gpu_frame(false)
+    let used: bool = fx_post_gpu_used()
+    rr_resolve(ow, oh)
+    let out: ptr<u8> = rr_out_ptr()
+    if !used {
+        return -1
+    }
+    let mut one: i32 = 0
+    let mut more: i32 = 0
+    let mut worst: i32 = 0
+    for i in 0 to bytes as i32 {
+        let mut d: i32 = (out[i] as i32) - (g_ref[i] as i32)
+        if d < 0 {
+            d = -d
+        }
+        if d == 1 {
+            one = one + 1
+        }
+        if d > 1 {
+            more = more + 1
+        }
+        if d > worst {
+            worst = d
+        }
+    }
+    println(name)
+    println("  bytes off by one, by more, worst:")
+    println(one)
+    println(more)
+    println(worst)
+    return more
+}
+
+function keep() -> void {
+    memcpy(g_keep as ptr<void>, rr_color_ptr() as ptr<void>, (g_w as i64) * (g_h as i64) * 4)
+}
+
+function main() -> i32 {
+    if !wscInit() or !fx_init(5120, 2880) or !fx_post_init(5120, 2880) {
+        println("FAIL init")
+        return 1
+    }
+    if !rr_metal_post_available() {
+        println("no Metal post pass here, nothing to compare")
+        println("PASS fx_test_postgpu")
+        return 0
+    }
+    fx_terrain_enable(false)
+    wwSet(0, true)
+    rr_set_size(g_w, g_h)
+    g_keep = malloc((g_w as i64) * (g_h as i64) * 4) as ptr<u32>
+    g_ref = malloc((g_w as i64) * (g_h as i64) * 3 * 4) as ptr<u8>
+    fx_scene_prepare(false, 0.0, false, false)
+    let mut fails: i32 = 0
+    # A byte may differ by one level where a float rounds the other way. More than that is a different image.
+    let allow: i32 = (g_w * g_h * 3) / 20000
+    pattern()
+    keep()
+
+    let c1: ptr<FxConfig> = plain()
+    c1.bloom = 1
+    c1.bloom_strength = 0.55
+    c1.tone_map = 1
+    c1.vignette = 1
+    c1.grade = 1
+    c1.grain = 1
+    let r1: i32 = compare("bloom, tone curve, vignette, warm grade, grain", c1, 0.0, 0, g_w, g_h)
+
+    let c2: ptr<FxConfig> = plain()
+    c2.motion_blur = 1
+    c2.tone_map = 1
+    c2.grade = 2
+    let r2: i32 = compare("motion blur, tone curve, cool grade, antialias", c2, 60.0, 1, g_w, g_h)
+
+    let c3: ptr<FxConfig> = plain()
+    c3.tone_map = 1
+    c3.vignette = 1
+    let r3: i32 = compare("tone table, vignette, antialias, scaled to twice the size", c3, 0.0, 1, g_w * 2, g_h * 2)
+
+    let c4: ptr<FxConfig> = plain()
+    c4.bloom = 1
+    c4.bloom_strength = 0.55
+    c4.motion_blur = 1
+    c4.vignette = 1
+    let r4: i32 = compare("bloom, motion blur, vignette, scaled by 1.5", c4, 40.0, 0, (g_w * 3) / 2, (g_h * 3) / 2)
+
+    # The sun in view: glow in the bloom, lens dirt and the flare ghosts.
+    let cy: f64 = wtHeight(0.0, 0.0) + 1.4
+    fx_light_from_hours(15.0)
+    let sx: f64 = fx_sun_dir(0)
+    let sy: f64 = fx_sun_dir(1)
+    let sz: f64 = fx_sun_dir(2)
+    wscSetDetail(2.4, 6000.0, 130.0, 1000.0)
+    rr_set_post(0, 0.0)
+    wscBegin(0.0, cy, 0.0, sx, 0.45 * sy, sz, 62.0, 15.0, 300, 80)
+    rr_render()
+    fx_camera_set(0.0, cy, 0.0, sx, 0.45 * sy, sz)
+    fx_light_clear()
+    fx_scene_prepare(false, 0.0, false, false)
+    keep()
+    let c5: ptr<FxConfig> = plain()
+    c5.flare = 1
+    c5.dirt_lens = 1
+    c5.tone_map = 1
+    let r5: i32 = compare("sun in view: glow, lens dirt, ghosts, tone curve, antialias", c5, 0.0, 1, g_w, g_h)
+    println("sun visibility:")
+    println(fx_post_sun_visibility())
+    if fx_post_sun_visibility() < 0.3 {
+        println("FAIL the sun case did not have the sun in view")
+        fails = fails + 1
+    }
+
+    let rs: array<i32, 5> = [r1, r2, r3, r4, r5]
+    for i in 0 to 5 {
+        if rs[i] < 0 {
+            println("FAIL the GPU did not take the frame")
+            fails = fails + 1
+        } elif rs[i] > allow * (if i == 2 { 4 } else { 1 }) {
+            println("FAIL the GPU image differs from the CPU image")
+            fails = fails + 1
+        }
+    }
+    if fails == 0 {
+        println("PASS fx_test_postgpu")
+        return 0
+    }
+    return 1
+}

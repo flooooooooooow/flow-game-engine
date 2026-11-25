@@ -483,6 +483,74 @@ single precision light arithmetic. The wet state sits at 3 ms on 12 threads beca
 reflection march and the wet tile map (`wrNearest` and five terrain samples per tile), which this
 work did not restructure.
 
+### The scene pass on the GPU
+
+With the Metal backend the scene pass runs as a compute kernel inside the command buffer of the raster
+pass, on the colour and depth textures, before the image is read back. The kernel is
+`libraries/game-engine/native/metal/scene.metal`. It follows `fxc_sceneRow` term for term: normals from
+depth, the two shadow maps with four taps, the moon, point and spot lights, snow cover. The shadow maps
+are page aligned, so Metal reads them in place and nothing is copied.
+
+`fx_frame_end` asks for it with `fx_scene_gpu_request` before `rr_render`. Three cases stay on the CPU:
+
+- Wet ground. The wet tile map is built from the depth buffer, which the CPU has only after the readback.
+- The terrain shadow ring.
+- Pixels the CPU draws after the raster: water and the car. `fx_scene_run` finds them by comparing the
+  depth buffer with the depth that came back from the GPU, and runs the CPU pass on those columns alone.
+
+Blended overlays (skid marks, lamp quads) are drawn after the GPU pass and blend over the lit image.
+Before, the pass ran over them.
+
+`FLOW_DRIVE_SCENE_GPU=off` or `fx_set_scene_gpu_enabled(false)` selects the CPU pass. `fx_scene_gpu_used`
+reports what the last frame did.
+
+Checked with `tests/fx/fx_bench_scene.flow` at 1210 x 694 by dumping both images (`FLOW_BENCH_SCENE_GPU=0`
+for the CPU, `FLOW_BENCH_BLOCK=1` for a block drawn on the CPU after the raster, as the car is):
+
+| State | Pixels that differ from the CPU pass | By more than 2 levels | Largest |
+|---|---|---|---|
+| day, car shadows | 0.02 percent | 11 | 7 |
+| night clear, lights and moon | 0.87 percent | 93 | 9 |
+| night rain, wet off | 0.13 percent | 117 | 9 |
+| night fog | 0.58 percent | 122 | 9 |
+| day snow | 0.02 percent | 0 | 1 |
+
+Inside the CPU-drawn block the two images are identical. The differences above 2 levels sit on the
+one pixel outline of the block and on depth edges, where the GPU reads the neighbours the raster
+drew. The rest is single precision rounding.
+
+CPU time of the scene pass with the block in the picture, one thread, fastest frame: day 2.5 ms on the
+CPU pass and 0.8 ms after a GPU pass, night with head lamps 9.4 ms and 0.9 ms. At 3024 x 1732 on 12
+threads the night figure was 17.9 ms and 1.1 ms on a loaded machine, with about 1.5 ms more in the
+raster stage for the kernel.
+
+### The post pass on the GPU
+
+With the Metal backend the end of the frame is one GPU step: the bloom chain, the post composite with the
+flare ghosts, the antialias and sharpen of the resolve, and the scale to the window. The kernels are in
+`libraries/game-engine/native/metal/post.metal` and follow `fxo_downWorker`, `fxo_glow`, the blurs,
+`fxo_mergeWorker`, `fxo_compositeWorker`, `fxo_ghosts` and `rr_fxaa_rows` term for term, quantising to bytes where the CPU code does. The colour buffer is page
+aligned and the GPU reads it in place.
+
+`fx_frame_end` marks its `fx_post_run` with `fx_post_gpu_frame`, and the composite is then handed to
+`rr_resolve` with `rr_metal_post_request`. A caller that runs `fx_post_run` itself and reads the colour
+buffer, as the tests do, gets the CPU composite. After a GPU frame the colour buffer holds the image from
+before the post pass, and the finished image is `rr_out_ptr`, which waits for the GPU.
+
+The exposure measurement stays on the CPU. It reads a sparse sample of the image.
+
+`FLOW_DRIVE_POST_GPU=off` or `fx_post_set_gpu_enabled(false)` selects the CPU composite.
+`fx_post_gpu_used` reports what the last frame did.
+
+`tests/fx/fx_test_postgpu.flow` finishes one image both ways and compares the resolved bytes in five
+cases that between them use bloom, the sun glow, lens dirt, ghosts, motion blur, both grades, grain, both
+tone paths, the vignette, antialias and two scale factors. A byte may differ by one level. In the last run
+4 to 32 bytes did, of 768,000 or more, and none by more than one. The seven bench states agree the same way,
+except one pixel of the night state that is 4 levels off.
+
+At 3024 x 1732 with antialias on, the CPU path spent 1.6 ms on the bloom chain, 3.9 ms on the composite
+and 1.7 ms on the resolve. On the GPU those three are a 0.7 ms wait.
+
 ## Commands
 
 ```

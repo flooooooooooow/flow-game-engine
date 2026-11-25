@@ -166,3 +166,93 @@ reduced internal image. A two-second CPU sample shows time in the car shading
 pass and synchronous Metal raster wait. Frames with detail disabled skip the
 material-class readback. The app prints one `DRIVE PERF` line every 120 frames
 to show its active tier and stage costs.
+
+## Scene pass
+
+The raster command buffer can also run the scene pass of `fx.fxcore` (shadows, the moon, lights, snow) on
+its colour and depth textures before the readback. `rr_metal_scene_request` asks for it for the next frame,
+`rr_metal_scene_applied` says whether it ran, and `rr_metal_depth0` gives the depth as it was read back, so
+the caller can find the pixels it drew over afterwards. The kernel is `native/metal/scene.metal`, and
+`tools/build_metal.sh` turns it into a C string for `raster.m`. See the section on the GPU in
+`docs/realism-fx.md` for what stays on the CPU and how the two paths were compared.
+
+## Post pass and resolve
+
+`rr_metal_post_request` hands the post composite of `fx.fxpost` to the coming `rr_resolve`, which then runs
+bloom chain, composite, flare ghosts, antialias, sharpen and scale as one command buffer (`native/metal/post.metal` and
+the scale kernel). The colour buffer is read in place. `rr_out_ptr` and `rr_render` wait for that command
+buffer, so the HUD draws on a finished image and the next frame does not write a buffer the GPU still reads.
+
+## Sky
+
+The sky is painted on the GPU before the readback, into every pixel no triangle covered
+(`native/metal/sky.metal`). `skyGrid` evaluates the smooth part of the sky at the points of the grid and
+`skyPaint` fills each sky pixel from the four points around it, or evaluates it whole near the sun and the
+moon, with the stars at every pixel at night. Both follow `rr_sky_eval`, `rr_sky_pixel` and `rr_sky_rows`
+term for term. The CPU sky pass is skipped on such a frame.
+
+`FLOW_DRIVE_SKY_GPU=off` or `rr_set_sky_gpu_enabled(false)` selects the CPU sky. `rr_sky_gpu_used` reports
+what the last frame did. The sky debug colour always uses the CPU.
+
+`tests/fx/fx_test_skygpu.flow` draws the same frame both ways in four states (clear day, overcast day,
+clear night, dusk) and compares the sky pixels. In the last run 14 to 31 of 250,000 differed, each by one
+level.
+
+At 3024 x 1732 the raster stage with its sky went from 4.7 to 3.4 ms by day and from 6.8 to 3.4 ms on a
+clear night.
+
+## Shade triangles and the overlay
+
+After the sky, a second render pass draws over the world image with the depth of the world.
+
+The shade triangles of `rr_band_shade` come first (`native/metal/shade.metal`): car shadows, skid marks and
+lamp quads. The fragment reads the colour behind it and the stored 1/z, so the depth test and the multiply
+or add are the ones of the CPU loop.
+
+The overlay comes next. It is a shader the caller supplies with `rr_metal_overlay_shader`, and one frame of
+it is asked for with `rr_metal_overlay_request`. The source defines three functions:
+
+- `overlayVertex` gets the running vertex number and up to four buffers.
+- `overlayOpaque` writes colour and 1/z with the depth test and write of the world.
+- `overlayBlend` reads the colour behind it as `[[color(0)]]`, with the depth test and no depth write.
+
+The car pass of the UI library is the one overlay today (`libraries/ui/native/metal/car.metal`).
+`tools/build_metal.sh` copies it to `build/metal/car.metal`, where `carvis.cv_render` reads it.
+
+The order on the GPU is world, ground detail, sky, shade triangles, overlay, scene pass. It is the order of
+the CPU frame. The overlay stays on the CPU when the sky or the shade triangles do, because its glass must
+blend over the sky and must not be darkened by the shadow under the car. The `rr_set_overlay` callback asks
+`rr_overlay_gpu_used` and returns when the GPU drew the frame.
+
+`FLOW_DRIVE_SHADE_GPU=off` and `FLOW_DRIVE_CAR_GPU=off` select the CPU paths.
+
+Before this the scene pass ran on the GPU ahead of a car drawn on the CPU, and the pixels behind the car
+glass kept the lighting of the surface behind the glass alone. With the car on the GPU the scene pass sees
+the glass again, as it does on the all CPU path.
+
+`tests/carvis/carvis_test_gpu.flow` renders eight views of two cars both ways. Between 3 and 242 of 22,000 to
+320,000 car pixels differ by more than 3 levels, and the mean difference is under 0.04 levels. The flakes of
+the paint are placed by a hash of the surface position, so a few flake pixels land differently. The same
+test compares the shade triangles: 9 and 17 bytes of over 110,000 differ by more than one level.
+
+The car pass with its transform, measured as a frame with the car less a frame without:
+
+| Size | CPU | GPU |
+|---|---|---|
+| 1210 x 694 | 1.6 to 1.8 ms | 0.6 ms |
+| 1440 x 900 | 2.9 to 3.2 ms | 0.7 to 1.3 ms |
+| 3024 x 1732 | 6.7 to 7.1 ms | 0.8 to 1.1 ms |
+
+## Readback
+
+The colour and depth buffers of the renderer are page aligned, and the backend blits both textures into
+them as shared buffers (`drive_metal_readback_buffers`). Nothing is copied row by row on the CPU. At
+3024 x 1732 that copy was 1.3 ms. On a frame whose scene pass ran on the GPU the depth is also kept in the
+readback buffer, because the CPU scene pass compares its depth with the depth as it came back.
+
+The CPU still waits for the GPU once per frame, for as long as the raster and its kernels take: about 0.9 ms
+at 1210 x 694 and 1.7 to 3.3 ms at 3024 x 1732. `tests/fx/fx_bench_scene.flow` prints the stages of the call.
+
+The wait can go only when nothing on the CPU reads or writes the image before the resolve. These still do:
+the water triangles, the wet ground and its reflections, the terrain shadow ring, particles and
+precipitation, the cockpit, mirrors and wipers, the exposure measurement and the sun visibility test.

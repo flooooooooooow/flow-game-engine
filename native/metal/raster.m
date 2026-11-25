@@ -39,6 +39,48 @@ static id<MTLBuffer> presentRgb[3], presentOverlay[3];
 static uint64_t presentOverlayVersion[3] = { UINT64_MAX, UINT64_MAX, UINT64_MAX };
 static int32_t presentOverlayBox[3][4];
 static int presentWidth, presentHeight, presentAt;
+// The scene pass kernel (scene.metal, turned into a C string by tools/build_metal.sh).
+#include "scene_shader.h"
+static id<MTLComputePipelineState> scenePipeline;
+static id<MTLTexture> sceneTex;
+static id<MTLBuffer> sceneParams, sceneLights, sceneMap0, sceneMap1;
+static const float *sceneMap0Source, *sceneMap1Source;
+static const float *sceneReqParams, *sceneReqLights, *sceneReqMap0, *sceneReqMap1;
+static int sceneApplied;
+// The shade triangles (shade.metal) and the overlay: a second render pass over the world image, after the sky
+// and before the scene pass. The overlay is a shader the caller supplies (the car pass of the UI library).
+#include "shade_shader.h"
+static id<MTLRenderPipelineState> shadePipeline, overlayOpaquePipeline, overlayBlendPipeline;
+static id<MTLDepthStencilState> depthOffState, depthReadState;
+static id<MTLBuffer> shadeRecords, overlayBuffers[4], overlayParams;
+static const float *shadeReqSrc; static const int32_t *shadeReqCounts; static int shadeReqThreads, shadeReqCap;
+static const void *overlayReqData[4]; static size_t overlayReqBytes[4];
+static const float *overlayReqParams; static int overlayReqParamCount, overlayReqOpaque, overlayReqBlend;
+static int shadeApplied, overlayApplied, overlayRequested;
+// The sky (sky.metal), painted before the readback into the pixels no triangle covered.
+#include "sky_shader.h"
+static id<MTLComputePipelineState> skyGridPipeline, skyPaintPipeline;
+static id<MTLTexture> skyTex;
+static id<MTLBuffer> skyParams, skySunLut, skyMoonLut, skyCloud, skyGridBuf;
+static const float *skyReqParams, *skyReqSunLut, *skyReqMoonLut, *skyReqCloud;
+static int skyApplied;
+#define SKY_PARAMS 128
+// The post pass and the antialias of the resolve (post.metal), run with the scale.
+#include "post_shader.h"
+static id<MTLComputePipelineState> postCompositePipeline, postAntialiasPipeline;
+static id<MTLComputePipelineState> bloomDownPipeline, bloomBlurPipeline, bloomDown2Pipeline, bloomMergePipeline;
+static id<MTLBuffer> bloomB0, bloomB1, bloomC0, bloomC1;
+static id<MTLTexture> postTex, postAaTex;
+static int postTexW, postTexH;
+static id<MTLBuffer> postParams, postBloom, postTone8, postToneLut, postDirt, postSource;
+static const uint32_t *postSourcePtr;
+static size_t postSourceBytes;
+static const float *postReqParams, *postReqBloom, *postReqTone8, *postReqToneLut, *postReqDirt;
+static int postReqBloomFloats;
+#define POST_PARAMS 32
+#define SCENE_PARAMS 96
+#define SCENE_MAP0 (768u * 768u * 4u)
+#define SCENE_MAP1 (1024u * 1024u * 4u)
 static const char *shader =
 "#include <metal_stdlib>\nusing namespace metal;\n"
 "struct U { float w,h,fogscale,detail; float4 horizon; };\n"
@@ -87,6 +129,73 @@ static const char *presentShader =
 "vertex V presentVertex(uint id [[vertex_id]]) { float2 p[3]={float2(-1,-1),float2(3,-1),float2(-1,3)}; V o; o.position=float4(p[id],0,1); return o; }\n"
 "fragment float4 presentFragment(V in [[stage_in]], device const uchar *rgb [[buffer(0)]], device const uchar *overlay [[buffer(1)]], constant P &p [[buffer(2)]]) { uint x=min(uint(in.position.x),p.w-1), y=min(uint(in.position.y),p.h-1), i=y*p.w+x; float3 c=float3(rgb[i*3],rgb[i*3+1],rgb[i*3+2])/255.0f; if(p.hasOverlay!=0) { uint q=i*4; float a=float(overlay[q+3])/255.0f; c=float3(overlay[q],overlay[q+1],overlay[q+2])/255.0f+c*(1.0f-a); } return float4(c,1.0f); }\n";
 static BOOL init(void);
+// Asks the next drive_metal_raster call to run the scene pass on its image before the readback.
+// params holds SCENE_PARAMS floats, lights 48 x 16 floats, map0 and map1 the two shadow maps
+// (768 x 768 and 1024 x 1024 floats). The request lasts for one raster call.
+void drive_metal_scene_request(const float *params, const float *lights, const float *map0, const float *map1) {
+    sceneReqParams = params; sceneReqLights = lights; sceneReqMap0 = map0; sceneReqMap1 = map1;
+}
+// Asks the next drive_metal_raster call to draw the shade triangles (the records of rr_ovs, per thread).
+void drive_metal_shade_request(const float *src, const int32_t *counts, int32_t threads, int32_t cap) {
+    shadeReqSrc = src; shadeReqCounts = counts; shadeReqThreads = threads; shadeReqCap = cap;
+}
+// 1 when the last drive_metal_raster call drew the shade triangles.
+int32_t drive_metal_shade_applied(void) { return shadeApplied; }
+
+// Compiles the overlay shader. The source defines overlayVertex, overlayOpaque (writes colour and 1/z, with
+// the depth test and write of the world) and overlayBlend (reads the colour behind it as [[color(0)]], depth
+// test without write). Returns 1 when the overlay can be drawn.
+int32_t drive_metal_overlay_shader(const char *source) {
+ @autoreleasepool {
+    overlayOpaquePipeline=nil; overlayBlendPipeline=nil;
+    if(!source||!init()) return 0;
+    NSError *err=nil;
+    id<MTLLibrary> lib=[dev newLibraryWithSource:[NSString stringWithUTF8String:source] options:nil error:&err];
+    if(!lib) { fprintf(stderr,"drive Metal overlay shader: %s\n",err.localizedDescription.UTF8String); return 0; }
+    MTLRenderPipelineDescriptor *p=[MTLRenderPipelineDescriptor new];
+    p.vertexFunction=[lib newFunctionWithName:@"overlayVertex"]; p.fragmentFunction=[lib newFunctionWithName:@"overlayOpaque"];
+    p.colorAttachments[0].pixelFormat=MTLPixelFormatRGBA8Unorm; p.colorAttachments[1].pixelFormat=MTLPixelFormatR32Float;
+    p.depthAttachmentPixelFormat=MTLPixelFormatDepth32Float;
+    if(p.vertexFunction&&p.fragmentFunction) overlayOpaquePipeline=[dev newRenderPipelineStateWithDescriptor:p error:&err];
+    p.fragmentFunction=[lib newFunctionWithName:@"overlayBlend"]; p.colorAttachments[1].writeMask=MTLColorWriteMaskNone;
+    if(p.vertexFunction&&p.fragmentFunction) overlayBlendPipeline=[dev newRenderPipelineStateWithDescriptor:p error:&err];
+    if(!overlayOpaquePipeline||!overlayBlendPipeline) { fprintf(stderr,"drive Metal overlay pipeline: %s\n",err.localizedDescription.UTF8String); overlayOpaquePipeline=nil; overlayBlendPipeline=nil; return 0; }
+    return 1;
+ }
+}
+// Asks the next drive_metal_raster call to draw the overlay: up to four buffers bound at 0 to 3 of both
+// stages, paramCount floats bound at 8, then opaqueVerts vertices with overlayOpaque and blendVerts more with
+// overlayBlend. The vertex function gets the running vertex number. The data must stay as it is until that call.
+void drive_metal_overlay_request(const void *b0, int32_t n0, const void *b1, int32_t n1, const void *b2, int32_t n2, const void *b3, int32_t n3,
+                                 const float *params, int32_t paramCount, int32_t opaqueVerts, int32_t blendVerts) {
+    overlayReqData[0]=b0; overlayReqData[1]=b1; overlayReqData[2]=b2; overlayReqData[3]=b3;
+    overlayReqBytes[0]=(size_t)n0; overlayReqBytes[1]=(size_t)n1; overlayReqBytes[2]=(size_t)n2; overlayReqBytes[3]=(size_t)n3;
+    overlayReqParams=params; overlayReqParamCount=paramCount; overlayReqOpaque=opaqueVerts; overlayReqBlend=blendVerts; overlayRequested=1;
+}
+// 1 when the last drive_metal_raster call drew the overlay it was asked for.
+int32_t drive_metal_overlay_applied(void) { return overlayApplied; }
+
+// Asks the next drive_metal_raster call to paint the sky before the readback. params is SKY_PARAMS floats
+// (sky.metal lists them). The tables are 40 x 40 x 3, 40 x 40 x 3 and 256 x 256 floats, and any may be NULL.
+void drive_metal_sky_request(const float *params, const float *sunLut, const float *moonLut, const float *cloud) {
+    skyReqParams = params; skyReqSunLut = sunLut; skyReqMoonLut = moonLut; skyReqCloud = cloud;
+}
+// 1 when the last drive_metal_raster call painted the sky.
+int32_t drive_metal_sky_applied(void) { return skyApplied; }
+// 1 when the last drive_metal_raster call ran the scene pass.
+int32_t drive_metal_scene_applied(void) { return sceneApplied; }
+// A shadow map as a Metal buffer. Memory that is page aligned is shared with the GPU in place.
+// Anything else is copied each frame.
+static id<MTLBuffer> scene_map(id<MTLBuffer> have, const float **source, const float *map, size_t bytes) {
+    if (have && *source == map && have.contents == (void *)map) return have;
+    if (((uintptr_t)map & 16383u) == 0 && (bytes & 16383u) == 0) {
+        id<MTLBuffer> shared = [dev newBufferWithBytesNoCopy:(void *)map length:bytes options:MTLResourceStorageModeShared deallocator:nil];
+        if (shared) { *source = map; return shared; }
+    }
+    if (!have || have.length < bytes || have.contents == (void *)*source) have = [dev newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+    if (have) { memcpy(have.contents, map, bytes); *source = NULL; }
+    return have;
+}
 int32_t drive_metal_is_scale_output(const uint8_t *rgb, int32_t w, int32_t h);
 static BOOL ensure_present_pipeline(void);
 
@@ -213,6 +322,39 @@ static BOOL init(void) {
     id<MTLLibrary> detailLib=[dev newLibraryWithSource:materialSource options:nil error:&err];
     if(detailLib) detailPipeline=[dev newComputePipelineStateWithFunction:[detailLib newFunctionWithName:@"materials"] error:&err];
     if(!detailPipeline) fprintf(stderr,"drive Metal material detail unavailable, using CPU detail: %s\n",err.localizedDescription.UTF8String);
+    id<MTLLibrary> shadeLib=[dev newLibraryWithSource:[NSString stringWithUTF8String:shadeShader] options:nil error:&err];
+    if(shadeLib) {
+        MTLRenderPipelineDescriptor *sp=[MTLRenderPipelineDescriptor new];
+        sp.vertexFunction=[shadeLib newFunctionWithName:@"shadeVertex"]; sp.fragmentFunction=[shadeLib newFunctionWithName:@"shadeFragment"];
+        sp.colorAttachments[0].pixelFormat=MTLPixelFormatRGBA8Unorm;
+        sp.colorAttachments[1].pixelFormat=MTLPixelFormatR32Float; sp.colorAttachments[1].writeMask=MTLColorWriteMaskNone;
+        sp.depthAttachmentPixelFormat=MTLPixelFormatDepth32Float;
+        shadePipeline=[dev newRenderPipelineStateWithDescriptor:sp error:&err];
+    }
+    if(!shadePipeline) fprintf(stderr,"drive Metal shade pass unavailable, using CPU shade triangles: %s\n",err.localizedDescription.UTF8String);
+    MTLDepthStencilDescriptor *off=[MTLDepthStencilDescriptor new]; off.depthCompareFunction=MTLCompareFunctionAlways; off.depthWriteEnabled=NO;
+    depthOffState=[dev newDepthStencilStateWithDescriptor:off];
+    MTLDepthStencilDescriptor *ro=[MTLDepthStencilDescriptor new]; ro.depthCompareFunction=MTLCompareFunctionGreater; ro.depthWriteEnabled=NO;
+    depthReadState=[dev newDepthStencilStateWithDescriptor:ro];
+    id<MTLLibrary> skyLib=[dev newLibraryWithSource:[NSString stringWithUTF8String:skyShader] options:nil error:&err];
+    if(skyLib) {
+        skyGridPipeline=[dev newComputePipelineStateWithFunction:[skyLib newFunctionWithName:@"skyGrid"] error:&err];
+        skyPaintPipeline=[dev newComputePipelineStateWithFunction:[skyLib newFunctionWithName:@"skyPaint"] error:&err];
+    }
+    if(!skyGridPipeline||!skyPaintPipeline) fprintf(stderr,"drive Metal sky unavailable, using CPU sky: %s\n",err.localizedDescription.UTF8String);
+    id<MTLLibrary> postLib=[dev newLibraryWithSource:[NSString stringWithUTF8String:postShader] options:nil error:&err];
+    if(postLib) {
+        postCompositePipeline=[dev newComputePipelineStateWithFunction:[postLib newFunctionWithName:@"postComposite"] error:&err];
+        postAntialiasPipeline=[dev newComputePipelineStateWithFunction:[postLib newFunctionWithName:@"postAntialias"] error:&err];
+        bloomDownPipeline=[dev newComputePipelineStateWithFunction:[postLib newFunctionWithName:@"bloomDown"] error:&err];
+        bloomBlurPipeline=[dev newComputePipelineStateWithFunction:[postLib newFunctionWithName:@"bloomBlur"] error:&err];
+        bloomDown2Pipeline=[dev newComputePipelineStateWithFunction:[postLib newFunctionWithName:@"bloomDown2"] error:&err];
+        bloomMergePipeline=[dev newComputePipelineStateWithFunction:[postLib newFunctionWithName:@"bloomMerge"] error:&err];
+    }
+    if(!postCompositePipeline||!postAntialiasPipeline) fprintf(stderr,"drive Metal post pass unavailable, using CPU post: %s\n",err.localizedDescription.UTF8String);
+    id<MTLLibrary> sceneLib=[dev newLibraryWithSource:[NSString stringWithUTF8String:sceneShader] options:nil error:&err];
+    if(sceneLib) scenePipeline=[dev newComputePipelineStateWithFunction:[sceneLib newFunctionWithName:@"scene"] error:&err];
+    if(!scenePipeline) fprintf(stderr,"drive Metal scene pass unavailable, using CPU scene pass: %s\n",err.localizedDescription.UTF8String);
     MTLDepthStencilDescriptor *d=[MTLDepthStencilDescriptor new]; d.depthCompareFunction=MTLCompareFunctionGreater; d.depthWriteEnabled=YES;
     depthState=[dev newDepthStencilStateWithDescriptor:d];
     fogBuffer=[dev newBufferWithLength:8192*3*4 options:MTLResourceStorageModeShared];
@@ -269,6 +411,128 @@ uint8_t *drive_metal_scale(const uint32_t *src,int sw,int sh,int dw,int dh) {
     return scaleOutput.contents;
  }
 }
+// 1 when the post pass can run on the GPU.
+int32_t drive_metal_post_available(void) { return init() && postCompositePipeline && postAntialiasPipeline && scalePipeline && bloomDownPipeline && bloomBlurPipeline && bloomDown2Pipeline && bloomMergePipeline; }
+
+static id<MTLBuffer> bloom_level(id<MTLBuffer> have, size_t cells) {
+    size_t bytes=cells*3*sizeof(float); if(bytes==0) bytes=16;
+    if(!have||have.length<bytes) have=[dev newBufferWithLength:bytes options:MTLResourceStorageModePrivate];
+    return have;
+}
+static void bloom_blur(id<MTLComputeCommandEncoder> e, id<MTLBuffer> in, id<MTLBuffer> out, int w, int h, int r, int vertical) {
+    struct { uint32_t w,h; int32_t r; uint32_t vertical; } p={(uint32_t)w,(uint32_t)h,r,(uint32_t)vertical};
+    [e setComputePipelineState:bloomBlurPipeline]; [e setBuffer:in offset:0 atIndex:0]; [e setBuffer:out offset:0 atIndex:1]; [e setBytes:&p length:sizeof(p) atIndex:2];
+    [e dispatchThreadgroups:MTLSizeMake((w+15)/16,(h+15)/16,1) threadsPerThreadgroup:MTLSizeMake(16,16,1)];
+}
+
+// Hands the next drive_metal_post_resolve call the post pass of the frame: POST_PARAMS floats (post.metal
+// lists them), the bloom grid (bloomFloats floats), the two tone tables (256 and 1024 floats) and the lens
+// dirt (64 x 64 floats). The data must stay as it is until that call returns.
+void drive_metal_post_request(const float *params, const float *bloom, int32_t bloomFloats, const float *tone8, const float *toneLut, const float *dirt) {
+    postReqParams=params; postReqBloom=bloom; postReqBloomFloats=bloomFloats; postReqTone8=tone8; postReqToneLut=toneLut; postReqDirt=dirt;
+}
+
+static id<MTLBuffer> post_fill(id<MTLBuffer> have, const void *data, size_t bytes) {
+    if(bytes==0) bytes=16;
+    if(!have||have.length<bytes) have=[dev newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+    if(have&&data) memcpy(have.contents,data,bytes);
+    return have;
+}
+
+// The whole end of a frame on the GPU: post composite and flare ghosts, antialias and sharpen (when fxaa
+// is not 0), then the scale to dw x dh RGB8. src is the sw x sh image. It is read in place when it is page
+// aligned and srcBytes is a whole number of pages, and copied otherwise. Returns the output image, or NULL
+// when there is no request or the pass cannot run, and the caller then resolves on the CPU. With the
+// asynchronous scale on, the image is complete after drive_metal_scale_wait.
+uint8_t *drive_metal_post_resolve(const uint32_t *src,size_t srcBytes,int sw,int sh,int dw,int dh,int fxaa,float sharp) {
+ @autoreleasepool {
+    const float *req=postReqParams; postReqParams=NULL;
+    if(!req||!src||sw<=0||sh<=0||dw<=0||dh<=0||!drive_metal_post_available()) return NULL;
+    timings[7]=-1.0;
+    double t0=now_ms();
+    wait_scale_commands();
+    if(postTexW!=sw||postTexH!=sh||!postTex) {
+        MTLTextureDescriptor *td=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:sw height:sh mipmapped:NO];
+        td.usage=MTLTextureUsageShaderRead|MTLTextureUsageShaderWrite; td.storageMode=MTLStorageModePrivate;
+        postTex=[dev newTextureWithDescriptor:td]; postAaTex=[dev newTextureWithDescriptor:td];
+        postTexW=sw; postTexH=sh;
+    }
+    if(scaleOutWidth!=dw||scaleOutHeight!=dh||!scaleOutput) { scaleOutWidth=dw; scaleOutHeight=dh; scaleOutput=[dev newBufferWithLength:(size_t)dw*dh*3 options:MTLResourceStorageModeShared]; }
+    if(!postTex||!postAaTex||!scaleOutput) return NULL;
+    size_t pixels=(size_t)sw*sh*4;
+    if(((uintptr_t)src&16383u)==0 && (srcBytes&16383u)==0 && srcBytes>=pixels) {
+        if(postSourcePtr!=src||postSourceBytes!=srcBytes||!postSource) {
+            postSource=[dev newBufferWithBytesNoCopy:(void *)src length:srcBytes options:MTLResourceStorageModeShared deallocator:nil];
+            postSourcePtr=src; postSourceBytes=srcBytes;
+        }
+    } else {
+        if(postSourcePtr||!postSource||postSource.length<pixels) postSource=[dev newBufferWithLength:pixels options:MTLResourceStorageModeShared];
+        postSourcePtr=NULL;
+        if(postSource) memcpy(postSource.contents,src,pixels);
+    }
+    postParams=post_fill(postParams,NULL,POST_PARAMS*sizeof(float));
+    // The bloom grid: built here by the bloom kernels (req[22]), or copied from the CPU chain.
+    BOOL bloomHere=req[22]>0.5f && req[4]>0.5f;
+    int bw=(int)req[5], bh=(int)req[6], cw=(int)req[20], ch=(int)req[21];
+    if(bloomHere) {
+        if(bw<=0||bh<=0||cw<=0||ch<=0) return NULL;
+        postBloom=post_fill(postBloom,NULL,(size_t)bw*bh*3*sizeof(float));
+        bloomB0=bloom_level(bloomB0,(size_t)bw*bh); bloomB1=bloom_level(bloomB1,(size_t)bw*bh);
+        bloomC0=bloom_level(bloomC0,(size_t)cw*ch); bloomC1=bloom_level(bloomC1,(size_t)cw*ch);
+        if(!bloomB0||!bloomB1||!bloomC0||!bloomC1) return NULL;
+    } else {
+        postBloom=post_fill(postBloom,postReqBloom,(size_t)postReqBloomFloats*sizeof(float));
+    }
+    postTone8=post_fill(postTone8,postReqTone8,256*sizeof(float));
+    postToneLut=post_fill(postToneLut,postReqToneLut,1024*sizeof(float));
+    postDirt=post_fill(postDirt,postReqDirt,64*64*sizeof(float));
+    if(!postSource||!postParams||!postBloom||!postTone8||!postToneLut||!postDirt) return NULL;
+    float *q=(float *)postParams.contents;
+    memcpy(q,req,POST_PARAMS*sizeof(float));
+    q[0]=(float)sw; q[1]=(float)sh; q[18]=sharp;
+    id<MTLCommandBuffer> cb=[queue commandBuffer];
+    MTLSize threads=MTLSizeMake(16,16,1), groups=MTLSizeMake((sw+15)/16,(sh+15)/16,1);
+    id<MTLComputeCommandEncoder> e=[cb computeCommandEncoder];
+    if(bloomHere) {
+        MTLSize bg=MTLSizeMake((bw+15)/16,(bh+15)/16,1), cg=MTLSizeMake((cw+15)/16,(ch+15)/16,1);
+        [e setComputePipelineState:bloomDownPipeline]; [e setBuffer:postSource offset:0 atIndex:0]; [e setBuffer:postParams offset:0 atIndex:1]; [e setBuffer:bloomB0 offset:0 atIndex:2];
+        [e dispatchThreadgroups:bg threadsPerThreadgroup:threads];
+        bloom_blur(e,bloomB0,bloomB1,bw,bh,4,0); bloom_blur(e,bloomB1,bloomB0,bw,bh,4,1);
+        [e setComputePipelineState:bloomDown2Pipeline]; [e setBuffer:bloomB0 offset:0 atIndex:0]; [e setBuffer:bloomC0 offset:0 atIndex:1]; [e setBuffer:postParams offset:0 atIndex:2];
+        [e dispatchThreadgroups:cg threadsPerThreadgroup:threads];
+        bloom_blur(e,bloomC0,bloomC1,cw,ch,3,0); bloom_blur(e,bloomC1,bloomC0,cw,ch,3,1);
+        [e setComputePipelineState:bloomMergePipeline]; [e setBuffer:bloomB0 offset:0 atIndex:0]; [e setBuffer:bloomC0 offset:0 atIndex:1]; [e setBuffer:postBloom offset:0 atIndex:2]; [e setBuffer:postParams offset:0 atIndex:3];
+        [e dispatchThreadgroups:bg threadsPerThreadgroup:threads];
+    }
+    [e setComputePipelineState:postCompositePipeline];
+    [e setBuffer:postSource offset:0 atIndex:0]; [e setBuffer:postParams offset:0 atIndex:1]; [e setBuffer:postBloom offset:0 atIndex:2];
+    [e setBuffer:postTone8 offset:0 atIndex:3]; [e setBuffer:postToneLut offset:0 atIndex:4]; [e setBuffer:postDirt offset:0 atIndex:5];
+    [e setTexture:postTex atIndex:0];
+    [e dispatchThreadgroups:groups threadsPerThreadgroup:threads];
+    id<MTLTexture> last=postTex;
+    if(fxaa!=0) {
+        [e setComputePipelineState:postAntialiasPipeline];
+        [e setTexture:postTex atIndex:0]; [e setTexture:postAaTex atIndex:1]; [e setBuffer:postParams offset:0 atIndex:0];
+        [e dispatchThreadgroups:groups threadsPerThreadgroup:threads];
+        last=postAaTex;
+    }
+    struct { uint32_t sw,sh,dw,dh; } p={(uint32_t)sw,(uint32_t)sh,(uint32_t)dw,(uint32_t)dh};
+    [e setComputePipelineState:scalePipeline]; [e setTexture:last atIndex:0]; [e setBuffer:scaleOutput offset:0 atIndex:0]; [e setBytes:&p length:sizeof(p) atIndex:1];
+    MTLSize outGroups=MTLSizeMake((dw+15)/16,(dh+15)/16,1);
+    [e dispatchThreadgroups:outGroups threadsPerThreadgroup:threads]; [e endEncoding];
+    scaleCommandBuffer=cb;
+    [cb commit];
+    if(!scaleAsync) {
+        [cb waitUntilCompleted];
+        if(cb.status==MTLCommandBufferStatusError) { fprintf(stderr,"drive Metal post: %s\n",cb.error.localizedDescription.UTF8String); return NULL; }
+        timings[5]=(cb.GPUEndTime-cb.GPUStartTime)*1000.0;
+        scaleCommandBuffer=nil;
+    }
+    timings[6]=now_ms()-t0;
+    return scaleOutput.contents;
+ }
+}
+
 double drive_metal_haze_stat(int32_t i) { return i >= 0 && i < 2 ? hazeTimings[i] : 0.0; }
 
 int32_t drive_metal_haze(int32_t w, int32_t h, int32_t hw, int32_t hh, int32_t nlt, float rho,
@@ -334,6 +598,21 @@ static id<MTLTexture> texture(MTLPixelFormat format, BOOL depth) {
     d.usage=MTLTextureUsageRenderTarget|MTLTextureUsageShaderRead; d.storageMode=MTLStorageModePrivate;
     return [dev newTextureWithDescriptor:d];
 }
+// The colour and depth buffers of the caller as Metal buffers, when they are page aligned: the readback then
+// writes them directly and nothing is copied on the CPU.
+static id<MTLBuffer> directColor, directDepth;
+static int depth0Valid;
+static const void *directColorPtr, *directDepthPtr;
+static size_t directColorBytes, directDepthBytes;
+void drive_metal_readback_buffers(const void *color, size_t colorBytes, const void *depth, size_t depthBytes) {
+    if(!init()) return;
+    BOOL ok=color && depth && ((uintptr_t)color&16383u)==0 && ((uintptr_t)depth&16383u)==0 && (colorBytes&16383u)==0 && (depthBytes&16383u)==0;
+    if(!ok) { directColor=nil; directDepth=nil; directColorPtr=NULL; directDepthPtr=NULL; return; }
+    if(directColorPtr==color && directDepthPtr==depth && directColorBytes==colorBytes && directDepthBytes==depthBytes && directColor && directDepth) return;
+    directColor=[dev newBufferWithBytesNoCopy:(void *)color length:colorBytes options:MTLResourceStorageModeShared deallocator:nil];
+    directDepth=[dev newBufferWithBytesNoCopy:(void *)depth length:depthBytes options:MTLResourceStorageModeShared deallocator:nil];
+    directColorPtr=color; directDepthPtr=depth; directColorBytes=colorBytes; directDepthBytes=depthBytes;
+}
 // Returns zero on failure so the caller can render the same frame on CPU.
 int drive_metal_raster(int w,int h,const float *src,const int32_t *counts,int threads,int cap,uint32_t *color,float *depth,uint8_t *classes,const float *fog,const uint32_t *detail,const float *params,const float *detailParams) {
  @autoreleasepool {
@@ -342,7 +621,9 @@ int drive_metal_raster(int w,int h,const float *src,const int32_t *counts,int th
     size_t used=0;
     for(int t=0;t<threads;t++) used+=(size_t)counts[t*16];
     if(width!=w||height!=h) { width=w; height=h; colorTex=texture(MTLPixelFormatRGBA8Unorm,NO); inverseTex=texture(MTLPixelFormatR32Float,NO); classTex=texture(MTLPixelFormatR8Uint,NO); depthTex=texture(MTLPixelFormatDepth32Float,YES);
-        MTLTextureDescriptor *dd=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:w height:h mipmapped:NO]; dd.usage=MTLTextureUsageShaderWrite; dd.storageMode=MTLStorageModePrivate; detailColorTex=[dev newTextureWithDescriptor:dd];
+        MTLTextureDescriptor *dd=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:w height:h mipmapped:NO]; dd.usage=MTLTextureUsageShaderWrite|MTLTextureUsageShaderRead|MTLTextureUsageRenderTarget; dd.storageMode=MTLStorageModePrivate; detailColorTex=[dev newTextureWithDescriptor:dd];
+        sceneTex=[dev newTextureWithDescriptor:dd];
+        skyTex=[dev newTextureWithDescriptor:dd];
         rgbaStride=((size_t)w*4+255)&~255; classStride=((size_t)w+255)&~255;
         depthOffset=rgbaStride*h; classOffset=depthOffset*2;
         readback=[dev newBufferWithLength:classOffset+classStride*h options:MTLResourceStorageModeShared];
@@ -354,7 +635,7 @@ int drive_metal_raster(int w,int h,const float *src,const int32_t *counts,int th
     MTLRenderPassDescriptor *p=[MTLRenderPassDescriptor renderPassDescriptor];
     id<MTLTexture> ts[]={colorTex,inverseTex,classTex};
     for(int i=0;i<3;i++) { p.colorAttachments[i].texture=ts[i]; p.colorAttachments[i].loadAction=MTLLoadActionClear; p.colorAttachments[i].storeAction=MTLStoreActionStore; }
-    p.depthAttachment.texture=depthTex; p.depthAttachment.loadAction=MTLLoadActionClear; p.depthAttachment.storeAction=MTLStoreActionDontCare; p.depthAttachment.clearDepth=0;
+    p.depthAttachment.texture=depthTex; p.depthAttachment.loadAction=MTLLoadActionClear; p.depthAttachment.storeAction=MTLStoreActionStore; p.depthAttachment.clearDepth=0;
     id<MTLCommandBuffer> cb=[queue commandBuffer]; id<MTLRenderCommandEncoder> e=[cb renderCommandEncoderWithDescriptor:p];
     [e setRenderPipelineState:pipeline]; [e setDepthStencilState:depthState]; [e setCullMode:MTLCullModeNone];
     [e setVertexBytes:&u length:sizeof(u) atIndex:1]; [e setFragmentBytes:&u length:sizeof(u) atIndex:1]; [e setFragmentBuffer:fogBuffer offset:0 atIndex:2];
@@ -388,19 +669,148 @@ int drive_metal_raster(int w,int h,const float *src,const int32_t *counts,int th
             MTLSize dt=MTLSizeMake(16,16,1), dg=MTLSizeMake((w+15)/16,(h+15)/16,1); [de dispatchThreadgroups:dg threadsPerThreadgroup:dt]; [de endEncoding]; detailApplied=YES;
         }
     }
+    id<MTLTexture> colorSource=detailApplied?detailColorTex:colorTex;
+    // The sky, into the pixels no triangle covered.
+    skyApplied=0;
+    if(skyReqParams && skyGridPipeline && skyPaintPipeline && skyTex) {
+        int gs=(int)skyReqParams[2]; if(gs<2) gs=2; if(gs>8) gs=8;
+        int gcols=(w-1)/gs+2, grows=(h-1)/gs+2;
+        size_t gridBytes=(size_t)gcols*grows*6*sizeof(float);
+        if(!skyParams) skyParams=[dev newBufferWithLength:SKY_PARAMS*sizeof(float) options:MTLResourceStorageModeShared];
+        if(!skySunLut) skySunLut=[dev newBufferWithLength:40*40*3*sizeof(float) options:MTLResourceStorageModeShared];
+        if(!skyMoonLut) skyMoonLut=[dev newBufferWithLength:40*40*3*sizeof(float) options:MTLResourceStorageModeShared];
+        if(!skyCloud) skyCloud=[dev newBufferWithLength:256*256*sizeof(float) options:MTLResourceStorageModeShared];
+        if(!skyGridBuf||skyGridBuf.length<gridBytes) skyGridBuf=[dev newBufferWithLength:gridBytes options:MTLResourceStorageModePrivate];
+        if(skyParams && skySunLut && skyMoonLut && skyCloud && skyGridBuf) {
+            float *sp=(float *)skyParams.contents;
+            memcpy(sp,skyReqParams,SKY_PARAMS*sizeof(float));
+            sp[0]=(float)w; sp[1]=(float)h; sp[2]=(float)gs; sp[27]=(float)gcols;
+            sp[24]=skyReqSunLut?1.0f:0.0f; sp[25]=skyReqMoonLut?1.0f:0.0f; sp[26]=skyReqCloud?1.0f:0.0f;
+            if(skyReqSunLut) memcpy(skySunLut.contents,skyReqSunLut,40*40*3*sizeof(float));
+            if(skyReqMoonLut) memcpy(skyMoonLut.contents,skyReqMoonLut,40*40*3*sizeof(float));
+            if(skyReqCloud) memcpy(skyCloud.contents,skyReqCloud,256*256*sizeof(float));
+            id<MTLComputeCommandEncoder> ke=[cb computeCommandEncoder];
+            [ke setBuffer:skyParams offset:0 atIndex:0]; [ke setBuffer:skySunLut offset:0 atIndex:1]; [ke setBuffer:skyMoonLut offset:0 atIndex:2]; [ke setBuffer:skyCloud offset:0 atIndex:3]; [ke setBuffer:skyGridBuf offset:0 atIndex:4];
+            MTLSize kt=MTLSizeMake(16,16,1);
+            [ke setComputePipelineState:skyGridPipeline];
+            [ke dispatchThreadgroups:MTLSizeMake((gcols+15)/16,(grows+15)/16,1) threadsPerThreadgroup:kt];
+            [ke setComputePipelineState:skyPaintPipeline]; [ke setTexture:colorSource atIndex:0]; [ke setTexture:inverseTex atIndex:1]; [ke setTexture:skyTex atIndex:2];
+            [ke dispatchThreadgroups:MTLSizeMake((w+15)/16,(h+15)/16,1) threadsPerThreadgroup:kt]; [ke endEncoding];
+            colorSource=skyTex; skyApplied=1;
+        }
+    }
+    skyReqParams=NULL;
+    // The shade triangles and the overlay, drawn over the image with the depth of the world.
+    shadeApplied=0; overlayApplied=0;
+    size_t shadeUsed=0;
+    if(shadeReqSrc && shadePipeline) for(int t=0;t<shadeReqThreads;t++) shadeUsed+=(size_t)shadeReqCounts[t*16];
+    BOOL wantShade=shadeReqSrc && shadePipeline, wantOverlay=overlayRequested && overlayOpaquePipeline && overlayBlendPipeline;
+    // Glass over the sky needs the sky behind it. With the sky left to the CPU the overlay stays there too.
+    // The shade triangles come before it too, so they do not darken its glass.
+    if(!skyApplied||!wantShade) wantOverlay=NO;
+    if(wantOverlay) {
+        for(int i=0;i<4;i++) {
+            size_t n=overlayReqBytes[i]?overlayReqBytes[i]:16;
+            if(!overlayBuffers[i]||overlayBuffers[i].length<n) { size_t cap=65536; while(cap<n) cap*=2; overlayBuffers[i]=[dev newBufferWithLength:cap options:MTLResourceStorageModeShared]; }
+            if(!overlayBuffers[i]) { wantOverlay=NO; break; }
+            if(overlayReqData[i]&&overlayReqBytes[i]) memcpy(overlayBuffers[i].contents,overlayReqData[i],overlayReqBytes[i]);
+        }
+        size_t pn=(size_t)(overlayReqParamCount>0?overlayReqParamCount:4)*sizeof(float);
+        if(!overlayParams||overlayParams.length<pn) overlayParams=[dev newBufferWithLength:pn options:MTLResourceStorageModeShared];
+        if(!overlayParams) wantOverlay=NO;
+        else if(overlayReqParams) memcpy(overlayParams.contents,overlayReqParams,(size_t)overlayReqParamCount*sizeof(float));
+    }
+    if(shadeUsed>0) {
+        size_t required=shadeUsed*64;
+        if(!shadeRecords||shadeRecords.length<required) { size_t cap=65536; while(cap<required) cap*=2; shadeRecords=[dev newBufferWithLength:cap options:MTLResourceStorageModeShared]; }
+        if(!shadeRecords) wantShade=NO;
+        else { size_t offset=0; for(int t=0;t<shadeReqThreads;t++) { int count=shadeReqCounts[t*16]; if(count<=0) continue; memcpy((uint8_t *)shadeRecords.contents+offset,shadeReqSrc+(size_t)t*shadeReqCap*16,(size_t)count*64); offset+=(size_t)count*64; } }
+    }
+    if((wantShade && shadeUsed>0) || (wantOverlay && overlayReqOpaque+overlayReqBlend>0)) {
+        MTLRenderPassDescriptor *p2=[MTLRenderPassDescriptor renderPassDescriptor];
+        p2.colorAttachments[0].texture=colorSource; p2.colorAttachments[1].texture=inverseTex;
+        for(int i=0;i<2;i++) { p2.colorAttachments[i].loadAction=MTLLoadActionLoad; p2.colorAttachments[i].storeAction=MTLStoreActionStore; }
+        p2.depthAttachment.texture=depthTex; p2.depthAttachment.loadAction=MTLLoadActionLoad; p2.depthAttachment.storeAction=MTLStoreActionDontCare;
+        id<MTLRenderCommandEncoder> e2=[cb renderCommandEncoderWithDescriptor:p2];
+        [e2 setCullMode:MTLCullModeNone];
+        if(wantShade && shadeUsed>0) {
+            struct { float w,h; } su={(float)w,(float)h};
+            [e2 setRenderPipelineState:shadePipeline]; [e2 setDepthStencilState:depthOffState];
+            [e2 setVertexBuffer:shadeRecords offset:0 atIndex:0]; [e2 setVertexBytes:&su length:sizeof(su) atIndex:1];
+            [e2 drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:(NSUInteger)(shadeUsed*3)];
+        }
+        if(wantOverlay && overlayReqOpaque+overlayReqBlend>0) {
+            for(int i=0;i<4;i++) { [e2 setVertexBuffer:overlayBuffers[i] offset:0 atIndex:i]; [e2 setFragmentBuffer:overlayBuffers[i] offset:0 atIndex:i]; }
+            [e2 setVertexBuffer:overlayParams offset:0 atIndex:8]; [e2 setFragmentBuffer:overlayParams offset:0 atIndex:8];
+            if(overlayReqOpaque>0) {
+                [e2 setRenderPipelineState:overlayOpaquePipeline]; [e2 setDepthStencilState:depthState];
+                [e2 drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:(NSUInteger)overlayReqOpaque];
+            }
+            if(overlayReqBlend>0) {
+                [e2 setRenderPipelineState:overlayBlendPipeline]; [e2 setDepthStencilState:depthReadState];
+                [e2 drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:(NSUInteger)overlayReqOpaque vertexCount:(NSUInteger)overlayReqBlend];
+            }
+        }
+        [e2 endEncoding];
+    }
+    if(wantShade) shadeApplied=1;
+    if(wantOverlay) overlayApplied=1;
+    shadeReqSrc=NULL; overlayRequested=0;
+    // The scene pass, when the effects asked for it for this frame: shadows, lights, moon and snow on the
+    // image before it is read back.
+    sceneApplied=0;
+    if(sceneReqParams && scenePipeline && sceneTex) {
+        if(!sceneParams) sceneParams=[dev newBufferWithLength:SCENE_PARAMS*sizeof(float) options:MTLResourceStorageModeShared];
+        if(!sceneLights) sceneLights=[dev newBufferWithLength:48*16*sizeof(float) options:MTLResourceStorageModeShared];
+        sceneMap0=scene_map(sceneMap0,&sceneMap0Source,sceneReqMap0,SCENE_MAP0);
+        sceneMap1=scene_map(sceneMap1,&sceneMap1Source,sceneReqMap1,SCENE_MAP1);
+        if(sceneParams && sceneLights && sceneMap0 && sceneMap1) {
+            memcpy(sceneParams.contents,sceneReqParams,SCENE_PARAMS*sizeof(float));
+            ((float *)sceneParams.contents)[36]=(float)w; ((float *)sceneParams.contents)[37]=(float)h;
+            memcpy(sceneLights.contents,sceneReqLights,48*16*sizeof(float));
+            id<MTLComputeCommandEncoder> se=[cb computeCommandEncoder];
+            [se setComputePipelineState:scenePipeline]; [se setTexture:colorSource atIndex:0]; [se setTexture:inverseTex atIndex:1]; [se setTexture:sceneTex atIndex:2];
+            [se setBuffer:sceneParams offset:0 atIndex:0]; [se setBuffer:sceneLights offset:0 atIndex:1]; [se setBuffer:sceneMap0 offset:0 atIndex:2]; [se setBuffer:sceneMap1 offset:0 atIndex:3]; [se setBuffer:fogBuffer offset:0 atIndex:4];
+            MTLSize st=MTLSizeMake(16,16,1), sg=MTLSizeMake((w+15)/16,(h+15)/16,1); [se dispatchThreadgroups:sg threadsPerThreadgroup:st]; [se endEncoding];
+            colorSource=sceneTex; sceneApplied=1;
+        }
+    }
+    sceneReqParams=NULL;
     id<MTLBlitCommandEncoder> blit=[cb blitCommandEncoder];
     size_t strides[]={rgbaStride,rgbaStride,classStride}, offsets[]={0,depthOffset,classOffset};
     int attachmentCount = params[1] > 0.5f && !detailApplied ? 3 : 2;
-    for(int i=0;i<attachmentCount;i++) [blit copyFromTexture:(i==0&&detailApplied?detailColorTex:ts[i]) sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0) sourceSize:MTLSizeMake(w,h,1) toBuffer:readback destinationOffset:offsets[i] destinationBytesPerRow:strides[i] destinationBytesPerImage:strides[i]*h];
-    [blit endEncoding]; [cb commit]; double t2=now_ms(); [cb waitUntilCompleted]; double t3=now_ms();
-    if(cb.status==MTLCommandBufferStatusError) { fprintf(stderr,"drive Metal: %s\n",cb.error.localizedDescription.UTF8String); return 0; }
-    const uint8_t *pixels=readback.contents;
-    for(int y=0;y<h;y++) {
-        memcpy(color+(size_t)y*w,pixels+y*rgbaStride,w*4);
-        memcpy(depth+(size_t)y*w,pixels+depthOffset+y*rgbaStride,w*4);
-        if(params[1] > 0.5f && !detailApplied) memcpy(classes+(size_t)y*w,pixels+classOffset+y*classStride,w);
+    size_t tight=(size_t)w*4;
+    BOOL direct=directColor && directDepth && directColorPtr==color && directDepthPtr==depth && directColorBytes>=tight*h && directDepthBytes>=tight*h;
+    for(int i=0;i<attachmentCount;i++) {
+        id<MTLTexture> from=(i==0?colorSource:ts[i]);
+        if(direct && i<2) {
+            [blit copyFromTexture:from sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0) sourceSize:MTLSizeMake(w,h,1) toBuffer:(i==0?directColor:directDepth) destinationOffset:0 destinationBytesPerRow:tight destinationBytesPerImage:tight*h];
+            // the scene pass of the caller compares its depth with the depth as it came back
+            if(i==0 || !sceneApplied) continue;
+        }
+        [blit copyFromTexture:from sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0) sourceSize:MTLSizeMake(w,h,1) toBuffer:readback destinationOffset:offsets[i] destinationBytesPerRow:strides[i] destinationBytesPerImage:strides[i]*h];
     }
+    [blit endEncoding]; [cb commit]; double t2=now_ms(); [cb waitUntilCompleted]; double t3=now_ms();
+    if(cb.status==MTLCommandBufferStatusError) { fprintf(stderr,"drive Metal: %s\n",cb.error.localizedDescription.UTF8String); sceneApplied=0; skyApplied=0; shadeApplied=0; overlayApplied=0; return 0; }
+    const uint8_t *pixels=readback.contents;
+    BOOL wantClasses=params[1] > 0.5f && !detailApplied;
+    if(!direct || wantClasses) for(int y=0;y<h;y++) {
+        if(!direct) {
+            memcpy(color+(size_t)y*w,pixels+y*rgbaStride,w*4);
+            memcpy(depth+(size_t)y*w,pixels+depthOffset+y*rgbaStride,w*4);
+        }
+        if(wantClasses) memcpy(classes+(size_t)y*w,pixels+classOffset+y*classStride,w);
+    }
+    depth0Valid=sceneApplied || !direct;
     timings[0]=t1-t0; timings[1]=t2-t1; timings[2]=(cb.GPUEndTime-cb.GPUStartTime)*1000; timings[3]=t3-t2; timings[4]=now_ms()-t3;
     return detailApplied?2:1;
  }
+}
+
+// The depth of the last raster pass as it came back from the GPU, before the caller drew over its own
+// copy: row y starts at the returned pointer plus y times *strideBytes. NULL before the first frame.
+const float *drive_metal_depth0(int32_t *strideBytes) {
+    if(!readback || !depth0Valid) return NULL;
+    if(strideBytes) *strideBytes=(int32_t)rgbaStride;
+    return (const float *)((const uint8_t *)readback.contents+depthOffset);
 }

@@ -2,7 +2,7 @@
 # its kind, and has a lower level of detail where it should.
 
 import render.raster { rr_init }
-import nature.assets { naInit, naTemplate, naTriangles, naLodTriangles, naHeight, naWidth, NK_COUNT, NK_SPRUCE, NK_OAK, NK_BIRCH, NK_PINE, NK_POPLAR, NK_RAIL, NK_SIGN50, NK_HOUSE_A, NK_GRASS }
+import nature.assets { NK_DEAD, naInit, naTemplate, naTriangles, naLodTriangles, naHeight, naWidth, NK_COUNT, NK_SPRUCE, NK_OAK, NK_BIRCH, NK_PINE, NK_POPLAR, NK_RAIL, NK_SIGN50, NK_HOUSE_A, NK_GRASS }
 
 function main() -> i32 {
     rr_init(64, 64, 1)
@@ -28,7 +28,10 @@ function main() -> i32 {
     }
     # trees have a lower level of detail with far fewer triangles
     for k in 0 to 5 {
-        if naLodTriangles(k) == 0 or naLodTriangles(k) * 3 > naTriangles(k) {
+        # A leafy tree draws at most a third of its triangles far away. The bare tree is all branches and
+        # loses only its twigs, so half is asked of it.
+        let part: i32 = if k == NK_DEAD { 2 } else { 3 }
+        if naLodTriangles(k) == 0 or naLodTriangles(k) * part > naTriangles(k) {
             println("FAIL a tree lacks a much simpler lod")
             fails = fails + 1
         }

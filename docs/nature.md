@@ -256,17 +256,17 @@ Two things differ from EZ-Tree. The child and leaf counts are lower, because a t
 
 `nature.assets` turns a skeleton into a mesh: the branches as tubes down to a level that depends on the species, then the leaves.
 
-![The seven species, each with its simplified mesh behind it](media/nature_tree_sheet.jpg)
+![The seven species at 20, 60, 130 and 260 m, each row at the same size on the page](media/nature_tree_sheet.jpg)
 
-| Species | EZ-Tree preset | Children per level, leaves per twig | Height | Triangles (full / simplified) |
+| Species | EZ-Tree preset | Children per level, leaves per twig | Height | Triangles (every leaf / at the least) |
 |---|---|---|---|---|
-| Oak | `oak_medium` | 5, 3, 2 and 6 | 12.1 m | 1336 / 280 |
-| Birch | `aspen_medium`, white bark | 9, 3 and 9 | 12.8 m | 1320 / 228 |
-| Poplar | `aspen_medium`, branch angles times 0.27, branches from 16 percent of the trunk | 14, 2 and 7 | 19.1 m | 1390 / 208 |
-| Pine | `pine_medium` | 30 and 16 | 14.6 m | 1360 / 258 |
-| Spruce | `pine_large` | 36 and 14 | 17.7 m | 1480 / 270 |
-| Dead tree | `oak_medium`, no leaves, twigs drawn | 5, 3, 2 | 8.5 m | 904 / 52 |
-| Shrub | `bush_1` | 6, 3, 2 and 4 | 2.5 m | 1216 / 238 |
+| Oak | `oak_medium` | 5, 3, 2 and 6 | 12.1 m | 1356 / 162 |
+| Birch | `aspen_medium`, white bark | 9, 3 and 9 | 12.8 m | 1340 / 142 |
+| Poplar | `aspen_medium`, branch angles times 0.27, branches from 16 percent of the trunk | 14, 2 and 7 | 19.1 m | 1410 / 134 |
+| Pine | `pine_medium` | 30 and 16 | 14.6 m | 1370 / 148 |
+| Spruce | `pine_large` | 36 and 14 | 17.7 m | 1490 / 152 |
+| Dead tree | `oak_medium`, no leaves, twigs drawn | 5, 3, 2 | 8.5 m | 760 / 330 |
+| Shrub | `bush_1` | 6, 3, 2 and 4 | 2.5 m | 1236 / 146 |
 
 `examples/world/tree_sheet.flow` draws the picture above and prints the counts.
 
@@ -274,9 +274,9 @@ Ground cover: a grass tuft of 14 blades (14 triangles), a fern of 8 arching fron
 
 ### Levels of detail
 
-1. The full branching mesh up to 34 m (32 m for birch).
-2. The simplified mesh from there to the end of the mesh range of 150 m: the trunk, a dark core where the crown is thickest, and one leaf in four drawn twice as large. It keeps the outline of the full tree, as the levels of detail of EZ-Tree do. A bare tree keeps its trunk and first branches. The two cross-fade with the screen-door dither that was already in the renderer.
-3. A billboard to 1.6 km, with the same dither cross-fade. Its two colours are the means of the lower and the upper half of the leaves of the model, measured from the model. Conifers are one triangle. Broadleaf trees and pines are a trunk and a crown polygon of eight sides, four when the tree is under 11 pixels wide and one triangle under 4 pixels.
+1. One mesh for every distance, to the end of the mesh range of 150 m. Every leaf is drawn to 26 m. Past that the share of the leaves drawn falls as the distance to the power 1.35, down to a tenth, and each leaf that is left grows about its foot by one over the square root of the share, so the crown keeps its area and its outline. The leaves are stored in an order whose every prefix is spread over the crown, and the last leaf drawn grows from nothing, so the count changes without a step. The twigs are dropped at 36 m and the first level of branches at 60 m, and a dark core is drawn once fewer than six leaves in ten are left, so a far crown is not see-through. There is no second model and no cross-fade between two models.
+2. The impostor takes over across the end of the mesh range with the screen-door dither. From 22 pixels wide, and within 2.2 times the mesh range, it is the outline of the tree itself: a fan round the crown centre whose 16 radii were measured from the model, with every second one drawn in.
+3. Smaller than that it is the plain billboard, to 1.6 km. Its two colours are the means of the lower and the upper half of the leaves of the model, measured from the model. Conifers are one triangle. Broadleaf trees and pines are a trunk and a crown polygon of eight sides, four when the tree is under 11 pixels wide and one triangle under 4 pixels.
 
 ### Placement
 

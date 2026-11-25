@@ -67,8 +67,29 @@ export struct RrTemplate {
     flags: i32,
     bill: i32,
     crownLo: f32,
-    crownW: f32
+    crownW: f32,
+    # A tree with one mesh for every distance (null for other templates). Its triangles are ordered: the
+    # trunk up to tri0, the first level of branches up to tri1, the rest of the branches up to tri2, a core
+    # shape up to leafTri0, then the leaves, two triangles and four vertices each from leafVert0, in an
+    # order whose every prefix is spread over the whole crown. anchor holds, for each vertex, the point it
+    # grows from (its own position for a branch vertex, the foot of the leaf for a leaf vertex). An
+    # instance draws a share of the leaves that falls with distance and grows each one about its anchor,
+    # so the crown keeps its area. sil is the outline of the tree for the far impostor: the crown centre
+    # height, then RR_SIL radii round it in the plane of the picture, as fractions of the height.
+    anchor: ptr<f32>,
+    sil: ptr<f32>,
+    tri0: i32,
+    tri1: i32,
+    tri2: i32,
+    leafTri0: i32,
+    leafVert0: i32,
+    # the vertices the triangles up to tri0, tri1 and tri2 use: a prefix each
+    vtx0: i32,
+    vtx1: i32,
+    vtx2: i32
 }
+
+export const RR_SIL: i32 = 16
 
 export struct RrItem {
     kind: i32,
@@ -1799,12 +1820,32 @@ function rr_flutter_fill() -> void {
     }
 }
 
-function rr_inst_mesh(th: i32, tpl: ptr<RrTemplate>, px: f32, py: f32, pz: f32, yaw: f32, ssx: f32, ssy: f32, ssz: f32, tr: f32, tg: f32, tb: f32, fade: i32, amb: f32, sunl: f32) -> void {
+function rr_inst_mesh(th: i32, tpl: ptr<RrTemplate>, px: f32, py: f32, pz: f32, yaw: f32, ssx: f32, ssy: f32, ssz: f32, tr: f32, tg: f32, tb: f32, fade: i32, amb: f32, sunl: f32, share: f32, branches: i32) -> void {
     let cy: f32 = cosf(yaw)
     let sy: f32 = sinf(yaw)
-    let nv: i32 = tpl.nv
+    let mut nv: i32 = tpl.nv
     if nv > RR_SCR {
         return
+    }
+    # A tree with one mesh: the leaves to draw and how much each grows. The last one drawn grows by the
+    # fraction of a leaf that is left, so the count changes without a step.
+    let anchor: ptr<f32> = tpl.anchor
+    let leafV0: i32 = if anchor != null { tpl.leafVert0 } else { nv }
+    let mut leafGrow: f32 = 1.0
+    let mut whole: i32 = 0
+    let mut part: f32 = 0.0
+    let mut leaves: i32 = 0
+    if anchor != null {
+        let total: f32 = ((nv - leafV0) / 4) as f32
+        let want: f32 = total * rr_clamp01(share)
+        whole = want as i32
+        part = want - (whole as f32)
+        leaves = whole
+        if part > 0.03 and (whole as f32) < total {
+            leaves = whole + 1
+        }
+        leafGrow = rr_minf(3.2, 1.0 / sqrtf(rr_maxf(share, 0.05)))
+        nv = leafV0 + leaves * 4
     }
     let vx: ptr<f32> = &rr_scr[th * RR_SCR * 4]
     let vy: ptr<f32> = &rr_scr[th * RR_SCR * 4 + RR_SCR]
@@ -1834,10 +1875,41 @@ function rr_inst_mesh(th: i32, tpl: ptr<RrTemplate>, px: f32, py: f32, pz: f32, 
     let ambR: f32 = rr_ambr / amb
     let ambG: f32 = rr_ambg / amb
     let ambB: f32 = rr_ambb / amb
-    for v in 0 to nv {
-        let lx: f32 = tpl.pos[v * 3] * ssx
-        let ly: f32 = tpl.pos[v * 3 + 1] * ssy
-        let lz: f32 = tpl.pos[v * 3 + 2] * ssz
+    # Only the vertices that the triangles drawn below use are worked out: the branches kept, the core
+    # when it shows, and the leaves kept.
+    let mut segA: array<i32, 3> = [0, 0, 0]
+    let mut segB: array<i32, 3> = [nv, 0, 0]
+    if anchor != null {
+        segB[0] = tpl.vtx0
+        if branches >= 2 {
+            segB[0] = tpl.vtx2
+        } elif branches == 1 {
+            segB[0] = tpl.vtx1
+        }
+        if share < 0.6 {
+            segA[1] = tpl.vtx2
+            segB[1] = leafV0
+        }
+        segA[2] = leafV0
+        segB[2] = nv
+    }
+    for seg in 0 to 3 {
+    for v in segA[seg] to segB[seg] {
+        let mut tx: f32 = tpl.pos[v * 3]
+        let mut ty: f32 = tpl.pos[v * 3 + 1]
+        let mut tz: f32 = tpl.pos[v * 3 + 2]
+        if v >= leafV0 {
+            let g: f32 = if (v - leafV0) / 4 == whole { leafGrow * part } else { leafGrow }
+            let ax: f32 = anchor[v * 3]
+            let ay: f32 = anchor[v * 3 + 1]
+            let az: f32 = anchor[v * 3 + 2]
+            tx = ax + (tx - ax) * g
+            ty = ay + (ty - ay) * g
+            tz = az + (tz - az) * g
+        }
+        let lx: f32 = tx * ssx
+        let ly: f32 = ty * ssy
+        let lz: f32 = tz * ssz
         let mut wx: f32 = px + lx * cy + lz * sy
         let wy: f32 = py + ly
         let mut wz: f32 = pz - lx * sy + lz * cy
@@ -1900,12 +1972,43 @@ function rr_inst_mesh(th: i32, tpl: ptr<RrTemplate>, px: f32, py: f32, pz: f32, 
         }
         vc[v] = rr_pack255(r * lr, g * lg, b * lb, 255)
     }
+    }
     rr_curfade[th * 16] = fade
-    for t in 0 to tpl.nt {
-        let a: i32 = tpl.idx[t * 3]
-        let b: i32 = tpl.idx[t * 3 + 1]
-        let c: i32 = tpl.idx[t * 3 + 2]
-        rr_emit_view(th, 0, two, vx[a], vy[a], vz[a], vc[a], vx[b], vy[b], vz[b], vc[b], vx[c], vy[c], vz[c], vc[c])
+    if anchor == null {
+        for t in 0 to tpl.nt {
+            let a: i32 = tpl.idx[t * 3]
+            let b: i32 = tpl.idx[t * 3 + 1]
+            let c: i32 = tpl.idx[t * 3 + 2]
+            rr_emit_view(th, 0, two, vx[a], vy[a], vz[a], vc[a], vx[b], vy[b], vz[b], vc[b], vx[c], vy[c], vz[c], vc[c])
+        }
+    } else {
+        # the branches down to the level asked for, the core once the leaves are thin, then the leaves
+        let mut branchEnd: i32 = tpl.tri0
+        if branches >= 2 {
+            branchEnd = tpl.tri2
+        } elif branches == 1 {
+            branchEnd = tpl.tri1
+        }
+        for t in 0 to branchEnd {
+            let a: i32 = tpl.idx[t * 3]
+            let b: i32 = tpl.idx[t * 3 + 1]
+            let c: i32 = tpl.idx[t * 3 + 2]
+            rr_emit_view(th, 0, false, vx[a], vy[a], vz[a], vc[a], vx[b], vy[b], vz[b], vc[b], vx[c], vy[c], vz[c], vc[c])
+        }
+        if share < 0.6 {
+            for t in tpl.tri2 to tpl.leafTri0 {
+                let a: i32 = tpl.idx[t * 3]
+                let b: i32 = tpl.idx[t * 3 + 1]
+                let c: i32 = tpl.idx[t * 3 + 2]
+                rr_emit_view(th, 0, false, vx[a], vy[a], vz[a], vc[a], vx[b], vy[b], vz[b], vc[b], vx[c], vy[c], vz[c], vc[c])
+            }
+        }
+        for t in tpl.leafTri0 to tpl.leafTri0 + leaves * 2 {
+            let a: i32 = tpl.idx[t * 3]
+            let b: i32 = tpl.idx[t * 3 + 1]
+            let c: i32 = tpl.idx[t * 3 + 2]
+            rr_emit_view(th, 0, true, vx[a], vy[a], vz[a], vc[a], vx[b], vy[b], vz[b], vc[b], vx[c], vy[c], vz[c], vc[c])
+        }
     }
     rr_curfade[th * 16] = 0
 }
@@ -1988,7 +2091,24 @@ function rr_do_inst(it: ptr<RrItem>, th: i32) -> void {
         if d >= m1 {
             meshA = 0.0
         }
-        if meshA > 0.0 {
+        if meshA > 0.0 and tpl.anchor != null {
+            # One mesh at every distance. All the leaves to lodNear, then a share that falls as the
+            # distance to the power 1.35, a little faster than the tree shrinks on the screen, and each leaf
+            # that is left grows by one over the square root of the share. The twigs go first and the first
+            # level of branches later: by then the leaves hide them.
+            let dn: f32 = tpl.lodNear
+            let mut share: f32 = 1.0
+            if d > dn {
+                share = rr_maxf(0.10, powf(dn / d, 1.35))
+            }
+            let mut branches: i32 = 0
+            if d < dn * 1.4 {
+                branches = 2
+            } elif d < dn * 2.3 {
+                branches = 1
+            }
+            rr_inst_mesh(th, tpl, px, py, pz, yaw, ssx, ssy, ssz, tr, tg, tb, rr_fade_code(meshA, false), amb, sunl, share, branches)
+        } elif meshA > 0.0 {
             let lod1: ptr<RrTemplate> = tpl.lod1
             let mut near: f32 = 1.0
             if lod1 != null {
@@ -1997,13 +2117,15 @@ function rr_do_inst(it: ptr<RrItem>, th: i32) -> void {
             let mut drawn: bool = false
             if near > 0.0 {
                 let mut fc: i32 = rr_fade_code(meshA * near, false)
-                rr_inst_mesh(th, tpl, px, py, pz, yaw, ssx, ssy, ssz, tr, tg, tb, fc, amb, sunl)
+                rr_inst_mesh(th, tpl, px, py, pz, yaw, ssx, ssy, ssz, tr, tg, tb, fc, amb, sunl, 1.0, 2)
                 drawn = true
             }
             if lod1 != null and near < 1.0 {
                 let fc: i32 = rr_fade_code(near, true)
-                rr_inst_mesh(th, lod1, px, py, pz, yaw, ssx, ssy, ssz, tr, tg, tb, rr_fade_merge(fc, meshA), amb, sunl)
+                rr_inst_mesh(th, lod1, px, py, pz, yaw, ssx, ssy, ssz, tr, tg, tb, rr_fade_merge(fc, meshA), amb, sunl, 1.0, 2)
             }
+        }
+        if meshA > 0.0 {
             if rr_logOn {
                 rr_log((inst as i64) + (k0 as i64) * 36, 0.0, meshA, tpl.billH * ssy * rr_fpy / rr_maxf(zc, 1.0), xc / (rr_maxf(zc, 1.0) * tanx))
             }
@@ -2065,7 +2187,46 @@ function rr_do_inst(it: ptr<RrItem>, th: i32) -> void {
                 rr_curfade[th * 16] = rr_fade_code(farA, false)
             }
             let wpx2: f32 = wd * rr_fpx / rr_maxf(zc, 1.0)
-            if tpl.bill == 1 and wpx2 >= 4.0 {
+            # Under 22 pixels wide the plain impostor below is drawn: an outline that ragged, with a dark
+            # middle, blinks as it crosses pixel centres.
+            # It is also kept to 2.2 times the mesh range, so a sharper screen does not draw it farther out.
+            if tpl.sil != null and wpx2 >= 22.0 and d < dfull * 2.2 {
+                # The outline of the tree itself: a fan round the crown centre whose radii were measured
+                # from the leaves of the model, so the impostor has the ragged shape of the mesh it takes
+                # over from. Dark in the middle, the lower colour below and the upper colour above.
+                let sl: ptr<f32> = tpl.sil
+                let hgt: f32 = tpl.billH * ssy * grow
+                let cyc: f32 = py + hgt * sl[0]
+                let cm: u32 = rr_pack255((rr_cr(c0) + rr_cr(c1)) * 0.42, (rr_cg(c0) + rr_cg(c1)) * 0.42, (rr_cb(c0) + rr_cb(c1)) * 0.42, 255)
+                if wpx2 >= 9.0 {
+                    let bark: u32 = rr_pack255(rr_cr(c0) * 0.7 + 30.0, rr_cg(c0) * 0.5 + 18.0, rr_cb(c0) * 0.4 + 10.0, 255)
+                    let tw: f32 = wd * 0.025
+                    rr_view_tri(th, px - bxr * tw, py, pz - bzr * tw, bark, px + bxr * tw, py, pz + bzr * tw, bark, px, cyc, pz, bark)
+                }
+                let stepQ: i32 = 1
+                let mut q: i32 = 0
+                while q < RR_SIL {
+                    let q1: i32 = (q + stepQ) % RR_SIL
+                    let a0: f32 = (q as f32) * (6.2831853 / (RR_SIL as f32))
+                    let a1: f32 = ((q + stepQ) as f32) * (6.2831853 / (RR_SIL as f32))
+                    let r0: f32 = sl[1 + q] * hgt * ssx / ssy
+                    let r1: f32 = sl[1 + q1] * hgt * ssx / ssy
+                    let x0: f32 = px + bxr * r0 * cosf(a0)
+                    let z0: f32 = pz + bzr * r0 * cosf(a0)
+                    let y0: f32 = cyc + sl[1 + q] * hgt * sinf(a0)
+                    let x1: f32 = px + bxr * r1 * cosf(a1)
+                    let z1: f32 = pz + bzr * r1 * cosf(a1)
+                    let y1: f32 = cyc + sl[1 + q1] * hgt * sinf(a1)
+                    let u0: f32 = 0.5 + 0.5 * sinf(a0)
+                    let u1: f32 = 0.5 + 0.5 * sinf(a1)
+                    let s0: f32 = if (q & 1) == 0 { 1.06 } else { 0.92 }
+                    let s1: f32 = if (q1 & 1) == 0 { 1.06 } else { 0.92 }
+                    let k0c: u32 = rr_pack255((rr_cr(c0) + (rr_cr(c1) - rr_cr(c0)) * u0) * s0, (rr_cg(c0) + (rr_cg(c1) - rr_cg(c0)) * u0) * s0, (rr_cb(c0) + (rr_cb(c1) - rr_cb(c0)) * u0) * s0, 255)
+                    let k1c: u32 = rr_pack255((rr_cr(c0) + (rr_cr(c1) - rr_cr(c0)) * u1) * s1, (rr_cg(c0) + (rr_cg(c1) - rr_cg(c0)) * u1) * s1, (rr_cb(c0) + (rr_cb(c1) - rr_cb(c0)) * u1) * s1, 255)
+                    rr_view_tri(th, px, cyc, pz, cm, x0, y0, z0, k0c, x1, y1, z1, k1c)
+                    q = q + stepQ
+                }
+            } elif tpl.bill == 1 and wpx2 >= 4.0 {
                 # a trunk and a crown polygon: eight sides when it is big on screen, four when it is small, for broadleaf trees and shrubs
                 let clo: f32 = tpl.crownLo
                 let crownH: f32 = ht * (1.0 - clo)

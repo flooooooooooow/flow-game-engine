@@ -14,7 +14,7 @@
 # wind, bit 1 two-sided.
 
 import world.noise { wnRand, wnClamp, wnSmooth }
-import render.raster { RrTemplate }
+import render.raster { RrTemplate, RR_SIL }
 import nature.eztree { ezGenerate, ezStartNext, ezApplyEuler, ezBranchCount, ezBranchLevel, ezBranchSections, ezSection, ezLeafCount, ezLeaf, ezEvergreen, EZ_OAK, EZ_ASPEN, EZ_PINE, EZ_PINE_LARGE, EZ_BUSH }
 
 extern {
@@ -57,6 +57,17 @@ let mut na_v: ptr<f32> = null
 let mut na_n: ptr<f32> = null
 let mut na_c: ptr<u32> = null
 let mut na_i: ptr<i32> = null
+# For a tree with one mesh (RrTemplate.anchor): the point every vertex grows from, the ends of the
+# triangle ranges and the outline for the impostor. na_prog is set while such a tree is in the builder.
+let mut na_a: ptr<f32> = null
+let mut na_prog: bool = false
+let mut na_tri0: i32 = 0
+let mut na_tri1: i32 = 0
+let mut na_tri2: i32 = 0
+let mut na_leafTri0: i32 = 0
+let mut na_leafVert0: i32 = 0
+let mut na_sil: ptr<f32> = null
+let mut na_hasSil: bool = false
 let mut na_nv: i32 = 0
 let mut na_nt: i32 = 0
 let mut na_rad: f32 = 0.0
@@ -120,7 +131,10 @@ function naBegin() -> void {
         na_n = calloc((NA_MAXV * 3) as i64, 4) as ptr<f32>
         na_c = calloc(NA_MAXV as i64, 4) as ptr<u32>
         na_i = calloc((NA_MAXT * 3) as i64, 4) as ptr<i32>
+        na_a = calloc((NA_MAXV * 3) as i64, 4) as ptr<f32>
+        na_sil = calloc((RR_SIL + 1) as i64, 4) as ptr<f32>
     }
+    na_prog = false
     na_nv = 0
     na_nt = 0
     na_rad = 0.0
@@ -144,6 +158,9 @@ function naVert(x: f64, y: f64, z: f64, nx: f64, ny: f64, nz: f64, col: u32) -> 
     na_n[k * 3 + 1] = (ny / l) as f32
     na_n[k * 3 + 2] = (nz / l) as f32
     na_c[k] = col
+    na_a[k * 3] = x as f32
+    na_a[k * 3 + 1] = y as f32
+    na_a[k * 3 + 2] = z as f32
     na_nv = k + 1
     let r: f32 = sqrt(x * x + y * y + z * z) as f32
     if r > na_rad {
@@ -193,7 +210,7 @@ function naTri(a: i32, b: i32, c: i32) -> void {
 }
 
 function naFinish(lod1: ptr<RrTemplate>, lodNear: f64, flags: i32, bill: i32, crownLo: f64, crownW: f64) -> ptr<RrTemplate> {
-    let t: ptr<RrTemplate> = calloc(1, 128) as ptr<RrTemplate>
+    let t: ptr<RrTemplate> = calloc(1, 192) as ptr<RrTemplate>
     let nv: i32 = na_nv
     let nt: i32 = na_nt
     t.nv = nv
@@ -282,6 +299,40 @@ function naFinish(lod1: ptr<RrTemplate>, lodNear: f64, flags: i32, bill: i32, cr
     t.bill = bill
     t.crownLo = crownLo as f32
     t.crownW = crownW as f32
+    if na_prog {
+        t.anchor = calloc((nv * 3) as i64, 4) as ptr<f32>
+        for i in 0 to nv * 3 {
+            t.anchor[i] = na_a[i]
+        }
+        if na_hasSil {
+            t.sil = calloc((RR_SIL + 1) as i64, 4) as ptr<f32>
+            for i in 0 to RR_SIL + 1 {
+                t.sil[i] = na_sil[i]
+            }
+        }
+        # triangles are made in the order of their vertices, so the vertices of a prefix are a prefix
+        for k in 0 to 3 {
+            let end: i32 = if k == 0 { na_tri0 } else { if k == 1 { na_tri1 } else { na_tri2 } }
+            let mut top: i32 = 0
+            for i in 0 to end * 3 {
+                if na_i[i] + 1 > top {
+                    top = na_i[i] + 1
+                }
+            }
+            if k == 0 {
+                t.vtx0 = top
+            } elif k == 1 {
+                t.vtx1 = top
+            } else {
+                t.vtx2 = top
+            }
+        }
+        t.tri0 = na_tri0
+        t.tri1 = na_tri1
+        t.tri2 = na_tri2
+        t.leafTri0 = na_leafTri0
+        t.leafVert0 = na_leafVert0
+    }
     return t
 }
 
@@ -622,7 +673,7 @@ function naEzLeaf(i: i32, grow: f64, aspect: f64, leaf: u32) -> void {
     for c in 0 to 4 {
         let mut lx: f64 = 0.0
         let mut ly: f64 = 0.0
-        if c == 1 {
+                if c == 1 {
             lx = 0.0 - wid * 0.5
             ly = len * 0.5
         } elif c == 2 {
@@ -635,7 +686,11 @@ function naEzLeaf(i: i32, grow: f64, aspect: f64, leaf: u32) -> void {
         let px: f64 = ox + o[0]
         let py: f64 = oy + o[1]
         let pz: f64 = oz + o[2]
-        naVert(px, py, pz, nx + (px - ne_cx) / ne_crown, ny + (py - ne_cy) / ne_crown + 0.25, nz + (pz - ne_cz) / ne_crown, col)
+        let vi: i32 = naVert(px, py, pz, nx + (px - ne_cx) / ne_crown, ny + (py - ne_cy) / ne_crown + 0.25, nz + (pz - ne_cz) / ne_crown, col)
+        # the leaf grows about its foot
+        na_a[vi * 3] = ox as f32
+        na_a[vi * 3 + 1] = oy as f32
+        na_a[vi * 3 + 2] = oz as f32
     }
     naTri(first, first + 1, first + 2)
     naTri(first, first + 2, first + 3)
@@ -643,7 +698,7 @@ function naEzLeaf(i: i32, grow: f64, aspect: f64, leaf: u32) -> void {
 
 # Fills the builder with one tree grown by nature.eztree. lod 0 is the full tree: the branches down to
 # level meshTo as tubes and every leaf. lod 1 is the trunk and a few shapes fitted to the leaves.
-function naEzTree(kind: i32, c0: i32, c1: i32, c2: i32, leaves: i32, spread: f64, height: f64, meshTo: i32, grow: f64, aspect: f64, bark: u32, leaf: u32, seed: i32, lod: i32) -> void {
+function naEzTree(kind: i32, c0: i32, c1: i32, c2: i32, leaves: i32, spread: f64, height: f64, meshTo: i32, grow: f64, aspect: f64, bark: u32, leaf: u32, seed: i32) -> void {
     naBegin()
     if ne_tmp == null {
         ne_tmp = calloc(80, 8) as ptr<f64>
@@ -698,63 +753,43 @@ function naEzTree(kind: i32, c0: i32, c1: i32, c2: i32, leaves: i32, spread: f64
     }
     let trunk: ptr<f64> = ezSection(0, 0)
     let trunkR: f64 = trunk[6] * k
-    if lod == 0 {
+    # One mesh for every distance. The triangles are in the order the renderer cuts them: the trunk, the
+    # first level of branches, the rest, a core, then the leaves.
+    na_prog = true
+    let mut endLevel2: i32 = 0
+    for pass in 0 to 4 {
         for b in 0 to nb {
             let level: i32 = ezBranchLevel(b)
             if level > meshTo {
                 continue
             }
-            if level == 0 {
+            if pass == 0 and level == 0 {
                 naEzBranch(b, 4, 5, bark, 0.03, true)
-            } elif level == 1 {
+            } elif pass == 1 and level == 1 {
                 naEzBranch(b, if ezEvergreen() { 2 } else { 3 }, if ezEvergreen() { 3 } else { 4 }, bark, 0.03, false)
-            } elif level == 2 {
-                naEzBranch(b, if meshTo > 2 { 2 } else { 1 }, 3, bark, 0.025, false)
-            } else {
+            } elif pass == 2 and level == 2 {
+                naEzBranch(b, 1, 3, bark, 0.025, false)
+            } elif pass == 3 and level > 2 {
                 naEzBranch(b, 1, 3, bark, 0.02, false)
             }
         }
-        if withLeaves {
-            for i in 0 to nl {
-                naEzLeaf(i, grow, aspect, leaf)
-            }
+        if pass == 0 {
+            na_tri0 = na_nt
+        } elif pass == 1 {
+            na_tri1 = na_nt
+        } elif pass == 2 {
+            endLevel2 = na_nt
         }
-        return
     }
-    # the simplified tree
-    let crownLow: f64 = if withLeaves { low * k } else { height * 0.5 }
+    na_tri2 = na_nt
     if !withLeaves {
-        # a bare tree: the trunk and its first branches
-        for b in 0 to nb {
-            if ezBranchLevel(b) == 0 {
-                naEzBranch(b, 2, 4, bark, 0.03, true)
-            } elif ezBranchLevel(b) == 1 {
-                naEzBranch(b, 1, 3, bark, 0.03, false)
-            }
-        }
-        return
+        # A bare tree is its branches: it loses its twigs with distance and keeps the rest.
+        na_tri0 = endLevel2
+        na_tri1 = endLevel2
     }
-    # The simplified tree keeps the outline of the full one: the trunk, a dark core where the crown is
-    # thickest, and one leaf in every `thin`, drawn larger to cover for the ones left out. EZ-Tree cuts
-    # its own levels of detail the same way.
-    let thin: i32 = 4
-    let bigger: f64 = 2.0
-    if ezEvergreen() {
-        naTube(0.0, -0.35, 0.0, trunkR * 1.4, 0.0, height * 0.97, 0.0, trunkR * 0.12, 4, naShade(bark, 0.8), bark)
-        # the core is a cone inside the needles, as wide as half their reach at its foot
-        let mut reach: f64 = 0.3
-        for i in 0 to nl {
-            let lf: ptr<f64> = ezLeaf(i)
-            let d: f64 = sqrt(lf[0] * lf[0] + lf[2] * lf[2]) * k
-            if d > reach {
-                reach = d
-            }
-        }
-        naTube(0.0, crownLow + 0.1 * (height - crownLow), 0.0, reach * 0.5, 0.0, height * 0.96, 0.0, 0.05, 5, naShade(leaf, 0.5), naShade(leaf, 0.72))
-    } else {
-        naTube(0.0, -0.35, 0.0, trunkR * 1.4, 0.0, ne_cy + 0.25 * ne_crown, 0.0, trunkR * 0.4, 4, naShade(bark, 0.8), bark)
-        # the core is as wide and as tall as half the reach of the leaves each way, so a narrow crown
-        # gets a narrow core
+    # The core: a dark shape where the crown is thickest. It is drawn once the leaves are thin, so the far
+    # tree is not see-through. A cone inside the needles of an evergreen, a lump inside a broadleaf crown.
+    if withLeaves {
         let mut wide: f64 = 0.3
         let mut tall: f64 = 0.3
         for i in 0 to nl {
@@ -773,43 +808,113 @@ function naEzTree(kind: i32, c0: i32, c1: i32, c2: i32, leaves: i32, spread: f64
                 tall = 0.0 - dy
             }
         }
-        naBlob(ne_cx, ne_cy, ne_cz, wide * 0.5, tall * 0.55, wide * 0.5, 1, 0.2, naShade(leaf, 0.6), 0.4, seed * 5 + 1)
+        if ezEvergreen() {
+            naTube(0.0, low * k + 0.1 * (height - low * k), 0.0, wide * 0.5, 0.0, height * 0.96, 0.0, 0.05, 5, naShade(leaf, 0.5), naShade(leaf, 0.72))
+        } else {
+            naBlob(ne_cx, ne_cy, ne_cz, wide * 0.5, tall * 0.55, wide * 0.5, 1, 0.2, naShade(leaf, 0.6), 0.4, seed * 5 + 1)
+        }
     }
-    let mut i: i32 = 0
-    while i < nl {
-        naEzLeaf(i, grow * bigger, aspect, leaf)
-        i = i + thin
+    na_leafTri0 = na_nt
+    na_leafVert0 = na_nv
+    if withLeaves {
+        # The leaves in an order whose every prefix is spread over the crown: each step moves on by a
+        # stride that shares no factor with the count and is near the golden section of it.
+        let mut stride: i32 = ((nl as f64) * 0.6180339887) as i32
+        if stride < 1 {
+            stride = 1
+        }
+        while naGcd(stride, nl) != 1 {
+            stride = stride + 1
+        }
+        let mut at: i32 = 0
+        for i in 0 to nl {
+            naEzLeaf(at, grow, aspect, leaf)
+            at = (at + stride) % nl
+        }
     }
+    # The outline for the far impostor: round the crown centre, in the plane of the picture, how far the
+    # tree reaches in each of RR_SIL directions. The farthest reach over four views an eighth of a turn
+    # apart and their mirror images is kept, since the impostor turns to face the camera.
+    let cyo: f64 = if withLeaves { ne_cy } else { height * 0.55 }
+    let top0: f64 = na_maxy as f64
+    na_sil[0] = (cyo / top0) as f32
+    for q in 0 to RR_SIL {
+        na_sil[1 + q] = 0.0
+    }
+    for view in 0 to 4 {
+        let va: f64 = 0.7853981634 * (view as f64)
+        for side in 0 to 2 {
+            let sg: f64 = if side == 0 { 1.0 } else { -1.0 }
+            for q in 0 to RR_SIL {
+                let a: f64 = 6.283185307179586 * (q as f64) / (RR_SIL as f64)
+                let ca: f64 = cos(a)
+                let sa: f64 = sin(a)
+                let mut reach: f64 = 0.0
+                for v in 0 to na_nv {
+                    let h: f64 = sg * ((na_v[v * 3] as f64) * cos(va) + (na_v[v * 3 + 2] as f64) * sin(va))
+                    let y: f64 = (na_v[v * 3 + 1] as f64) - cyo
+                    let along: f64 = h * ca + y * sa
+                    let across: f64 = y * ca - h * sa
+                    # inside a wedge of 11 degrees each way
+                    if along > 0.0 and across < along * 0.2 and across > 0.0 - along * 0.2 and along > reach {
+                        reach = along
+                    }
+                }
+                let r: f32 = (reach * 0.96 / top0) as f32
+                if r > na_sil[1 + q] {
+                    na_sil[1 + q] = r
+                }
+            }
+        }
+    }
+    # every second direction is drawn in, so the outline is ragged like the leaves it stands for
+    # (a bare tree far more: its outline is the tips of its branches)
+    for q in 0 to RR_SIL {
+        if (q & 1) == 1 {
+            na_sil[1 + q] = na_sil[1 + q] * (if withLeaves { 0.74 } else { 0.5 })
+        }
+    }
+    na_hasSil = true
+}
+
+function naGcd(a: i32, b: i32) -> i32 {
+    let mut x: i32 = a
+    let mut y: i32 = b
+    while y != 0 {
+        let t: i32 = x % y
+        x = y
+        y = t
+    }
+    return x
 }
 
 # The tree species of the world, each from a preset of EZ-Tree with the child and leaf counts cut to the
 # triangle budget of a template. Leaves are grown larger to make up for their number.
-function naEzSpecies(sp: i32, lod: i32) -> void {
+function naEzSpecies(sp: i32) -> void {
     if sp == NK_OAK {
-        naEzTree(EZ_OAK, 5, 3, 2, 6, 1.0, 11.5, 2, 2.5, 0.85, naRgb(0.26, 0.19, 0.13, 255), naRgb(0.21, 0.37, 0.10, 1), 0, lod)
+        naEzTree(EZ_OAK, 5, 3, 2, 6, 1.0, 11.5, 2, 2.5, 0.85, naRgb(0.26, 0.19, 0.13, 255), naRgb(0.21, 0.37, 0.10, 1), 0)
     } elif sp == NK_BIRCH {
-        naEzTree(EZ_ASPEN, 9, 3, 0, 9, 1.0, 12.5, 2, 1.9, 0.9, naRgb(0.80, 0.80, 0.75, 255), naRgb(0.36, 0.50, 0.14, 1), 0, lod)
+        naEzTree(EZ_ASPEN, 9, 3, 0, 9, 1.0, 12.5, 2, 1.9, 0.9, naRgb(0.80, 0.80, 0.75, 255), naRgb(0.36, 0.50, 0.14, 1), 0)
     } elif sp == NK_POPLAR {
         # the aspen with its branches held close to the trunk and starting low: a column
         ezStartNext(0.16)
-        naEzTree(EZ_ASPEN, 14, 2, 0, 7, 0.27, 18.5, 2, 1.7, 0.85, naRgb(0.34, 0.31, 0.25, 255), naRgb(0.17, 0.34, 0.11, 1), 3, lod)
+        naEzTree(EZ_ASPEN, 14, 2, 0, 7, 0.27, 18.5, 2, 1.7, 0.85, naRgb(0.34, 0.31, 0.25, 255), naRgb(0.17, 0.34, 0.11, 1), 3)
     } elif sp == NK_PINE {
-        naEzTree(EZ_PINE, 30, 0, 0, 16, 1.0, 14.0, 1, 3.2, 0.62, naRgb(0.36, 0.22, 0.14, 255), naRgb(0.12, 0.29, 0.14, 1), 0, lod)
+        naEzTree(EZ_PINE, 30, 0, 0, 16, 1.0, 14.0, 1, 3.2, 0.62, naRgb(0.36, 0.22, 0.14, 255), naRgb(0.12, 0.29, 0.14, 1), 0)
     } elif sp == NK_SPRUCE {
-        naEzTree(EZ_PINE_LARGE, 36, 0, 0, 14, 1.0, 17.0, 1, 2.1, 0.62, naRgb(0.23, 0.17, 0.12, 255), naRgb(0.07, 0.22, 0.13, 1), 0, lod)
+        naEzTree(EZ_PINE_LARGE, 36, 0, 0, 14, 1.0, 17.0, 1, 2.1, 0.62, naRgb(0.23, 0.17, 0.12, 255), naRgb(0.07, 0.22, 0.13, 1), 0)
     } elif sp == NK_DEAD {
-        naEzTree(EZ_OAK, 5, 3, 2, 0, 1.0, 9.0, 3, 1.0, 0.8, naRgb(0.36, 0.33, 0.30, 255), naRgb(0.3, 0.3, 0.3, 1), 5, lod)
+        naEzTree(EZ_OAK, 5, 3, 2, 0, 1.0, 9.0, 3, 1.0, 0.8, naRgb(0.36, 0.33, 0.30, 255), naRgb(0.3, 0.3, 0.3, 1), 5)
     } else {
-        naEzTree(EZ_BUSH, 6, 3, 2, 4, 1.0, 2.3, 2, 2.1, 0.85, naRgb(0.24, 0.19, 0.13, 255), naRgb(0.20, 0.36, 0.12, 1), 0, lod)
+        naEzTree(EZ_BUSH, 6, 3, 2, 4, 1.0, 2.3, 2, 2.1, 0.85, naRgb(0.24, 0.19, 0.13, 255), naRgb(0.20, 0.36, 0.12, 1), 0)
     }
 }
 
-# A full tree and its simplified mesh, with the billboard shape.
+# A tree: one mesh for every distance (see RrTemplate.anchor) and its outline for the impostor. Every leaf
+# is drawn to lodNear metres.
 function naMakeTree(sp: i32, lodNear: f64, bill: i32, crownLo: f64, crownW: f64) -> ptr<RrTemplate> {
-    naEzSpecies(sp, 1)
-    let l1: ptr<RrTemplate> = naFinish(null, 0.0, 3, bill, crownLo, crownW)
-    naEzSpecies(sp, 0)
-    return naFinish(l1, lodNear, 3, bill, crownLo, crownW)
+    naEzSpecies(sp)
+    return naFinish(null, lodNear, 3, bill, crownLo, crownW)
 }
 
 # ---- ground cover ---------------------------------------------------------------------------------------
@@ -1190,13 +1295,13 @@ export function naInit() -> void {
     naBuildIco()
     naBuildDetail()
     na_tpl = calloc(NK_COUNT as i64, 8) as ptr<ptr<RrTemplate>>
-    na_tpl[NK_OAK] = naMakeTree(NK_OAK, 34.0, 1, 0.34, 1.0)
-    na_tpl[NK_BIRCH] = naMakeTree(NK_BIRCH, 32.0, 1, 0.36, 0.85)
-    na_tpl[NK_SPRUCE] = naMakeTree(NK_SPRUCE, 34.0, 0, 0.0, 0.0)
-    na_tpl[NK_PINE] = naMakeTree(NK_PINE, 34.0, 1, 0.58, 0.95)
-    na_tpl[NK_POPLAR] = naMakeTree(NK_POPLAR, 34.0, 1, 0.22, 1.0)
-    na_tpl[NK_DEAD] = naMakeTree(NK_DEAD, 40.0, 0, 0.0, 0.0)
-    na_tpl[NK_SHRUB] = naMakeTree(NK_SHRUB, 30.0, 0, 0.0, 0.0)
+    na_tpl[NK_OAK] = naMakeTree(NK_OAK, 26.0, 1, 0.34, 1.0)
+    na_tpl[NK_BIRCH] = naMakeTree(NK_BIRCH, 26.0, 1, 0.36, 0.85)
+    na_tpl[NK_SPRUCE] = naMakeTree(NK_SPRUCE, 26.0, 0, 0.0, 0.0)
+    na_tpl[NK_PINE] = naMakeTree(NK_PINE, 26.0, 1, 0.58, 0.95)
+    na_tpl[NK_POPLAR] = naMakeTree(NK_POPLAR, 26.0, 1, 0.22, 1.0)
+    na_tpl[NK_DEAD] = naMakeTree(NK_DEAD, 26.0, 0, 0.0, 0.0)
+    na_tpl[NK_SHRUB] = naMakeTree(NK_SHRUB, 16.0, 0, 0.0, 0.0)
     na_tpl[NK_GRASS] = naGround(NK_GRASS)
     na_tpl[NK_FERN] = naGround(NK_FERN)
     na_tpl[NK_FLOWERS] = naGround(NK_FLOWERS)
@@ -1240,7 +1345,14 @@ export function naTriangles(kind: i32) -> i32 {
     return na_tpl[kind].nt
 }
 
+# Triangles of the simplest mesh drawn for a kind: the second template where there is one, and for a tree
+# with one mesh the trunk, the core and the smallest share of the leaves (0.10).
 export function naLodTriangles(kind: i32) -> i32 {
+    let t: ptr<RrTemplate> = na_tpl[kind]
+    if t.anchor != null {
+        let leaves: i32 = (t.nv - t.leafVert0) / 4
+        return t.tri0 + (t.leafTri0 - t.tri2) + 2 * (((leaves as f64) * 0.10) as i32 + 1)
+    }
     let l: ptr<RrTemplate> = na_tpl[kind].lod1
     if l == null {
         return 0

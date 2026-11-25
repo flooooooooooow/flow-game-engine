@@ -43,7 +43,8 @@ export function wiDryMu(id: i32) -> f64 {
         return 0.62
     }
     if id == SURF_GRASS {
-        return 0.55
+        # dry grass on firm ground: road tests give a braking deceleration of 0.35 to 0.55 g
+        return 0.45
     }
     if id == SURF_SAND {
         return 0.6

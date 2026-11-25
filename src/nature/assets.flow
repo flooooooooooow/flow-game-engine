@@ -737,8 +737,8 @@ function naEzTree(kind: i32, c0: i32, c1: i32, c2: i32, leaves: i32, spread: f64
     # The simplified tree keeps the outline of the full one: the trunk, a dark core where the crown is
     # thickest, and one leaf in every `thin`, drawn larger to cover for the ones left out. EZ-Tree cuts
     # its own levels of detail the same way.
-    let thin: i32 = 3
-    let bigger: f64 = 1.75
+    let thin: i32 = 4
+    let bigger: f64 = 2.0
     if ezEvergreen() {
         naTube(0.0, -0.35, 0.0, trunkR * 1.4, 0.0, height * 0.97, 0.0, trunkR * 0.12, 4, naShade(bark, 0.8), bark)
         # the core is a cone inside the needles, as wide as half their reach at its foot

@@ -15,11 +15,12 @@ import world.weather { wwSet }
 import world.stream { wmDrawn }
 import world.objects { woInstances }
 import world.road { wrNodeX, wrNodeZ, wrNodeHeading, wrRoadStart }
-import render.raster { rr_now_ms, rr_set_size, rr_set_post, rr_set_threads, rr_stage_ms }
+import render.raster { rr_gpu_ms, rr_now_ms, rr_set_size, rr_set_post, rr_set_threads, rr_stage_ms }
 
 const FULLR: f64 = 150.0
 
 extern {
+    function printf(fmt: string, ...) -> i32
     function calloc(n: i64, size: i64) -> ptr<void>
 }
 
@@ -88,6 +89,9 @@ function runCase(ow: i32, oh: i32, view: i32, frames: i32) -> void {
     let mut sA: f64 = 0.0
     let mut sB: f64 = 0.0
     let mut sC: f64 = 0.0
+    let mut sG0: f64 = 0.0
+    let mut sG1: f64 = 0.0
+    let mut sG2: f64 = 0.0
     let mut tris: i32 = 0
     for f in 0 to frames + 24 {
         let px: f64 = cx + ux * speed * (f as f64)
@@ -107,6 +111,9 @@ function runCase(ow: i32, oh: i32, view: i32, frames: i32) -> void {
             sA = sA + rr_stage_ms(0)
             sB = sB + rr_stage_ms(1)
             sC = sC + rr_stage_ms(2)
+            sG0 = sG0 + rr_gpu_ms(1)
+            sG1 = sG1 + rr_gpu_ms(2)
+            sG2 = sG2 + rr_gpu_ms(3)
         }
     }
     sortSmall(times, frames)
@@ -129,6 +136,7 @@ function runCase(ow: i32, oh: i32, view: i32, frames: i32) -> void {
     println(tris)
     println(wmDrawn())
     println(woInstances())
+    printf("   %d x %d view %d: Metal encode %.2f ms, GPU %.2f ms, wait %.2f ms\n", ow, oh, view, sG0 / fd, sG1 / fd, sG2 / fd)
 }
 
 function main() -> i32 {

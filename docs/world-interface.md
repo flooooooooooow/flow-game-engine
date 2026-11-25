@@ -35,7 +35,7 @@ ice ignore rain. Rolling resistance is an absolute coefficient. Sinkage is in me
 | Asphalt | 1 | 1.00 | 0.62 | 0.012 (0.014 wet) | 0 |
 | Gravel | 3 | 0.72 | 0.85 | 0.025 | 0.010 |
 | Dirt | 4 | 0.62 | 0.72 | 0.035 | 0.025 |
-| Grass | 0 | 0.55 | 0.65 | 0.055 | 0.015 |
+| Grass | 0 | 0.45 | 0.65 | 0.055 | 0.015 |
 | Sand | 7 | 0.60 | 0.80 | 0.080 | 0.040 |
 | Rock | 5 | 0.80 | 0.70 | 0.030 | 0 |
 | Snow | 6 | 0.28 | 0.90 | 0.050 | 0.060 |

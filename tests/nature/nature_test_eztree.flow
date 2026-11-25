@@ -1,0 +1,142 @@
+# The EZ-Tree skeleton generator (nature.eztree).
+#  1. The random numbers equal those of src/lib/rng.js of EZ-Tree (values from the JavaScript original).
+#  2. The branch and leaf counts follow from the child counts: a deciduous branch also continues from its
+#     tip, and every branch of the last level carries its leaves and one more at the tip.
+#  3. The same arguments give the same tree, and another seed gives another.
+#  4. The trunk rises, sections thin toward the tip, and no child starts below its start fraction.
+#  5. An evergreen has one level of branches, shorter toward the top, and no leaf at a tip.
+#  6. Leaf sizes stay inside the size and variance of the preset.
+#   flow run tests/nature/nature_test_eztree.flow
+import nature.eztree { ezGenerate, ezRandomAt, ezBranchCount, ezBranchLevel, ezBranchSections, ezSection, ezLeafCount, ezLeaf, ezEvergreen, EZ_OAK, EZ_PINE, EZ_ASPEN }
+
+let mut fails: i32 = 0
+
+function check(ok: bool, what: string) -> void {
+    if ok {
+        println("ok   " + what)
+    } else {
+        println("FAIL " + what)
+        fails = fails + 1
+    }
+}
+
+function near(a: f64, b: f64) -> bool {
+    let d: f64 = a - b
+    return d < 1.0e-9 and d > -1.0e-9
+}
+
+function levelCount(level: i32) -> i32 {
+    let mut n: i32 = 0
+    for b in 0 to ezBranchCount() {
+        if ezBranchLevel(b) == level {
+            n = n + 1
+        }
+    }
+    return n
+}
+
+function main() -> i32 {
+    # 1. node: new RNG(35729), five calls of random()
+    check(near(ezRandomAt(35729, 1), 0.925737335347) and near(ezRandomAt(35729, 2), 0.001972383121) and near(ezRandomAt(35729, 3), 0.291409873404) and near(ezRandomAt(35729, 4), 0.660299877869) and near(ezRandomAt(35729, 5), 0.557702001650), "random numbers equal the original for seed 35729")
+
+    # 2. oak with 5, 3 and 2 children and 6 leaves
+    ezGenerate(EZ_OAK, 5, 3, 2, 6, 0, 1.0)
+    println("oak: branches of level 0, 1, 2, 3 and leaves:")
+    println(levelCount(0))
+    println(levelCount(1))
+    println(levelCount(2))
+    println(levelCount(3))
+    println(ezLeafCount())
+    check(levelCount(0) == 1 and levelCount(1) == 6 and levelCount(2) == 24 and levelCount(3) == 72, "oak branch counts are 1, 5 + 1, 6 x 3 + 6 and 24 x 2 + 24")
+    check(ezLeafCount() == 72 * 7, "every twig has its 6 leaves and one at the tip")
+
+    # 3. repeatable
+    let a: ptr<f64> = ezLeaf(100)
+    let ax: f64 = a[0]
+    let ay: f64 = a[1]
+    ezGenerate(EZ_OAK, 5, 3, 2, 6, 0, 1.0)
+    let b: ptr<f64> = ezLeaf(100)
+    check(b[0] == ax and b[1] == ay, "the same arguments give the same tree")
+    ezGenerate(EZ_OAK, 5, 3, 2, 6, 1, 1.0)
+    let c: ptr<f64> = ezLeaf(100)
+    check(c[0] != ax or c[1] != ay, "another seed gives another tree")
+
+    # 4. shape of the oak
+    ezGenerate(EZ_OAK, 5, 3, 2, 6, 0, 1.0)
+    let n0: i32 = ezBranchSections(0)
+    let foot: ptr<f64> = ezSection(0, 0)
+    let tip: ptr<f64> = ezSection(0, n0 - 1)
+    println("oak trunk: sections, height of the tip, radius at the foot and the tip:")
+    println(n0)
+    println(tip[1])
+    println(foot[6])
+    println(tip[6])
+    check(n0 == 9 and tip[1] > 30.0 and tip[1] <= 37.25, "the trunk has 8 steps and rises most of its 37.24 units")
+    check(near(foot[6], 1.41) and tip[6] < foot[6] * 0.3 and tip[6] > 0.0, "the trunk thins from 1.41 by its taper of 0.73")
+    let mut lowest: f64 = 1.0e9
+    for br in 0 to ezBranchCount() {
+        if ezBranchLevel(br) == 1 {
+            let o: ptr<f64> = ezSection(br, 0)
+            if o[1] < lowest {
+                lowest = o[1]
+            }
+        }
+    }
+    println("lowest first branch (the preset starts them at 0.49 of the trunk):")
+    println(lowest)
+    check(lowest > 0.40 * tip[1], "no first branch starts in the lower part of the trunk")
+
+    # 6. leaf sizes: 2.5 with a variance of 0.7
+    let mut smallest: f64 = 1.0e9
+    let mut largest: f64 = 0.0
+    for i in 0 to ezLeafCount() {
+        let lf: ptr<f64> = ezLeaf(i)
+        if lf[6] < smallest {
+            smallest = lf[6]
+        }
+        if lf[6] > largest {
+            largest = lf[6]
+        }
+    }
+    println("leaf size, smallest and largest:")
+    println(smallest)
+    println(largest)
+    check(smallest >= 2.5 * 0.3 - 1.0e-9 and largest <= 2.5 * 1.7 + 1.0e-9 and largest - smallest > 2.0, "leaf sizes span 2.5 times 0.3 to 1.7")
+
+    # 5. pine with 30 branches and 16 leaves
+    ezGenerate(EZ_PINE, 30, 0, 0, 16, 0, 1.0)
+    check(ezEvergreen() and ezBranchCount() == 31 and ezLeafCount() == 30 * 16, "a pine has its trunk, 30 branches and 16 leaves on each")
+    # a branch that starts higher is shorter: length 23.87 times one less its start
+    let mut lowLen: f64 = 0.0
+    let mut highLen: f64 = 0.0
+    let mut lowY: f64 = 1.0e9
+    let mut highY: f64 = -1.0e9
+    for br in 1 to ezBranchCount() {
+        let n: i32 = ezBranchSections(br)
+        let o: ptr<f64> = ezSection(br, 0)
+        let e: ptr<f64> = ezSection(br, n - 1)
+        let len: f64 = sqrt((e[0] - o[0]) * (e[0] - o[0]) + (e[1] - o[1]) * (e[1] - o[1]) + (e[2] - o[2]) * (e[2] - o[2]))
+        if o[1] < lowY {
+            lowY = o[1]
+            lowLen = len
+        }
+        if o[1] > highY {
+            highY = o[1]
+            highLen = len
+        }
+    }
+    println("pine: length of the lowest and of the highest branch:")
+    println(lowLen)
+    println(highLen)
+    check(lowLen > highLen * 3.0 and lowLen < 23.87 * 0.74, "pine branches shorten toward the top")
+
+    # the aspen has two levels
+    ezGenerate(EZ_ASPEN, 9, 3, 0, 9, 0, 1.0)
+    check(levelCount(1) == 10 and levelCount(2) == 40 and levelCount(3) == 0 and ezLeafCount() == 400, "an aspen has two levels: 10 branches, 40 twigs, 400 leaves")
+
+    if fails == 0 {
+        println("PASS nature_test_eztree")
+        return 0
+    }
+    return 1
+}

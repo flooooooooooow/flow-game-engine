@@ -1,15 +1,13 @@
 # @module nature.assets
 # Procedural meshes and textures for the world. Nothing here is loaded from a file.
 #
-# Trees are built from branching geometry: a tapered trunk with a flared foot, a hierarchy of
-# branches that split with a spread, bend toward the light and sag under gravity like the EZ-Tree
-# growth rules, and clusters of leaves. A cluster is a lumpy low-poly blob, ringed by smaller
-# satellites, whose vertex colours carry a baked ambient occlusion (darker toward the inside and
-# the underside) and a variation between neighbours. The generators follow the idea of an L-system
-# (Prusinkiewicz and Lindenmayer, "The Algorithmic Beauty of Plants", 1990): a rule that turns one
-# segment into its successors, here with a seeded random choice of angles and lengths. Each tree
-# has a full mesh and a simplified one (the trunk and a few clusters), and the renderer draws a
-# billboard whose two colours are measured from the model after that.
+# Trees are grown by nature.eztree, a port of the skeleton generator of EZ-Tree (Daniel Greenheck, MIT):
+# a trunk, branches that leave it at an angle in shuffled slots, turn, twist and bend toward the light,
+# and leaves along the last level. This module turns a skeleton into a mesh: the branches as tubes and
+# each leaf as a kite of two triangles, since the renderer has vertex colours and no textures. A leaf is
+# darker toward the middle of the crown and its normal leans away from the middle, so the crown is lit
+# as one volume. Each tree has a full mesh and a simplified one (the trunk and a few shapes fitted to the
+# leaves), and the renderer draws a billboard whose two colours are measured from the model after that.
 #
 # Vertex colours carry a class in the top byte: 255 plain, 1 foliage (takes the seasonal tint and
 # the snow), 2 window (lit at night), 4 lamp (glows at night). Template flags: bit 0 sway in the
@@ -17,6 +15,7 @@
 
 import world.noise { wnRand, wnClamp, wnSmooth }
 import render.raster { RrTemplate }
+import nature.eztree { ezGenerate, ezStartNext, ezApplyEuler, ezBranchCount, ezBranchLevel, ezBranchSections, ezSection, ezLeafCount, ezLeaf, ezEvergreen, EZ_OAK, EZ_ASPEN, EZ_PINE, EZ_PINE_LARGE, EZ_BUSH }
 
 extern {
     function calloc(n: i64, size: i64) -> ptr<void>
@@ -536,280 +535,281 @@ function naQuadN(ax: f64, ay: f64, az: f64, bx: f64, by: f64, bz: f64, cx: f64, 
 
 # ---- trees ----------------------------------------------------------------------------------------------
 
-# A leaf cluster: one clump with a few small satellites around it, so the crown breaks up into
-# separate masses instead of a single balloon. lod 1 uses one blob to stay cheap.
-function naLeafClump(cx: f64, cy: f64, cz: f64, r: f64, col: u32, seed: i32, lod: i32) -> void {
-    naBlob(cx, cy, cz, r, r * 0.85, r, 1, 0.26, naShade(col, 0.88 + 0.26 * naR(seed, 3)), 0.5, seed * 7 + 1)
-    if lod != 0 {
-        return
-    }
-    let n: i32 = 3
-    for i in 0 to n {
-        let a: f64 = 6.283185307179586 * (i as f64) / (n as f64) + 1.3 * naR(seed, 60 + i)
-        let off: f64 = r * (0.6 + 0.35 * naR(seed, 70 + i))
-        let rr: f64 = r * (0.48 + 0.22 * naR(seed, 80 + i))
-        naBlob(cx + cos(a) * off, cy + r * 0.3 * (naR(seed, 90 + i) - 0.3), cz + sin(a) * off, rr, rr * 0.8, rr, 0, 0.3, naShade(col, 0.82 + 0.34 * naR(seed, 95 + i)), 0.42, seed * 7 + i + 2)
-    }
-}
+# ---- trees from the EZ-Tree skeleton --------------------------------------------------------------------
 
-# One branch and its successors. A segment goes from (x, y, z) along (dx, dy, dz). It ends in a
-# leaf cluster when the depth is spent, otherwise it splits into children that spread around the
-# axis and bend toward the light. lod 0 is the full tree and lod 1 the simplified one.
-function naBranch(x: f64, y: f64, z: f64, dx: f64, dy: f64, dz: f64, len: f64, rad: f64, depth: i32, kids: i32, spread: f64, bark: u32, leaf: u32, clump: f64, seed: i32, lod: i32) -> void {
-    let ex: f64 = x + dx * len
-    let ey: f64 = y + dy * len
-    let ez: f64 = z + dz * len
-    let r1: f64 = rad * 0.62
-    if lod == 0 {
-        naTube(x, y, z, rad, ex, ey, ez, r1, 5 - (3 - depth) / 2, naShade(bark, 0.9 + 0.2 * naR(seed, 1)), naShade(bark, 0.9 + 0.2 * naR(seed, 2)))
+let mut ne_scale: f64 = 1.0
+let mut ne_cx: f64 = 0.0
+let mut ne_cy: f64 = 0.0
+let mut ne_cz: f64 = 0.0
+let mut ne_crown: f64 = 1.0
+let mut ne_tmp: ptr<f64> = null
+
+# One branch of the skeleton as a tube: `spans` steps along it and `sides` round it. Thin ends are kept
+# at least minR wide so a twig is still a few pixels at the distance the full mesh is drawn.
+function naEzBranch(b: i32, spans: i32, sides: i32, bark: u32, minR: f64, foot: bool) -> void {
+    let n: i32 = ezBranchSections(b)
+    let k: f64 = ne_scale
+    let o: ptr<f64> = ne_tmp
+    let mut rings: i32 = spans + 1
+    if rings > n {
+        rings = n
     }
-    if depth <= 0 {
-        naLeafClump(ex, ey + clump * 0.15, ez, clump, leaf, seed, lod)
+    if rings < 2 {
         return
     }
-    let mut k: i32 = 0
-    while k < kids {
-        let a: f64 = 6.283185307179586 * (k as f64) / (kids as f64) + 6.28 * naR(seed, 10 + k)
-        let sp: f64 = spread * (0.75 + 0.5 * naR(seed, 20 + k))
-        # a child leaves the axis by the spread angle, in the direction a around it, and bends up
-        let mut px: f64 = 0.0
-        let mut py: f64 = 0.0
-        let mut pz: f64 = 1.0
-        if dz > 0.9 or dz < -0.9 {
-            px = 1.0
-            pz = 0.0
+    let first: i32 = na_nv
+    if na_nv + rings * sides >= NA_MAXV - 2 {
+        return
+    }
+    for ri in 0 to rings {
+        let i: i32 = (ri * (n - 1)) / (rings - 1)
+        let sc: ptr<f64> = ezSection(b, i)
+        let mut r: f64 = sc[6] * k
+        if r < minR and ri < rings - 1 {
+            r = minR
         }
-        let mut ux: f64 = dy * pz - dz * py
-        let mut uy: f64 = dz * px - dx * pz
-        let mut uz: f64 = dx * py - dy * px
-        let ul: f64 = sqrt(ux * ux + uy * uy + uz * uz)
-        ux = ux / ul
-        uy = uy / ul
-        uz = uz / ul
-        let vx: f64 = dy * uz - dz * uy
-        let vy: f64 = dz * ux - dx * uz
-        let vz: f64 = dx * uy - dy * ux
-        let ca: f64 = cos(a)
-        let sa: f64 = sin(a)
-        let ss: f64 = sin(sp)
-        let cs: f64 = cos(sp)
-        let mut cx: f64 = dx * cs + ss * (ca * ux + sa * vx)
-        # EZ-Tree style growth rules: branches near the trunk rise toward the light, the outer twigs
-        # sag under gravity, and a small random gnarl keeps the silhouette from reading as a wire
-        # frame. depth is the levels still to come, so it is large near the trunk and one at a twig.
-        let lift: f64 = 0.18 * ((depth as f64) / 2.0)
-        let sag: f64 = 0.05 + 0.07 * (2.0 - (depth as f64))
-        let gnarl: f64 = 0.10 * (naR(seed, 40 + k) - 0.5)
-        let mut cy: f64 = dy * cs + ss * (ca * uy + sa * vy) + lift - sag + gnarl
-        let mut cz: f64 = dz * cs + ss * (ca * uz + sa * vz)
-        let cl: f64 = sqrt(cx * cx + cy * cy + cz * cz)
-        cx = cx / cl
-        cy = cy / cl
-        cz = cz / cl
-        naBranch(ex, ey, ez, cx, cy, cz, len * (0.62 + 0.18 * naR(seed, 30 + k)), r1 * 0.8, depth - 1, kids, spread, bark, leaf, clump, seed * 3 + k + 11, lod)
-        k = k + 1
+        if r < minR * 0.35 {
+            r = minR * 0.35
+        }
+        let mut y: f64 = sc[1] * k
+        if foot and ri == 0 {
+            # the foot flares and goes into the ground, so a tree on a slope has no gap under it
+            r = r * 1.5
+            y = y - 0.35
+        }
+        let shade: f64 = 0.82 + 0.3 * naR(b * 7 + ri, 3)
+        for j in 0 to sides {
+            let a: f64 = 6.283185307179586 * (j as f64) / (sides as f64)
+            ezApplyEuler(sc[3], sc[4], sc[5], cos(a), 0.0, sin(a), o)
+            naVert(sc[0] * k + o[0] * r, y + o[1] * r, sc[2] * k + o[2] * r, o[0], o[1], o[2], naShade(bark, shade))
+        }
+    }
+    for ri in 0 to rings - 1 {
+        for j in 0 to sides {
+            let v1: i32 = first + ri * sides + j
+            let v2: i32 = first + ri * sides + (j + 1) % sides
+            naTri(v1, v1 + sides, v2)
+            naTri(v2, v1 + sides, v2 + sides)
+        }
     }
 }
 
-# Fills the builder with one species at one level of detail.
-function naSpecies(sp: i32, lod: i32) -> void {
+# One leaf of the skeleton as a kite of two triangles. EZ-Tree draws a leaf as a textured card. Here it is
+# a flat shape in one colour, darker toward the middle of the crown and lighter at its edge, with a
+# normal that leans away from the middle so the crown is lit as one volume.
+function naEzLeaf(i: i32, grow: f64, aspect: f64, leaf: u32) -> void {
+    let lf: ptr<f64> = ezLeaf(i)
+    let k: f64 = ne_scale
+    let o: ptr<f64> = ne_tmp
+    let len: f64 = lf[6] * k * grow
+    let wid: f64 = len * aspect
+    let ox: f64 = lf[0] * k
+    let oy: f64 = lf[1] * k
+    let oz: f64 = lf[2] * k
+    let dx: f64 = ox - ne_cx
+    let dy: f64 = oy - ne_cy
+    let dz: f64 = oz - ne_cz
+    let depth: f64 = wnClamp(sqrt(dx * dx + dy * dy + dz * dz) / ne_crown, 0.0, 1.0)
+    let col: u32 = naShade(leaf, (0.70 + 0.38 * depth + 0.10 * dy / ne_crown) * (0.9 + 0.22 * naR(i, 17)))
+    ezApplyEuler(lf[3], lf[4], lf[5], 0.0, 0.0, 1.0, o)
+    let nx: f64 = o[0] * 0.35
+    let ny: f64 = o[1] * 0.35
+    let nz: f64 = o[2] * 0.35
+    if na_nv + 4 >= NA_MAXV - 2 {
+        return
+    }
+    let first: i32 = na_nv
+    for c in 0 to 4 {
+        let mut lx: f64 = 0.0
+        let mut ly: f64 = 0.0
+        if c == 1 {
+            lx = 0.0 - wid * 0.5
+            ly = len * 0.5
+        } elif c == 2 {
+            ly = len
+        } elif c == 3 {
+            lx = wid * 0.5
+            ly = len * 0.5
+        }
+        ezApplyEuler(lf[3], lf[4], lf[5], lx, ly, 0.0, o)
+        let px: f64 = ox + o[0]
+        let py: f64 = oy + o[1]
+        let pz: f64 = oz + o[2]
+        naVert(px, py, pz, nx + (px - ne_cx) / ne_crown, ny + (py - ne_cy) / ne_crown + 0.25, nz + (pz - ne_cz) / ne_crown, col)
+    }
+    naTri(first, first + 1, first + 2)
+    naTri(first, first + 2, first + 3)
+}
+
+# Fills the builder with one tree grown by nature.eztree. lod 0 is the full tree: the branches down to
+# level meshTo as tubes and every leaf. lod 1 is the trunk and a few shapes fitted to the leaves.
+function naEzTree(kind: i32, c0: i32, c1: i32, c2: i32, leaves: i32, spread: f64, height: f64, meshTo: i32, grow: f64, aspect: f64, bark: u32, leaf: u32, seed: i32, lod: i32) -> void {
     naBegin()
-    na_seed = 11 + sp * 17
+    if ne_tmp == null {
+        ne_tmp = calloc(80, 8) as ptr<f64>
+    }
+    ezGenerate(kind, c0, c1, c2, leaves, seed, spread)
+    let nb: i32 = ezBranchCount()
+    let nl: i32 = ezLeafCount()
+    # the height of the skeleton, and the middle and the reach of its leaves
+    let mut top: f64 = 0.001
+    for b in 0 to nb {
+        let n: i32 = ezBranchSections(b)
+        let sc: ptr<f64> = ezSection(b, n - 1)
+        if sc[1] > top {
+            top = sc[1]
+        }
+    }
+    let mut sx: f64 = 0.0
+    let mut sy: f64 = 0.0
+    let mut sz: f64 = 0.0
+    let mut low: f64 = 1.0e9
+    for i in 0 to nl {
+        let lf: ptr<f64> = ezLeaf(i)
+        sx = sx + lf[0]
+        sy = sy + lf[1]
+        sz = sz + lf[2]
+        if lf[1] + lf[6] > top {
+            top = lf[1] + lf[6]
+        }
+        if lf[1] < low {
+            low = lf[1]
+        }
+    }
+    let k: f64 = height / top
+    ne_scale = k
+    let withLeaves: bool = nl > 0 and leaves > 0
+    if withLeaves {
+        ne_cx = sx / (nl as f64) * k
+        ne_cy = sy / (nl as f64) * k
+        ne_cz = sz / (nl as f64) * k
+        let mut far: f64 = 0.001
+        for i in 0 to nl {
+            let lf: ptr<f64> = ezLeaf(i)
+            let dx: f64 = lf[0] * k - ne_cx
+            let dy: f64 = lf[1] * k - ne_cy
+            let dz: f64 = lf[2] * k - ne_cz
+            let d: f64 = sqrt(dx * dx + dy * dy + dz * dz)
+            if d > far {
+                far = d
+            }
+        }
+        ne_crown = far
+    }
+    let trunk: ptr<f64> = ezSection(0, 0)
+    let trunkR: f64 = trunk[6] * k
+    if lod == 0 {
+        for b in 0 to nb {
+            let level: i32 = ezBranchLevel(b)
+            if level > meshTo {
+                continue
+            }
+            if level == 0 {
+                naEzBranch(b, 4, 5, bark, 0.03, true)
+            } elif level == 1 {
+                naEzBranch(b, if ezEvergreen() { 2 } else { 3 }, if ezEvergreen() { 3 } else { 4 }, bark, 0.03, false)
+            } elif level == 2 {
+                naEzBranch(b, if meshTo > 2 { 2 } else { 1 }, 3, bark, 0.025, false)
+            } else {
+                naEzBranch(b, 1, 3, bark, 0.02, false)
+            }
+        }
+        if withLeaves {
+            for i in 0 to nl {
+                naEzLeaf(i, grow, aspect, leaf)
+            }
+        }
+        return
+    }
+    # the simplified tree
+    let crownLow: f64 = if withLeaves { low * k } else { height * 0.5 }
+    if !withLeaves {
+        # a bare tree: the trunk and its first branches
+        for b in 0 to nb {
+            if ezBranchLevel(b) == 0 {
+                naEzBranch(b, 2, 4, bark, 0.03, true)
+            } elif ezBranchLevel(b) == 1 {
+                naEzBranch(b, 1, 3, bark, 0.03, false)
+            }
+        }
+        return
+    }
+    # The simplified tree keeps the outline of the full one: the trunk, a dark core where the crown is
+    # thickest, and one leaf in every `thin`, drawn larger to cover for the ones left out. EZ-Tree cuts
+    # its own levels of detail the same way.
+    let thin: i32 = 3
+    let bigger: f64 = 1.75
+    if ezEvergreen() {
+        naTube(0.0, -0.35, 0.0, trunkR * 1.4, 0.0, height * 0.97, 0.0, trunkR * 0.12, 4, naShade(bark, 0.8), bark)
+        # the core is a cone inside the needles, as wide as half their reach at its foot
+        let mut reach: f64 = 0.3
+        for i in 0 to nl {
+            let lf: ptr<f64> = ezLeaf(i)
+            let d: f64 = sqrt(lf[0] * lf[0] + lf[2] * lf[2]) * k
+            if d > reach {
+                reach = d
+            }
+        }
+        naTube(0.0, crownLow + 0.1 * (height - crownLow), 0.0, reach * 0.5, 0.0, height * 0.96, 0.0, 0.05, 5, naShade(leaf, 0.5), naShade(leaf, 0.72))
+    } else {
+        naTube(0.0, -0.35, 0.0, trunkR * 1.4, 0.0, ne_cy + 0.25 * ne_crown, 0.0, trunkR * 0.4, 4, naShade(bark, 0.8), bark)
+        # the core is as wide and as tall as half the reach of the leaves each way, so a narrow crown
+        # gets a narrow core
+        let mut wide: f64 = 0.3
+        let mut tall: f64 = 0.3
+        for i in 0 to nl {
+            let lf: ptr<f64> = ezLeaf(i)
+            let dx: f64 = lf[0] * k - ne_cx
+            let dz: f64 = lf[2] * k - ne_cz
+            let d: f64 = sqrt(dx * dx + dz * dz)
+            if d > wide {
+                wide = d
+            }
+            let dy: f64 = lf[1] * k - ne_cy
+            if dy > tall {
+                tall = dy
+            }
+            if 0.0 - dy > tall {
+                tall = 0.0 - dy
+            }
+        }
+        naBlob(ne_cx, ne_cy, ne_cz, wide * 0.5, tall * 0.55, wide * 0.5, 1, 0.2, naShade(leaf, 0.6), 0.4, seed * 5 + 1)
+    }
+    let mut i: i32 = 0
+    while i < nl {
+        naEzLeaf(i, grow * bigger, aspect, leaf)
+        i = i + thin
+    }
+}
+
+# The tree species of the world, each from a preset of EZ-Tree with the child and leaf counts cut to the
+# triangle budget of a template. Leaves are grown larger to make up for their number.
+function naEzSpecies(sp: i32, lod: i32) -> void {
     if sp == NK_OAK {
-        let bark: u32 = naRgb(0.26, 0.19, 0.13, 255)
-        let leaf: u32 = naRgb(0.20, 0.36, 0.09, 1)
-        if lod == 0 {
-            # trunk with a flared foot, bent a little
-            naTube(0.0, -0.25, 0.0, 0.62, 0.0, 0.6, 0.0, 0.36, 6, naShade(bark, 0.7), bark)
-            naTube(0.0, 0.6, 0.0, 0.36, 0.12, 2.3, 0.05, 0.27, 6, bark, naShade(bark, 1.1))
-            naTube(0.12, 2.3, 0.05, 0.27, 0.05, 3.9, -0.1, 0.20, 5, naShade(bark, 1.1), bark)
-            for m in 0 to 5 {
-                let a: f64 = 1.2566370614359172 * (m as f64) + 0.5 * naR(m, 50)
-                let el: f64 = 0.75 + 0.35 * naR(m, 51)
-                naBranch(0.07, 2.4 + 0.35 * (m as f64), 0.0, sin(el) * cos(a), cos(el), sin(el) * sin(a), 1.9 + 0.8 * naR(m, 52), 0.15, 2, 2, 0.6, bark, leaf, 1.35 + 0.3 * naR(m, 53), 100 + m, 0)
-            }
-            naBlob(0.0, 4.9, -0.1, 2.0, 1.6, 2.0, 1, 0.2, naShade(leaf, 1.1), 0.45, 77)
-        } else {
-            naTube(0.0, -0.2, 0.0, 0.5, 0.0, 3.0, 0.0, 0.26, 4, naShade(bark, 0.8), bark)
-            naBlob(0.0, 5.6, 0.0, 3.4, 2.6, 3.4, 0, 0.25, naShade(leaf, 1.05), 0.5, 21)
-            naBlob(2.4, 4.2, 0.7, 2.2, 1.7, 2.2, 0, 0.25, leaf, 0.5, 22)
-            naBlob(-2.3, 4.4, -0.9, 2.2, 1.7, 2.2, 0, 0.25, naShade(leaf, 0.9), 0.5, 23)
-            naBlob(0.3, 4.0, 2.4, 2.0, 1.5, 2.0, 0, 0.25, naShade(leaf, 0.95), 0.5, 24)
-        }
-        return
-    }
-    if sp == NK_BIRCH {
-        let white: u32 = naRgb(0.86, 0.85, 0.80, 255)
-        let dark: u32 = naRgb(0.12, 0.11, 0.10, 255)
-        let leaf: u32 = naRgb(0.34, 0.52, 0.14, 1)
-        if lod == 0 {
-            # a white trunk with dark bands, slightly curved
-            let mut y: f64 = -0.1
-            let mut x: f64 = 0.0
-            let mut z: f64 = 0.0
-            let mut seg: i32 = 0
-            while seg < 14 {
-                let y2: f64 = y + 0.34
-                let x2: f64 = x + 0.025 * sin((seg as f64) * 0.7)
-                let z2: f64 = z + 0.02 * cos((seg as f64) * 0.5)
-                let r0: f64 = 0.17 - 0.008 * (seg as f64)
-                let mut c: u32 = white
-                if (seg % 3) == 1 and naR(seg, 70) > 0.35 {
-                    c = naMix(white, dark, 0.8)
-                }
-                naTube(x, y, z, r0, x2, y2, z2, r0 - 0.008, 5, c, c)
-                x = x2
-                y = y2
-                z = z2
-                seg = seg + 1
-            }
-            for m in 0 to 6 {
-                let a: f64 = 1.0471975511965976 * (m as f64) + 0.4 * naR(m, 71)
-                let el: f64 = 0.45 + 0.25 * naR(m, 72)
-                naBranch(x * 0.3, 2.6 + 0.45 * (m as f64), z * 0.3, sin(el) * cos(a), cos(el), sin(el) * sin(a), 1.7 + 0.8 * naR(m, 73), 0.055, 1, 2, 0.55, white, leaf, 0.95 + 0.25 * naR(m, 74), 200 + m, 0)
-            }
-            naBlob(x, y + 0.7, z, 1.3, 1.5, 1.3, 1, 0.22, naShade(leaf, 1.1), 0.4, 78)
-        } else {
-            naTube(0.0, -0.1, 0.0, 0.17, 0.0, 5.0, 0.0, 0.09, 4, white, white)
-            naBlob(0.0, 6.2, 0.0, 1.9, 2.4, 1.9, 0, 0.25, naShade(leaf, 1.05), 0.5, 31)
-            naBlob(1.2, 4.6, 0.4, 1.4, 1.5, 1.4, 0, 0.25, leaf, 0.5, 32)
-            naBlob(-1.1, 4.9, -0.5, 1.4, 1.6, 1.4, 0, 0.25, naShade(leaf, 0.92), 0.5, 33)
-        }
-        return
-    }
-    if sp == NK_SPRUCE {
-        let bark: u32 = naRgb(0.24, 0.17, 0.12, 255)
-        let needle: u32 = naRgb(0.06, 0.20, 0.09, 1)
-        if lod == 0 {
-            naTube(0.0, -0.2, 0.0, 0.42, 0.0, 1.6, 0.0, 0.26, 6, naShade(bark, 0.8), bark)
-            naTube(0.0, 1.6, 0.0, 0.26, 0.0, 11.4, 0.0, 0.03, 5, bark, bark)
-            let tiers: i32 = 12
-            for i in 0 to tiers {
-                let t: f64 = (i as f64) / ((tiers - 1) as f64)
-                let y: f64 = 1.3 + 8.9 * t
-                let r: f64 = 0.30 + 2.35 * pow(1.0 - t, 0.85) * (0.92 + 0.16 * naR(i, 80))
-                let rot: f64 = 6.28 * naR(i, 81)
-                let m: i32 = 10
-                let top: i32 = naVert(0.0, y + 1.15 + 0.35 * (1.0 - t), 0.0, 0.0, 1.0, 0.0, naShade(needle, 1.15 + 0.1 * naR(i, 82)))
-                let first: i32 = na_nv
-                for k in 0 to m {
-                    let a: f64 = rot + 6.283185307179586 * (k as f64) / (m as f64)
-                    let rk: f64 = r * (1.0 - 0.24 * ((k % 2) as f64)) * (0.9 + 0.2 * naR(i * 13 + k, 83))
-                    # outer edge droops below the tier
-                    let col: u32 = naShade(needle, 0.62 + 0.30 * t + 0.14 * naR(i * 13 + k, 84))
-                    naVert(rk * cos(a), y - 0.42 * (0.4 + 0.6 * (1.0 - t)), rk * sin(a), cos(a) * 0.8, 0.55, sin(a) * 0.8, col)
-                }
-                let under: i32 = naVert(0.0, y - 0.2, 0.0, 0.0, -1.0, 0.0, naShade(needle, 0.4))
-                for k in 0 to m {
-                    naTri(top, first + k, first + (k + 1) % m)
-                    naTri(under, first + (k + 1) % m, first + k)
-                }
-            }
-        } else {
-            naTube(0.0, -0.2, 0.0, 0.4, 0.0, 9.0, 0.0, 0.05, 4, bark, bark)
-            for i in 0 to 4 {
-                let t: f64 = (i as f64) / 3.0
-                let y: f64 = 1.4 + 6.0 * t
-                let r: f64 = 0.4 + 2.2 * (1.0 - t)
-                let top: i32 = naVert(0.0, y + 3.0 - 1.2 * t, 0.0, 0.0, 1.0, 0.0, naShade(needle, 1.15))
-                let first: i32 = na_nv
-                for k in 0 to 7 {
-                    let a: f64 = 0.4 + 6.283185307179586 * (k as f64) / 7.0
-                    naVert(r * cos(a), y - 0.3, r * sin(a), cos(a) * 0.8, 0.5, sin(a) * 0.8, naShade(needle, 0.62 + 0.3 * t))
-                }
-                for k in 0 to 7 {
-                    naTri(top, first + k, first + (k + 1) % 7)
-                }
-            }
-        }
-        return
-    }
-    if sp == NK_PINE {
-        let bark: u32 = naRgb(0.34, 0.20, 0.12, 255)
-        let barkHi: u32 = naRgb(0.62, 0.36, 0.20, 255)
-        let needle: u32 = naRgb(0.14, 0.27, 0.12, 1)
-        if lod == 0 {
-            naTube(0.0, -0.25, 0.0, 0.50, 0.05, 1.5, 0.0, 0.30, 6, naShade(bark, 0.7), bark)
-            naTube(0.05, 1.5, 0.0, 0.30, 0.25, 6.5, 0.1, 0.22, 6, bark, naMix(bark, barkHi, 0.5))
-            naTube(0.25, 6.5, 0.1, 0.22, 0.1, 11.2, -0.2, 0.10, 5, naMix(bark, barkHi, 0.5), barkHi)
-            for m in 0 to 5 {
-                let a: f64 = 1.2566370614359172 * (m as f64) + 0.7 * naR(m, 90)
-                let y0: f64 = 7.0 + 0.8 * (m as f64)
-                let len: f64 = 2.2 + 0.8 * naR(m, 91)
-                let ex: f64 = 0.2 + cos(a) * len
-                let ez: f64 = sin(a) * len
-                naTube(0.2, y0, 0.0, 0.09, ex, y0 + 0.9, ez, 0.05, 4, bark, bark)
-                naLeafClump(ex, y0 + 1.05, ez, 1.0, needle, 300 + m, 0)
-            }
-            naLeafClump(0.1, 11.3, -0.2, 1.1, needle, 331, 0)
-            naTube(0.2, 3.0, 0.0, 0.05, 1.0, 3.5, 0.5, 0.02, 3, bark, bark)
-        } else {
-            naTube(0.0, -0.2, 0.0, 0.4, 0.15, 11.0, 0.0, 0.12, 4, bark, barkHi)
-            naBlob(0.8, 9.0, 0.5, 2.4, 1.0, 2.4, 0, 0.3, needle, 0.5, 41)
-            naBlob(-0.9, 10.4, -0.4, 2.0, 0.9, 2.0, 0, 0.3, naShade(needle, 1.1), 0.5, 42)
-            naBlob(0.1, 11.4, 0.1, 1.5, 0.8, 1.5, 0, 0.3, naShade(needle, 1.2), 0.5, 43)
-        }
-        return
-    }
-    if sp == NK_POPLAR {
-        let bark: u32 = naRgb(0.30, 0.25, 0.18, 255)
-        let leaf: u32 = naRgb(0.26, 0.42, 0.10, 1)
-        if lod == 0 {
-            naTube(0.0, -0.2, 0.0, 0.40, 0.0, 3.0, 0.0, 0.20, 5, naShade(bark, 0.8), bark)
-            let n: i32 = 7
-            for i in 0 to n {
-                let t: f64 = (i as f64) / ((n - 1) as f64)
-                let r: f64 = 1.05 - 0.45 * t * t
-                let jx: f64 = 0.25 * (naR(i, 95) - 0.5)
-                let jz: f64 = 0.25 * (naR(i, 96) - 0.5)
-                naBlob(jx, 3.6 + 9.4 * t, jz, r, 2.0, r, 1, 0.24, naShade(leaf, 0.85 + 0.35 * t), 0.5, 400 + i)
-            }
-        } else {
-            naTube(0.0, -0.2, 0.0, 0.35, 0.0, 3.0, 0.0, 0.18, 4, bark, bark)
-            naBlob(0.0, 5.0, 0.0, 1.1, 2.6, 1.1, 0, 0.2, naShade(leaf, 0.9), 0.5, 51)
-            naBlob(0.0, 9.5, 0.0, 1.0, 3.3, 1.0, 0, 0.2, naShade(leaf, 1.1), 0.5, 52)
-        }
-        return
-    }
-    if sp == NK_DEAD {
-        let bark: u32 = naRgb(0.36, 0.32, 0.27, 255)
-        let grey: u32 = naRgb(0.50, 0.47, 0.42, 255)
-        naTube(0.0, -0.2, 0.0, 0.46, 0.0, 1.2, 0.0, 0.30, 6, naShade(bark, 0.7), bark)
-        naTube(0.0, 1.2, 0.0, 0.30, 0.1, 6.5, 0.1, 0.07, 5, bark, grey)
-        let nb: i32 = 7
-        if lod == 1 {
-            nb = 3
-        }
-        for m in 0 to nb {
-            let a: f64 = 2.399963 * (m as f64) + 0.5
-            let el: f64 = 0.9 + 0.3 * naR(m, 97)
-            let y0: f64 = 2.2 + 0.55 * (m as f64)
-            naTube(0.05, y0, 0.0, 0.10, 0.05 + sin(el) * cos(a) * (1.5 + 0.5 * naR(m, 98)), y0 + cos(el) * 1.4 + 0.3, sin(el) * sin(a) * (1.5 + 0.5 * naR(m, 98)), 0.025, 4, bark, grey)
-        }
-        return
-    }
-    if sp == NK_SHRUB {
-        let leaf: u32 = naRgb(0.18, 0.34, 0.10, 1)
-        let n: i32 = 6
-        if lod == 1 {
-            n = 3
-        }
-        for i in 0 to n {
-            let a: f64 = 1.0471975511965976 * (i as f64)
-            let rr: f64 = 0.35 + 0.25 * naR(i, 99)
-            naBlob(cos(a) * 0.45 * (1.0 - 0.3 * ((i % 2) as f64)), 0.4 + 0.25 * naR(i, 100), sin(a) * 0.45, rr + 0.25, rr, rr + 0.25, 1, 0.3, naShade(leaf, 0.8 + 0.4 * naR(i, 101)), 0.55, 500 + i)
-        }
-        naBlob(0.0, 0.7, 0.0, 0.6, 0.5, 0.6, 1, 0.3, naShade(leaf, 1.1), 0.4, 520)
-        return
+        naEzTree(EZ_OAK, 5, 3, 2, 6, 1.0, 11.5, 2, 2.5, 0.85, naRgb(0.26, 0.19, 0.13, 255), naRgb(0.21, 0.37, 0.10, 1), 0, lod)
+    } elif sp == NK_BIRCH {
+        naEzTree(EZ_ASPEN, 9, 3, 0, 9, 1.0, 12.5, 2, 1.9, 0.9, naRgb(0.80, 0.80, 0.75, 255), naRgb(0.36, 0.50, 0.14, 1), 0, lod)
+    } elif sp == NK_POPLAR {
+        # the aspen with its branches held close to the trunk and starting low: a column
+        ezStartNext(0.16)
+        naEzTree(EZ_ASPEN, 14, 2, 0, 7, 0.27, 18.5, 2, 1.7, 0.85, naRgb(0.34, 0.31, 0.25, 255), naRgb(0.17, 0.34, 0.11, 1), 3, lod)
+    } elif sp == NK_PINE {
+        naEzTree(EZ_PINE, 30, 0, 0, 16, 1.0, 14.0, 1, 3.2, 0.62, naRgb(0.36, 0.22, 0.14, 255), naRgb(0.12, 0.29, 0.14, 1), 0, lod)
+    } elif sp == NK_SPRUCE {
+        naEzTree(EZ_PINE_LARGE, 36, 0, 0, 14, 1.0, 17.0, 1, 2.1, 0.62, naRgb(0.23, 0.17, 0.12, 255), naRgb(0.07, 0.22, 0.13, 1), 0, lod)
+    } elif sp == NK_DEAD {
+        naEzTree(EZ_OAK, 5, 3, 2, 0, 1.0, 9.0, 3, 1.0, 0.8, naRgb(0.36, 0.33, 0.30, 255), naRgb(0.3, 0.3, 0.3, 1), 5, lod)
+    } else {
+        naEzTree(EZ_BUSH, 6, 3, 2, 4, 1.0, 2.3, 2, 2.1, 0.85, naRgb(0.24, 0.19, 0.13, 255), naRgb(0.20, 0.36, 0.12, 1), 0, lod)
     }
 }
 
 # A full tree and its simplified mesh, with the billboard shape.
 function naMakeTree(sp: i32, lodNear: f64, bill: i32, crownLo: f64, crownW: f64) -> ptr<RrTemplate> {
-    naSpecies(sp, 1)
-    let l1: ptr<RrTemplate> = naFinish(null, 0.0, 1, bill, crownLo, crownW)
-    naSpecies(sp, 0)
-    return naFinish(l1, lodNear, 1, bill, crownLo, crownW)
+    naEzSpecies(sp, 1)
+    let l1: ptr<RrTemplate> = naFinish(null, 0.0, 3, bill, crownLo, crownW)
+    naEzSpecies(sp, 0)
+    return naFinish(l1, lodNear, 3, bill, crownLo, crownW)
 }
 
 # ---- ground cover ---------------------------------------------------------------------------------------

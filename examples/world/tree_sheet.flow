@@ -1,0 +1,93 @@
+# The tree species of the world side by side on a plain stage, headless: the full mesh of each in front
+# and its simplified mesh behind. Used for the picture in docs/nature.md and for looking at the trees
+# while they are tuned. The light is baked into the vertex colours here, with one sun and a sky term.
+#
+#   flow run examples/world/tree_sheet.flow
+#
+# Writes scratch/tree_sheet.ppm (2400 x 900). Convert with tools/nature_media.py.
+
+import nature.assets { naInit, naTemplate, naTriangles, naLodTriangles, naHeight, NK_OAK, NK_BIRCH, NK_POPLAR, NK_PINE, NK_SPRUCE, NK_DEAD, NK_SHRUB }
+import render.raster { RrTemplate, rr_init, rr_set_size, rr_set_post, rr_set_camera, rr_set_light, rr_set_sky, rr_set_sky_debug, rr_set_fog, rr_set_haze, rr_begin, rr_add_soup, rr_render, rr_resolve, rr_write_ppm, rr_pack_rgb }
+
+extern {
+    function calloc(n: i64, size: i64) -> ptr<void>
+    function printf(fmt: string, ...) -> i32
+}
+
+const OW: i32 = 2400
+const OH: i32 = 900
+
+# One template at (x, z) relative to the camera, lit by a sun from the upper left.
+function place(t: ptr<RrTemplate>, x: f64, z: f64) -> void {
+    let lx: f64 = -0.45
+    let ly: f64 = 0.80
+    let lz: f64 = -0.40
+    # the renderer keeps the arrays until the frame is drawn, so each tree has its own
+    let g_pos: ptr<f32> = calloc((t.nv * 3) as i64, 4) as ptr<f32>
+    let g_col: ptr<u32> = calloc(t.nv as i64, 4) as ptr<u32>
+    for i in 0 to t.nv {
+        g_pos[i * 3] = (t.pos[i * 3] as f64 + x) as f32
+        g_pos[i * 3 + 1] = t.pos[i * 3 + 1]
+        g_pos[i * 3 + 2] = (t.pos[i * 3 + 2] as f64 + z) as f32
+        let c: u32 = t.col[i]
+        let mut d: f64 = (t.nrm[i * 3] as f64) * lx + (t.nrm[i * 3 + 1] as f64) * ly + (t.nrm[i * 3 + 2] as f64) * lz
+        if d < 0.0 {
+            d = 0.0
+        }
+        let k: f64 = 0.50 + 0.22 * (t.nrm[i * 3 + 1] as f64) + 0.62 * d
+        g_col[i] = rr_pack_rgb((((c & 255) as f64) / 255.0) * k, ((((c >> 8) & 255) as f64) / 255.0) * k, ((((c >> 16) & 255) as f64) / 255.0) * k)
+    }
+    rr_add_soup(g_pos, g_col, t.idx, t.nv, t.nt, true, 0)
+}
+
+function main() -> i32 {
+    if !rr_init(5120, 2880, 0) {
+        return 1
+    }
+    naInit()
+    let kinds: array<i32, 7> = [NK_OAK, NK_BIRCH, NK_POPLAR, NK_PINE, NK_SPRUCE, NK_DEAD, NK_SHRUB]
+    let names: array<string, 7> = ["oak", "birch", "poplar", "pine", "spruce", "dead", "shrub"]
+    rr_set_size(OW, OH)
+    rr_set_post(1, 0.12)
+    # the camera is at the origin, 6 m up, looking along +z
+    rr_set_camera(5.0, 0.0, 0.07, 1.0, 0.44, 0.25, 4000.0)
+    rr_set_light(-0.45, 0.80, -0.40, 1.1, 1.0, 0.9, 0.3, 0.32, 0.38)
+    rr_set_sky(0.25, 0.45, 0.85, 0.7, 0.8, 0.92, 1.0)
+    rr_set_sky_debug(true, 0.74, 0.82, 0.90)
+    rr_set_fog(0.0, 5000.0)
+    rr_set_haze(1.0e9, 2.0e9)
+    rr_begin()
+    let ground: ptr<f32> = calloc(12, 4) as ptr<f32>
+    let gcol: ptr<u32> = calloc(4, 4) as ptr<u32>
+    let gidx: ptr<i32> = calloc(6, 4) as ptr<i32>
+    let xs: array<f32, 4> = [-400.0, 400.0, 400.0, -400.0]
+    let zs: array<f32, 4> = [1.0, 1.0, 600.0, 600.0]
+    for i in 0 to 4 {
+        ground[i * 3] = xs[i]
+        ground[i * 3 + 1] = 0.0
+        ground[i * 3 + 2] = zs[i]
+        gcol[i] = rr_pack_rgb(0.33, 0.43, 0.24)
+    }
+    gidx[0] = 0
+    gidx[1] = 1
+    gidx[2] = 2
+    gidx[3] = 0
+    gidx[4] = 2
+    gidx[5] = 3
+    rr_add_soup(ground, gcol, gidx, 4, 2, true, 0)
+    for k in 0 to 7 {
+        let t: ptr<RrTemplate> = naTemplate(kinds[k])
+        let x: f64 = (3.0 - (k as f64)) * 10.5
+        place(t, x, 62.0)
+        if t.lod1 != null {
+            place(t.lod1, x + 5.0, 120.0)
+        }
+        printf("%-7s %5d triangles, %4d simplified, %5.1f m\n", names[k], naTriangles(kinds[k]), naLodTriangles(kinds[k]), naHeight(kinds[k]))
+    }
+    rr_render()
+    rr_resolve(OW, OH)
+    if !rr_write_ppm("scratch/tree_sheet.ppm", OW, OH) {
+        return 1
+    }
+    return 0
+}

@@ -2,7 +2,7 @@
 
 A procedural 16 km driving world with a tiled CPU renderer, an optional Metal backend, sky, weather and screen effects, written in Flow.
 
-**Status.** Version 0.1.1. The renderer and effects are checked by image tests on fixed scenes, on the CPU path and on Metal. Timings come from headless benchmarks. The live window path has been measured less than the headless one. macOS is the only platform the Metal backend supports.
+**Status.** Version 0.1.2. The renderer and effects are checked by image tests on fixed scenes, on the CPU path and on Metal. Timings come from headless benchmarks. The live window path has been measured less than the headless one. macOS is the only platform the Metal backend supports.
 
 ## Install
 
@@ -30,9 +30,9 @@ fx = "flow_packages/flow-game-engine/src/fx"
 skid = "flow_packages/flow-game-engine/src/skid"
 
 [dependencies]
-flow-physics = { git = "https://github.com/flooooooooooow/flow-physics", tag = "v0.1.1" }
-flow-vehicle-sim = { git = "https://github.com/flooooooooooow/flow-vehicle-sim", tag = "v0.1.1" }
-flow-game-engine = { git = "https://github.com/flooooooooooow/flow-game-engine", tag = "v0.1.1" }
+flow-physics = { git = "https://github.com/flooooooooooow/flow-physics", tag = "v0.1.2" }
+flow-vehicle-sim = { git = "https://github.com/flooooooooooow/flow-vehicle-sim", tag = "v0.1.2" }
+flow-game-engine = { git = "https://github.com/flooooooooooow/flow-game-engine", tag = "v0.1.2" }
 ```
 
 Then run `flow pkg install`. For the Metal backend run `tools/build_metal.sh` once. Without it the renderer uses the CPU path.
@@ -75,7 +75,7 @@ road wetness in rain: 0.650000
 |---|---|---|---|
 | `world` | Terrain, roads, chunk streaming, object placement, weather, atmosphere, the surface under a point, scene assembly | 14 | 4613 |
 | `render` | The triangle rasteriser, material shading, fog, resolve, and the bridge to the Metal backend in `native/metal` | 1 | 3684 |
-| `nature` | Procedural trees, rocks, road furniture and houses. Nothing is loaded from a file | 1 | 1257 |
+| `nature` | Procedural trees, rocks, road furniture and houses. Trees are grown by a port of the EZ-Tree skeleton generator (MIT, `third_party/ez-tree`). Nothing is loaded from a file | 2 | 1989 |
 | `sky` | Sun and moon from latitude and time, a clear sky model, clouds, stars, the light on the ground | 1 | 822 |
 | `fx` | Cast shadows, lights, wet roads, haze, particles, cockpit and mirrors, the post pass | 4 | 7029 |
 | `skid` | Recording tire marks and turning them into quads for a view | 4 | 762 |
@@ -92,7 +92,7 @@ road wetness in rain: 0.650000
 ```sh
 tools/run_world_tests.sh      # terrain, roads, streaming, weather: 15 programs
 tools/run_fx_tests.sh         # effects: 10 tests and 5 benchmarks
-tools/run_nature_tests.sh     # trees, rocks, houses: 6 programs
+tools/run_nature_tests.sh     # trees, rocks, houses: 8 programs
 tools/run_fx_tests.sh scene   # cost of the scene pass alone, with a pixel hash per state
 ```
 

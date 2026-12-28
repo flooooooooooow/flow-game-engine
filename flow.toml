@@ -4,6 +4,9 @@ version = "0.1.4"
 description = "Roadframe: procedural world, renderer, sky, weather and effects in Flow"
 license = "MIT"
 
+[toolchain]
+flow = "2.0.0"
+
 [paths]
 world = "src/world"
 render = "src/render"

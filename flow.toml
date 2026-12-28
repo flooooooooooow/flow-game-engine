@@ -23,7 +23,7 @@ electric = "flow_packages/flow-vehicle-sim/src/electric"
 thermal = "flow_packages/flow-vehicle-sim/src/thermal"
 friction = "flow_packages/flow-vehicle-sim/src/friction"
 audio = "flow_packages/flow-vehicle-sim/src/audio"
-herbie = "flow_packages/flow-vehicle-sim/third_party/herbie/src"
+herbie = "flow_packages/herbie/src"
 
 [dependencies]
 herbie = { git = "https://github.com/flooooooooooow/herbie", tag = "v0.3.1" }

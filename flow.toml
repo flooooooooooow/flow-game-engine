@@ -26,7 +26,7 @@ audio = "flow_packages/flow-vehicle-sim/src/audio"
 herbie = "flow_packages/flow-vehicle-sim/third_party/herbie/src"
 
 [dependencies]
-herbie = { git = "https://github.com/flooooooooooow/herbie", rev = "318a75c8bf43ef5b1ddb6f8830faab3439990ebd" }
+herbie = { git = "https://github.com/flooooooooooow/herbie", tag = "v0.3.1" }
 flow-physics = { git = "https://github.com/flooooooooooow/flow-physics", tag = "v0.1.4" }
 flow-vehicle-sim = { git = "https://github.com/flooooooooooow/flow-vehicle-sim", tag = "v0.1.4" }
 

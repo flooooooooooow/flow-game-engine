@@ -2,7 +2,7 @@
 
 A procedural 16 km driving world with a tiled CPU renderer, an optional Metal backend, sky, weather and screen effects, written in Flow.
 
-**Status.** Version 0.1.4. The renderer and effects are checked by image tests on fixed scenes, on the CPU path and on Metal. Timings come from headless benchmarks. The live window path has been measured less than the headless one. macOS is the only platform the Metal backend supports.
+**Status.** Version 0.1.5. The renderer and effects are checked by image tests on fixed scenes, on the CPU path and on Metal. Timings come from headless benchmarks. The live window path has been measured less than the headless one. macOS is the only platform the Metal backend supports.
 
 ## Install
 
@@ -31,8 +31,8 @@ skid = "flow_packages/flow-game-engine/src/skid"
 
 [dependencies]
 flow-physics = { git = "https://github.com/flooooooooooow/flow-physics", tag = "v0.1.4" }
-flow-vehicle-sim = { git = "https://github.com/flooooooooooow/flow-vehicle-sim", tag = "v0.1.4" }
-flow-game-engine = { git = "https://github.com/flooooooooooow/flow-game-engine", tag = "v0.1.4" }
+flow-vehicle-sim = { git = "https://github.com/flooooooooooow/flow-vehicle-sim", tag = "v0.1.5" }
+flow-game-engine = { git = "https://github.com/flooooooooooow/flow-game-engine", tag = "v0.1.5" }
 ```
 
 Then run `flow pkg install`. For the Metal backend run `tools/build_metal.sh` once. Without it the renderer uses the CPU path.

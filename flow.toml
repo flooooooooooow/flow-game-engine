@@ -1,6 +1,6 @@
 [package]
 name = "flow-game-engine"
-version = "0.1.4"
+version = "0.1.5"
 description = "Roadframe: procedural world, renderer, sky, weather and effects in Flow"
 license = "MIT"
 
@@ -31,6 +31,6 @@ herbie = "flow_packages/herbie/src"
 [dependencies]
 herbie = { git = "https://github.com/flooooooooooow/herbie", tag = "v0.3.1" }
 flow-physics = { git = "https://github.com/flooooooooooow/flow-physics", tag = "v0.1.4" }
-flow-vehicle-sim = { git = "https://github.com/flooooooooooow/flow-vehicle-sim", tag = "v0.1.4" }
+flow-vehicle-sim = { git = "https://github.com/flooooooooooow/flow-vehicle-sim", tag = "v0.1.5" }
 
 [dev-dependencies]

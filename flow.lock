@@ -28,13 +28,13 @@
     "flow-vehicle-sim": {
       "version": {
         "git": "https://github.com/flooooooooooow/flow-vehicle-sim",
-        "tag": "v0.1.4"
+        "tag": "v0.1.5"
       },
       "source": "git",
       "resolved": {
         "git": "https://github.com/flooooooooooow/flow-vehicle-sim",
-        "tag": "v0.1.4",
-        "rev": "b736597e2d488ab043e78b5b7b10cb851ee77ef8"
+        "tag": "v0.1.5",
+        "rev": "5d6a824c908f6f72297d797ec0a774a1d8004350"
       }
     }
   }

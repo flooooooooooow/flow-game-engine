@@ -4,37 +4,37 @@
     "herbie": {
       "version": {
         "git": "https://github.com/flooooooooooow/herbie",
-        "tag": "v0.3.1"
+        "tag": "v0.3.2"
       },
       "source": "git",
       "resolved": {
         "git": "https://github.com/flooooooooooow/herbie",
-        "tag": "v0.3.1",
-        "rev": "318a75c8bf43ef5b1ddb6f8830faab3439990ebd"
+        "tag": "v0.3.2",
+        "rev": "c84f81c4e8902e24c2d17520922d035b23b67a0f"
       }
     },
     "flow-physics": {
       "version": {
         "git": "https://github.com/flooooooooooow/flow-physics",
-        "tag": "v0.1.4"
+        "tag": "v0.1.5"
       },
       "source": "git",
       "resolved": {
         "git": "https://github.com/flooooooooooow/flow-physics",
-        "tag": "v0.1.4",
-        "rev": "f015555f8b5958c8180a5673406c9bb20a6f353d"
+        "tag": "v0.1.5",
+        "rev": "681e0914794aec9be8ac9d991af5f380001e5d70"
       }
     },
     "flow-vehicle-sim": {
       "version": {
         "git": "https://github.com/flooooooooooow/flow-vehicle-sim",
-        "tag": "v0.1.5"
+        "tag": "v0.1.6"
       },
       "source": "git",
       "resolved": {
         "git": "https://github.com/flooooooooooow/flow-vehicle-sim",
-        "tag": "v0.1.5",
-        "rev": "5d6a824c908f6f72297d797ec0a774a1d8004350"
+        "tag": "v0.1.6",
+        "rev": "5dda7d6ba64c4b1b021ea6af012e602cfe3a8c47"
       }
     }
   }

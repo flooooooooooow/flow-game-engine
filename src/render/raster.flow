@@ -3949,7 +3949,7 @@ function rr_scale_rows(y0: i32, y1: i32) -> void {
     let iyMap: ptr<i32> = rr_scale_iy
     let tyMap: ptr<f32> = rr_scale_ty
     for y in y0 to y1 {
-        let iy: i32 = iyMap[y]
+        let mut iy: i32 = iyMap[y]
         let ty: f32 = tyMap[y]
         let mut iy1: i32 = iy + 1
         if iy1 > h - 1 {
@@ -3959,7 +3959,7 @@ function rr_scale_rows(y0: i32, y1: i32) -> void {
             iy = h - 1
         }
         for x in 0 to ow {
-            let ix: i32 = ixMap[x]
+            let mut ix: i32 = ixMap[x]
             let tx: f32 = txMap[x]
             let mut ix1: i32 = ix + 1
             if ix1 > w - 1 {

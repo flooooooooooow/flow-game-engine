@@ -350,7 +350,7 @@ function wscSegment(i: i32, camx: f64, camz: f64, town: bool) -> void {
     if kind != 0 {
         # an unpaved road: two ruts and a worn crown
         let id: i32 = WU_ROAD2
-        let base: f64 = 0.40
+        let mut base: f64 = 0.40
         if kind == 3 {
             base = 0.26
         }

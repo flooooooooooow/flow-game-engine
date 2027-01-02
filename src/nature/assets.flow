@@ -1190,12 +1190,12 @@ function naHouseBody(kind: i32, detail: i32) -> void {
         return
     }
     let dark: u32 = naRgb(0.28, 0.17, 0.10, 255)
-    let zf: f64 = 0.5
+    let mut zf: f64 = 0.5
     if kind == NK_HOUSE_B {
         zf = 0.42
     }
     naQuadN(-0.06, 0.0, zf + 0.004, 0.06, 0.0, zf + 0.004, 0.06, 0.24, zf + 0.004, -0.06, 0.24, zf + 0.004, 0.0, 0.0, 1.0, dark)
-    let top: f64 = 0.5
+    let mut top: f64 = 0.5
     if kind == NK_HOUSE_C {
         top = 0.66
     }
